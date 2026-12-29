@@ -32,7 +32,10 @@
   <img src="docs/images/vocab_dark.png" alt="Murmur Custom Vocabulary Packs" width="92%" />
 </p>
 <p align="center">
-  <img src="docs/images/settings_dark.png" alt="Murmur Settings" width="92%" />
+  <img src="docs/images/settings_dark.png" alt="Murmur Categorized Settings — Dictation" width="92%" />
+</p>
+<p align="center">
+  <img src="docs/images/settings_system_dark.png" alt="Murmur System, Startup & Stable/Nightly Updater" width="92%" />
 </p>
 <p align="center">
   <img src="docs/images/pill_voice_rainbow.png" alt="Murmur 60 FPS Refractive Siri Pill" width="320" />

@@ -730,8 +730,9 @@ pub struct MurmurApp {
     pub mic_devices: Vec<String>,
     mic_devices_loaded: bool,
 
-    // Vocabulary & Models UI state
-    pub vocab_tab: usize, // 0 = Replacements, 1 = Hotwords, 2 = Vocab Packs
+    // Vocabulary, Settings & Models UI state
+    pub settings_tab: usize, // 0 = General, 1 = Appearance, 2 = Privacy, 3 = Updates
+    pub vocab_tab: usize,    // 0 = Replacements, 1 = Hotwords, 2 = Vocab Packs
     pub vocab_search: String,
     pub vocab_creating_pack: bool,
     pub selected_pack_idx: usize,
@@ -806,6 +807,7 @@ impl MurmurApp {
                 expanded_history_ids: HashSet::new(),
                 mic_devices: Vec::new(),
                 mic_devices_loaded: false,
+                settings_tab: 0,
                 vocab_tab: 0,
                 vocab_search: String::new(),
                 vocab_creating_pack: false,

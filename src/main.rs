@@ -417,6 +417,19 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
         write_rgba_as_bmp(&out_dir.join(name), pw, ph, &headless.pixels())?;
     }
 
+    // Capture all remaining Settings sub-tabs (Appearance, Privacy, Updates)
+    app.page = Page::Settings;
+    for (tab_idx, fname) in [
+        (1usize, "settings_appearance_dark.bmp"),
+        (2usize, "settings_privacy_dark.bmp"),
+        (3usize, "settings_updates_dark.bmp"),
+    ] {
+        app.settings_tab = tab_idx;
+        headless.settle(&mut app, 0.7);
+        write_rgba_as_bmp(&out_dir.join(fname), pw, ph, &headless.pixels())?;
+    }
+    app.settings_tab = 0;
+
     // Also capture Models page with NVIDIA Canary & Parakeet expanded to verify GGUF family options!
     app.page = Page::Models;
     app.family_expanded[catalog::ModelFamily::Parakeet.index()] = Some(true);
