@@ -293,6 +293,8 @@ impl AppCore {
             FloatingOverlay::spawn(
                 settings.show_overlay,
                 settings.overlay_style,
+                settings.overlay_scale,
+                settings.animation_speed,
                 settings.overlay_position,
                 settings.hide_overlay_from_screenshots,
                 // Click indicator body OR hover Stop (`■`): STOP & KEEP transcription cleanly!
@@ -320,7 +322,9 @@ impl AppCore {
             let accent_init = crate::ui::palette_accent_rgb(settings.color_theme, dark_init);
             QuickNoteWindow::spawn(
                 dark_init,
+                settings.color_theme,
                 accent_init,
+                settings.quick_note,
                 QuickNoteCallbacks {
                     on_toggle_record: Arc::new(move || {
                         if let Some(c) = qn_rec_weak.lock().as_ref().and_then(|w| w.upgrade()) {
@@ -446,7 +450,7 @@ impl AppCore {
                     };
                     let mode = c.settings.lock().auto_update_mode;
                     if mode != AutoUpdateMode::Off {
-                        c.check_for_updates(mode == AutoUpdateMode::Auto);
+                        c.check_for_updates(mode == AutoUpdateMode::Auto, false);
                     }
                 })
                 .ok();
@@ -524,11 +528,15 @@ impl AppCore {
         }
     }
 
-    pub fn check_for_updates(self: &Arc<Self>, allow_auto_install: bool) {
+    pub fn check_for_updates(self: &Arc<Self>, allow_auto_install: bool, manual: bool) {
         let channel = self.settings.lock().update_channel;
         let cb = self.update_callbacks();
         self.updater
-            .check_async(channel, self.paths.clone(), allow_auto_install, cb);
+            .check_async(channel, self.paths.clone(), allow_auto_install, manual, cb);
+    }
+
+    pub fn open_quick_note(&self) {
+        self.quick_note.show();
     }
 
     pub fn install_available_update(self: &Arc<Self>, avail: AvailableUpdate) {
@@ -578,8 +586,17 @@ impl AppCore {
         self.overlay.apply_config(
             s.show_overlay,
             s.overlay_style,
+            s.overlay_scale,
+            s.animation_speed,
             s.overlay_position,
             s.hide_overlay_from_screenshots,
+        );
+        let dark = s.effective_dark_mode();
+        self.quick_note.apply_theme(
+            dark,
+            s.color_theme,
+            crate::ui::palette_accent_rgb(s.color_theme, dark),
+            s.quick_note,
         );
     }
 

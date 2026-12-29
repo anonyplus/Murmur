@@ -4,6 +4,13 @@ on:
   push:
     branches: ["main"]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      build_portable:
+        description: "Compile & upload a Windows x64 Portable ZIP artifact on GitHub Actions"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -51,3 +58,55 @@ jobs:
 
       - name: Run Clippy lints
         run: cargo clippy --all-targets -- -D warnings
+
+  cloud-portable-build:
+    name: Windows x64 (Cloud Portable Build)
+    needs: windows-test-and-lint
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_portable == true }}
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Visual Studio MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Ninja is on PATH
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vs = (& $vswhere -latest -products * -property installationPath).Trim()
+            $ninjaDir = Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+            if (Test-Path $ninjaDir) {
+              Add-Content -Path $env:GITHUB_PATH -Value $ninjaDir
+            }
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "CMAKE_GENERATOR=Ninja"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Portable ZIP on GitHub runner
+        shell: pwsh
+        env:
+          MURMUR_BUILD_CHANNEL: nightly
+        run: |
+          $sha = (git rev-parse --short=7 HEAD).Trim()
+          $env:MURMUR_BUILD_SHA = $sha
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\build-portable.ps1 `
+            -OutDir ".\dist\Murmur-Portable" `
+            -ZipPath ".\dist\Murmur-$sha-windows-x64-portable.zip"
+
+      - name: Upload Portable ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Murmur-Windows-x64-Portable
+          path: dist/Murmur-*-windows-x64-portable.zip
+          retention-days: 14

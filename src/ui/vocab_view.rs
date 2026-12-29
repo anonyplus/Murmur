@@ -1,18 +1,21 @@
-//! Open-Source Transparent Vocabulary, Spoken Commands & User-Editable Packs Studio.
+//! Open-Source Transparent Vocabulary, Spoken Commands & Unified Pack Studio.
 //!
-//! - **Dictation Modes (`Natural | Commands | Literal`):** Toggle spoken punctuation, clinical
-//!   formatting commands (`"comma"`, `"new paragraph"`, `"scratch that"`), or verbatim literal mode.
-//! - **Vocabulary Biasing (`Smart | Fixed | Off`):** Choose between phonetic + split-compound rescue
-//!   (`Smart`), strict exact-only matching (`Fixed`), or clean instant bypass (`Off`).
-//! - **Editable Built-In Domain Presets + JSON Import/Export:** Customize any of the 6 built-in
-//!   compressed lexicons non-destructively (add/remove terms & rules, reset to factory defaults,
-//!   clone to custom pack, or export/import shareable `.json` presets).
+//! - **Dictation Modes (`Natural | Commands | Literal`):** Spoken punctuation, formatting commands
+//!   (`"comma"`, `"new paragraph"`, `"scratch that"`), or verbatim literal output.
+//! - **Vocabulary Biasing (`Smart | Fixed | Off`):** Phonetic + split-compound rescue (`Smart`),
+//!   exact-only rules (`Fixed`), or instant bypass (`Off`). Works across ALL local models
+//!   (TinyASR, Parakeet, Cohere, Canary, Nemotron, Moonshine, Whisper, BYOM) and API endpoints.
+//! - **Unified Vocabulary Packs (Built-in + Custom):** One searchable pack gallery where users
+//!   can filter across ALL built-in & custom packs, toggle or edit any built-in pack
+//!   non-destructively (save as a custom copy or restore factory defaults anytime), create new
+//!   packs, and import/export shareable JSON presets.
 
 use crate::catalog::{EngineKind, find_model};
 use crate::ui::{
-    MurmurApp, MurmurBtn, accent_secondary, fixed_width_label, glass_toggle_chip, hairline,
-    micro_section_label, murmur_button, murmur_segment, murmur_slider, murmur_toggle,
-    spawn_pick_vocab_export_dialog, spawn_pick_vocab_import_dialog, subtle_surface_id,
+    MurmurApp, MurmurBtn, accent_secondary, anim_tuning, fixed_width_label, hairline,
+    micro_section_label, murmur_button, murmur_button_min_w, murmur_segment, murmur_slider,
+    murmur_toggle, spawn_pick_vocab_export_dialog, spawn_pick_vocab_import_dialog, studio_row,
+    subtle_surface_id,
 };
 use crate::vocab::{
     BUILTIN_PACKS, DictationMode, ExportedVocabPreset, ReplacementRule, STARTER_TEMPLATES,
@@ -22,13 +25,18 @@ use rust_glass::context::{Cursor, Sense};
 use rust_glass::prelude::*;
 use std::sync::Arc;
 
+enum PackCardKind {
+    Builtin(&'static str),
+    Custom(usize),
+}
+
 pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
     let mut settings = app.core.settings.lock().clone();
     let mut dirty = false;
     let mut slider_changed = false;
     let dark = ui.ctx.theme.dark;
 
-    // 0. Consume native JSON Import / Export dialog results cleanly on UI thread!
+    // 0. Consume native JSON Import / Export dialog results cleanly on UI thread
     if let Some(import_path) = app.vocab_import_path.lock().take() {
         match std::fs::read_to_string(&import_path)
             .map_err(|e| anyhow::anyhow!("{e}"))
@@ -55,7 +63,8 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                     let t_cnt = preset.terms.len();
                     let r_cnt = preset.replacements.len();
                     let (name, idx) = settings.vocab.import_preset(preset);
-                    app.vocab_tab = 2;
+                    app.vocab_inspect_builtin = None;
+                    app.vocab_inspect_custom = Some(idx);
                     app.selected_pack_idx = idx;
                     app.vocab_creating_pack = false;
                     dirty = true;
@@ -107,6 +116,13 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
         }
     }
 
+    // Keep custom inspector index in bounds if packs changed
+    if let Some(ci) = app.vocab_inspect_custom
+        && ci >= settings.vocab.packs.len()
+    {
+        app.vocab_inspect_custom = None;
+    }
+
     let eff_model_id = app.core.engines.effective_model_id(&settings);
     let active_engine_banner = match eff_model_id.as_deref() {
         Some(id) if id.starts_with("api:") => {
@@ -116,7 +132,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
             Some(EngineKind::TinyAsr) => {
                 "TinyASR: top-64 ContextGraph biasing + 100% local O(N) & phonetic rescue"
             }
-            _ => "Local model: top-64 vocabulary hint + 100% local O(N) & phonetic rescue",
+            _ => "Local GGUF model: top-64 vocabulary hint + 100% local O(N) & phonetic rescue",
         },
         None => "100% local O(N) phrase rules, canonical casing & phonetic rescue",
     };
@@ -124,10 +140,10 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
     let (active_terms, active_rules) = settings.vocab.active_counts();
     let all_builtins_on = settings.vocab.all_builtins_enabled();
 
-    // 0. Quick Intuitive Guide Strip ("How Vocabulary Works" — scannable 3-column summary)
+    // 0. Quick Intuitive Guide Strip ("How Vocabulary Works")
     subtle_surface_id(ui, "vocab-how-it-works", vec2(14.0, 10.0), |ui| {
         ui.spacing = 6.0;
-        ui.horizontal_centered(|ui| {
+        studio_row(ui, 20.0, |ui| {
             micro_section_label(ui, "How Vocabulary Boosts Accuracy");
             ui.spacer();
             ui.styled_text(
@@ -140,16 +156,16 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
         ui.grid(guide_cols, 14.0, |ui, col| {
             let (title, body) = match col {
                 0 => (
-                    "1. Domain Packs",
-                    "Turn on curated dictionaries (Medical, Engineering, Arabic, etc.) or create your own. Click Edit on any pack to add/remove words or export JSON.",
+                    "1. Vocabulary Packs",
+                    "Enable curated built-in packs (Medical, Engineering, Arabic, etc.) or create your own. Edit any built-in pack, save as a custom copy, or restore defaults anytime.",
                 ),
                 1 => (
                     "2. Priority Hotwords",
-                    "Rare names, medications, or technical jargon the speech engine actively listens harder for (e.g. Kubernetes, atorvastatin) so it gets them right live.",
+                    "Rare names, drugs, or jargon the speech decoder listens harder for across TinyASR, GGUF models, and API endpoints so capitalization and spelling stay accurate.",
                 ),
                 _ => (
                     "3. Exact Rules (spoken → written)",
-                    "Always replaces a misheard spoken phrase with your exact written form right after speech recognition (e.g. cube control → kubectl, e k g → EKG).",
+                    "Deterministic post-processing that fixes misheard spoken phrases on word boundaries across every model (e.g. cube control → kubectl, e k g → EKG).",
                 ),
             };
             ui.spacing = 2.0;
@@ -174,7 +190,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
         ui.grid(cols, 16.0, |ui, col| {
             ui.spacing = 5.0;
             if col == 0 || narrow {
-                ui.horizontal_centered(|ui| {
+                studio_row(ui, 30.0, |ui| {
                     ui.spacing = 8.0;
                     ui.styled_text(
                         "Dictation mode",
@@ -187,7 +203,6 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                     {
                         settings.vocab.dictation_mode = DictationMode::from_index(dm_idx);
                         dirty = true;
-                        ui.ctx.request_relayout();
                     }
                 });
                 ui.styled_text(
@@ -197,7 +212,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                 );
             }
             if col == 1 || narrow {
-                ui.horizontal_centered(|ui| {
+                studio_row(ui, 30.0, |ui| {
                     ui.spacing = 8.0;
                     ui.styled_text(
                         "Vocab biasing",
@@ -209,7 +224,6 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                     if murmur_segment(ui, &mut bm_idx, &["Smart", "Fixed", "Off"], 204.0) {
                         settings.vocab.bias_mode = VocabBiasMode::from_index(bm_idx);
                         dirty = true;
-                        ui.ctx.request_relayout();
                     }
                 });
                 ui.styled_text(
@@ -230,7 +244,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
 
         hairline(ui);
 
-        ui.horizontal_centered(|ui| {
+        studio_row(ui, 28.0, |ui| {
             ui.spacing = 10.0;
             if settings.vocab.bias_mode != VocabBiasMode::Off {
                 fixed_width_label(
@@ -293,23 +307,41 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
         });
 
         ui.styled_text(
-            "Bias strength (0.5 gentle → 2.0 balanced → 4.0 strong) controls how strongly the speech decoder favors hotwords. Phonetic rescue repairs sound-alike rare terms (e.g. \"metaprolol\" → \"metoprolol\") while shielding normal English. Strip fillers removes \"um\", \"uh\", and \"erm\".",
+            "Bias strength (0.5 gentle → 2.0 balanced → 4.0 strong) steers decoder hotword priority. Phonetic rescue repairs sound-alike rare terms (e.g. \"metaprolol\" → \"metoprolol\") while shielding normal English. Strip fillers removes \"um\", \"uh\", and \"erm\".",
             TextStyle::new(10.3).wrap(ui.available_width().max(240.0)),
             ui.surface.secondary_color().fade(0.58),
         );
     });
 
-    // 2. Massive Editable Built-In Domain & Language Packs + JSON Import/Export
-    ui.horizontal_centered(|ui| {
+    // 2. Unified Vocabulary Packs Header + Global Search Filter (filters BOTH Built-in & Custom!)
+    studio_row(ui, 30.0, |ui| {
         ui.spacing = 8.0;
-        micro_section_label(ui, "Built-in Domain & Language Packs");
+        micro_section_label(ui, "Vocabulary Packs");
         ui.styled_text(
             &format!("{active_terms} active terms · {active_rules} rules"),
             TextStyle::new(11.2).weight(Weight::Medium),
             accent_secondary(ui.ctx),
         );
         ui.spacer();
-        if murmur_button(ui, "Import JSON", MurmurBtn::Quiet).clicked() {
+
+        let fw = (ui.available_width() - 340.0).clamp(150.0, 240.0);
+        ui.add(
+            TextEdit::new(&mut app.vocab_search)
+                .search()
+                .hint("Filter packs, terms & rules...")
+                .width(fw),
+        );
+
+        let new_lbl = if app.vocab_creating_pack {
+            "Close New"
+        } else {
+            "+ New Pack"
+        };
+        if murmur_button_min_w(ui, new_lbl, MurmurBtn::Quiet, 94.0).clicked() {
+            app.vocab_creating_pack = !app.vocab_creating_pack;
+            ui.ctx.request_relayout();
+        }
+        if murmur_button_min_w(ui, "Import JSON", MurmurBtn::Quiet, 94.0).clicked() {
             spawn_pick_vocab_import_dialog(
                 app.main_hwnd,
                 app.core.paths.data_dir.clone(),
@@ -318,11 +350,11 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
             );
         }
         let all_lbl = if all_builtins_on {
-            "Disable All"
+            "Disable Built-in"
         } else {
             "Enable All"
         };
-        if murmur_button(
+        if murmur_button_min_w(
             ui,
             all_lbl,
             if all_builtins_on {
@@ -330,101 +362,338 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
             } else {
                 MurmurBtn::Primary
             },
+            114.0,
         )
         .clicked()
         {
             settings.vocab.set_all_builtins(!all_builtins_on);
             dirty = true;
-            ui.ctx.request_relayout();
         }
     });
 
     ui.styled_text(
-        "Toggle any pack on to activate both its hotwords and exact spelling rules. Click Edit on any pack to add/remove individual terms, reset to defaults, clone into your custom packs, or export/import shareable JSON presets.",
-        TextStyle::new(10.8).wrap(ui.available_width().max(240.0)),
-        ui.surface.secondary_color().fade(0.66),
+        "Create your own packs or toggle any built-in pack below. Click Edit on any pack to add/remove words, save a built-in pack as a custom copy, restore factory defaults, or share via JSON.",
+        TextStyle::new(10.7).wrap(ui.available_width().max(240.0)),
+        ui.surface.secondary_color().fade(0.64),
     );
 
-    // Responsive 3-column (or 2-column on narrow windows) grid for the 6 editable built-in packs
-    let pack_cols = if ui.available_width() < 760.0 { 2 } else { 3 };
-    ui.grid(pack_cols, 8.0, |ui, col| {
-        ui.spacing = 8.0;
-        for (i, spec) in BUILTIN_PACKS.iter().enumerate() {
-            if i % pack_cols != col {
-                continue;
-            }
-            let t_cnt = settings.vocab.effective_builtin_terms(spec.id).len();
-            let r_cnt = settings.vocab.effective_builtin_rules(spec.id).len();
-            let customized = settings.vocab.builtin_has_customizations(spec.id);
-            let mut on = settings.vocab.is_builtin_enabled(spec.id);
-            let inspecting = app.vocab_inspect_builtin == Some(spec.id);
+    // Inline "+ New Pack" Creator Drawer (appears smoothly above the unified grid when requested)
+    if app.vocab_creating_pack {
+        subtle_surface_id(ui, "vocab-create-pack", vec2(14.0, 11.0), |ui| {
+            ui.spacing = 8.0;
+            studio_row(ui, 28.0, |ui| {
+                ui.styled_text(
+                    "Create a Custom Vocabulary Pack",
+                    TextStyle::new(12.5).weight(Weight::Semibold),
+                    ui.surface.text_color(),
+                );
+                ui.spacer();
+                if murmur_button_min_w(ui, "Close", MurmurBtn::Quiet, 64.0).clicked() {
+                    app.vocab_creating_pack = false;
+                    ui.ctx.request_relayout();
+                }
+            });
 
-            subtle_surface_id(ui, ("builtin-pack", spec.id), vec2(11.0, 9.0), |ui| {
-                ui.spacing = 5.0;
-                ui.horizontal_centered(|ui| {
-                    ui.spacing = 6.0;
-                    ui.styled_text(
-                        spec.name,
-                        TextStyle::new(12.2).weight(Weight::Semibold),
-                        ui.surface.text_color(),
-                    );
-                    if customized {
-                        ui.styled_text(
-                            "· Edited",
-                            TextStyle::new(10.3).weight(Weight::Semibold),
-                            ui.ctx.theme.accent,
-                        );
-                    }
-                    ui.spacer();
-                    if murmur_toggle(ui, &mut on) {
-                        settings.vocab.set_builtin_enabled(spec.id, on);
+            studio_row(ui, 30.0, |ui| {
+                ui.spacing = 8.0;
+                let w = (ui.available_width() - 96.0).max(180.0);
+                ui.add(
+                    TextEdit::new(&mut app.new_pack_name)
+                        .hint("Pack name (e.g. Clinic Notes, DevOps, Legal)...")
+                        .width(w),
+                );
+                if murmur_button_min_w(ui, "Create", MurmurBtn::Primary, 84.0).clicked() {
+                    let name = app.new_pack_name.trim().to_string();
+                    if !name.is_empty() {
+                        settings.vocab.packs.push(VocabPack {
+                            name,
+                            enabled: true,
+                            terms: Vec::new(),
+                            replacements: Vec::new(),
+                        });
+                        let idx = settings.vocab.packs.len() - 1;
+                        app.selected_pack_idx = idx;
+                        app.vocab_inspect_builtin = None;
+                        app.vocab_inspect_custom = Some(idx);
+                        app.new_pack_name.clear();
+                        app.vocab_creating_pack = false;
                         dirty = true;
                     }
-                });
-                ui.styled_text(
-                    spec.description,
-                    TextStyle::new(10.4),
-                    ui.surface.secondary_color().fade(0.64),
-                );
-                ui.horizontal_centered(|ui| {
-                    ui.styled_text(
-                        &format!("{t_cnt} terms · {r_cnt} rules"),
-                        TextStyle::new(10.5).weight(Weight::Medium),
-                        if on && settings.vocab.bias_mode != VocabBiasMode::Off {
-                            accent_secondary(ui.ctx)
-                        } else {
-                            ui.surface.secondary_color().fade(0.56)
-                        },
-                    );
-                    ui.spacer();
-                    let insp_lbl = if inspecting { "Hide ▴" } else { "Edit ▾" };
-                    if murmur_button(ui, insp_lbl, MurmurBtn::Quiet).clicked() {
-                        app.vocab_inspect_builtin = if inspecting { None } else { Some(spec.id) };
-                        app.vocab_builtin_new_term.clear();
-                        app.vocab_builtin_new_spoken.clear();
-                        app.vocab_builtin_new_written.clear();
-                        ui.ctx.request_relayout();
-                    }
-                });
+                }
             });
-        }
-    });
 
-    // Interactive Built-In Pack Editor Drawer (add/remove terms & rules, Export JSON, Clone, Reset!)
+            ui.horizontal(|ui| {
+                ui.spacing = 8.0;
+                ui.caption("Starter templates:");
+                for tpl in STARTER_TEMPLATES {
+                    let exists = settings
+                        .vocab
+                        .packs
+                        .iter()
+                        .any(|p| p.name.eq_ignore_ascii_case(tpl.name));
+                    if !exists
+                        && murmur_button(
+                            ui,
+                            &format!(
+                                "+ {} ({}w · {}r)",
+                                tpl.name,
+                                tpl.terms.len(),
+                                tpl.replacements.len()
+                            ),
+                            MurmurBtn::Quiet,
+                        )
+                        .clicked()
+                    {
+                        settings.vocab.packs.push(tpl.instantiate());
+                        let idx = settings.vocab.packs.len() - 1;
+                        app.selected_pack_idx = idx;
+                        app.vocab_inspect_builtin = None;
+                        app.vocab_inspect_custom = Some(idx);
+                        app.vocab_creating_pack = false;
+                        dirty = true;
+                    }
+                }
+            });
+        });
+    }
+
+    let q = app.vocab_search.trim().to_ascii_lowercase();
+
+    // Build unified filtered pack list: User's Custom Packs first, then Built-in Domain & Language Packs!
+    let mut cards: Vec<(PackCardKind, usize)> = Vec::new();
+    for (idx, pack) in settings.vocab.packs.iter().enumerate() {
+        if q.is_empty() {
+            cards.push((PackCardKind::Custom(idx), 0));
+        } else {
+            let name_hit = pack.name.to_ascii_lowercase().contains(&q);
+            let term_hits = pack
+                .terms
+                .iter()
+                .filter(|t| t.to_ascii_lowercase().contains(&q))
+                .count();
+            let rule_hits = pack
+                .replacements
+                .iter()
+                .filter(|r| {
+                    r.spoken.to_ascii_lowercase().contains(&q)
+                        || r.written.to_ascii_lowercase().contains(&q)
+                })
+                .count();
+            let hits = term_hits + rule_hits;
+            if name_hit || hits > 0 {
+                cards.push((PackCardKind::Custom(idx), hits));
+            }
+        }
+    }
+    for spec in BUILTIN_PACKS {
+        if q.is_empty() {
+            cards.push((PackCardKind::Builtin(spec.id), 0));
+        } else {
+            let meta_hit = spec.name.to_ascii_lowercase().contains(&q)
+                || spec.description.to_ascii_lowercase().contains(&q);
+            let eff_terms = settings.vocab.effective_builtin_terms(spec.id);
+            let eff_rules = settings.vocab.effective_builtin_rules(spec.id);
+            let term_hits = eff_terms
+                .iter()
+                .filter(|t| t.to_ascii_lowercase().contains(&q))
+                .count();
+            let rule_hits = eff_rules
+                .iter()
+                .filter(|r| {
+                    r.spoken.to_ascii_lowercase().contains(&q)
+                        || r.written.to_ascii_lowercase().contains(&q)
+                })
+                .count();
+            let hits = term_hits + rule_hits;
+            if meta_hit || hits > 0 {
+                cards.push((PackCardKind::Builtin(spec.id), hits));
+            }
+        }
+    }
+
+    if cards.is_empty() {
+        ui.caption("No vocabulary packs match your filter.");
+    } else {
+        let pack_cols = if ui.available_width() < 760.0 { 2 } else { 3 };
+        let mut click_builtin: Option<&'static str> = None;
+        let mut click_custom: Option<usize> = None;
+
+        ui.grid(pack_cols, 8.0, |ui, col| {
+            ui.spacing = 8.0;
+            for (pos, (kind, match_hits)) in cards.iter().enumerate() {
+                if pos % pack_cols != col {
+                    continue;
+                }
+                match *kind {
+                    PackCardKind::Builtin(bid) => {
+                        let Some(spec) = BUILTIN_PACKS.iter().find(|s| s.id == bid) else {
+                            continue;
+                        };
+                        let t_cnt = settings.vocab.effective_builtin_terms(bid).len();
+                        let r_cnt = settings.vocab.effective_builtin_rules(bid).len();
+                        let customized = settings.vocab.builtin_has_customizations(bid);
+                        let mut on = settings.vocab.is_builtin_enabled(bid);
+                        let inspecting = app.vocab_inspect_builtin == Some(bid);
+
+                        subtle_surface_id(ui, ("uni-pack-bi", bid), vec2(11.0, 9.0), |ui| {
+                            ui.spacing = 5.0;
+                            studio_row(ui, 24.0, |ui| {
+                                ui.spacing = 6.0;
+                                ui.styled_text(
+                                    spec.name,
+                                    TextStyle::new(12.2).weight(Weight::Semibold),
+                                    ui.surface.text_color(),
+                                );
+                                if customized {
+                                    ui.styled_text(
+                                        "· Edited",
+                                        TextStyle::new(10.2).weight(Weight::Semibold),
+                                        ui.ctx.theme.accent,
+                                    );
+                                }
+                                ui.spacer();
+                                if murmur_toggle(ui, &mut on) {
+                                    settings.vocab.set_builtin_enabled(bid, on);
+                                    dirty = true;
+                                }
+                            });
+                            ui.styled_text(
+                                spec.description,
+                                TextStyle::new(10.4).truncate(ui.available_width().max(120.0)),
+                                ui.surface.secondary_color().fade(0.64),
+                            );
+                            studio_row(ui, 28.0, |ui| {
+                                ui.spacing = 6.0;
+                                let stat = if !q.is_empty() && *match_hits > 0 {
+                                    format!("{match_hits} matches · {t_cnt}w · {r_cnt}r")
+                                } else {
+                                    format!("{t_cnt} terms · {r_cnt} rules")
+                                };
+                                ui.styled_text(
+                                    &stat,
+                                    TextStyle::new(10.5).weight(Weight::Medium),
+                                    if !q.is_empty() && *match_hits > 0 {
+                                        ui.ctx.theme.accent
+                                    } else if on && settings.vocab.bias_mode != VocabBiasMode::Off {
+                                        accent_secondary(ui.ctx)
+                                    } else {
+                                        ui.surface.secondary_color().fade(0.56)
+                                    },
+                                );
+                                ui.spacer();
+                                let lbl = if inspecting { "Hide ▴" } else { "Edit ▾" };
+                                if murmur_button_min_w(ui, lbl, MurmurBtn::Quiet, 72.0).clicked() {
+                                    click_builtin = Some(bid);
+                                }
+                            });
+                        });
+                    }
+                    PackCardKind::Custom(cidx) => {
+                        let Some(pack) = settings.vocab.packs.get_mut(cidx) else {
+                            continue;
+                        };
+                        let name = pack.name.clone();
+                        let t_cnt = pack.terms.len();
+                        let r_cnt = pack.replacements.len();
+                        let inspecting = app.vocab_inspect_custom == Some(cidx);
+
+                        subtle_surface_id(ui, ("uni-pack-cu", cidx), vec2(11.0, 9.0), |ui| {
+                            ui.spacing = 5.0;
+                            studio_row(ui, 24.0, |ui| {
+                                ui.spacing = 6.0;
+                                ui.styled_text(
+                                    &name,
+                                    TextStyle::new(12.2).weight(Weight::Semibold),
+                                    ui.surface.text_color(),
+                                );
+                                ui.styled_text(
+                                    "· Custom",
+                                    TextStyle::new(10.2).weight(Weight::Semibold),
+                                    accent_secondary(ui.ctx),
+                                );
+                                ui.spacer();
+                                if murmur_toggle(ui, &mut pack.enabled) {
+                                    dirty = true;
+                                }
+                            });
+                            ui.styled_text(
+                                "User vocabulary pack (fully editable & exportable as JSON)",
+                                TextStyle::new(10.4).truncate(ui.available_width().max(120.0)),
+                                ui.surface.secondary_color().fade(0.64),
+                            );
+                            studio_row(ui, 28.0, |ui| {
+                                ui.spacing = 6.0;
+                                let stat = if !q.is_empty() && *match_hits > 0 {
+                                    format!("{match_hits} matches · {t_cnt}w · {r_cnt}r")
+                                } else {
+                                    format!("{t_cnt} terms · {r_cnt} rules")
+                                };
+                                ui.styled_text(
+                                    &stat,
+                                    TextStyle::new(10.5).weight(Weight::Medium),
+                                    if !q.is_empty() && *match_hits > 0 {
+                                        ui.ctx.theme.accent
+                                    } else if pack.enabled
+                                        && settings.vocab.bias_mode != VocabBiasMode::Off
+                                    {
+                                        accent_secondary(ui.ctx)
+                                    } else {
+                                        ui.surface.secondary_color().fade(0.56)
+                                    },
+                                );
+                                ui.spacer();
+                                let lbl = if inspecting { "Hide ▴" } else { "Edit ▾" };
+                                if murmur_button_min_w(ui, lbl, MurmurBtn::Quiet, 72.0).clicked() {
+                                    click_custom = Some(cidx);
+                                }
+                            });
+                        });
+                    }
+                }
+            }
+        });
+
+        if let Some(bid) = click_builtin {
+            app.vocab_inspect_custom = None;
+            app.vocab_inspect_builtin = if app.vocab_inspect_builtin == Some(bid) {
+                None
+            } else {
+                Some(bid)
+            };
+            app.vocab_builtin_new_term.clear();
+            app.vocab_builtin_new_spoken.clear();
+            app.vocab_builtin_new_written.clear();
+            ui.ctx.request_relayout();
+        }
+        if let Some(ci) = click_custom {
+            app.vocab_inspect_builtin = None;
+            app.vocab_inspect_custom = if app.vocab_inspect_custom == Some(ci) {
+                None
+            } else {
+                Some(ci)
+            };
+            app.selected_pack_idx = ci;
+            app.pack_new_term.clear();
+            app.pack_new_spoken.clear();
+            app.pack_new_written.clear();
+            ui.ctx.request_relayout();
+        }
+    }
+
+    // 2a. Interactive Built-In Pack Editor Drawer (Edit, Save as Custom Copy, Export JSON, Restore Defaults!)
     if let Some(insp_id) = app.vocab_inspect_builtin
         && let Some(spec) = BUILTIN_PACKS.iter().find(|s| s.id == insp_id)
     {
-        let q_insp = app.vocab_search.trim().to_ascii_lowercase();
         let eff_terms = settings.vocab.effective_builtin_terms(insp_id);
         let eff_rules = settings.vocab.effective_builtin_rules(insp_id);
         let is_customized = settings.vocab.builtin_has_customizations(insp_id);
 
         subtle_surface_id(ui, ("builtin-pack-editor", insp_id), vec2(14.0, 12.0), |ui| {
             ui.spacing = 9.0;
-            ui.horizontal_centered(|ui| {
+            studio_row(ui, 30.0, |ui| {
                 ui.spacing = 8.0;
                 ui.styled_text(
-                    &format!("{} — Preset Editor", spec.name),
+                    &format!("{} — Pack Editor", spec.name),
                     TextStyle::new(13.0).weight(Weight::Semibold),
                     ui.surface.text_color(),
                 );
@@ -434,7 +703,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                     ui.surface.secondary_color().fade(0.70),
                 );
                 ui.spacer();
-                if murmur_button(ui, "Export JSON", MurmurBtn::Quiet).clicked() {
+                if murmur_button_min_w(ui, "Export JSON", MurmurBtn::Quiet, 94.0).clicked() {
                     spawn_pick_vocab_export_dialog(
                         app.main_hwnd,
                         app.core.paths.data_dir.clone(),
@@ -445,21 +714,21 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                         Arc::clone(&app.waker_slot),
                     );
                 }
-                if murmur_button(ui, "Clone to Custom", MurmurBtn::Quiet).clicked()
+                if murmur_button_min_w(ui, "Save as Custom", MurmurBtn::Quiet, 114.0).clicked()
                     && let Some(new_idx) = settings.vocab.clone_builtin_to_custom_pack(insp_id)
                 {
-                    app.vocab_tab = 2;
                     app.selected_pack_idx = new_idx;
                     app.vocab_inspect_builtin = None;
+                    app.vocab_inspect_custom = Some(new_idx);
                     dirty = true;
                     ui.ctx.toast(
                         Some(Icon::Check),
-                        format!("Cloned '{}' into Custom Packs", spec.name),
+                        format!("Saved '{}' as an editable Custom Pack", spec.name),
                     );
-                    ui.ctx.request_relayout();
                 }
                 if is_customized
-                    && murmur_button(ui, "Reset Defaults", MurmurBtn::Danger).clicked()
+                    && murmur_button_min_w(ui, "Restore Defaults", MurmurBtn::Danger, 116.0)
+                        .clicked()
                 {
                     settings.vocab.reset_builtin_overrides(insp_id);
                     dirty = true;
@@ -467,9 +736,8 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                         Some(Icon::Check),
                         format!("Restored factory defaults for '{}'", spec.name),
                     );
-                    ui.ctx.request_relayout();
                 }
-                if murmur_button(ui, "Close", MurmurBtn::Quiet).clicked() {
+                if murmur_button_min_w(ui, "Close", MurmurBtn::Quiet, 62.0).clicked() {
                     app.vocab_inspect_builtin = None;
                     ui.ctx.request_relayout();
                 }
@@ -477,9 +745,8 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
 
             hairline(ui);
 
-            // Add custom term directly to this built-in preset
             micro_section_label(ui, "Terms (click × on any term to exclude it)");
-            ui.horizontal_centered(|ui| {
+            studio_row(ui, 30.0, |ui| {
                 ui.spacing = 8.0;
                 let w = (ui.available_width() - 88.0).max(160.0);
                 ui.add(
@@ -487,19 +754,18 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                         .hint(&format!("Add term to {}...", spec.name))
                         .width(w),
                 );
-                if murmur_button(ui, "Add", MurmurBtn::Primary).clicked() {
+                if murmur_button_min_w(ui, "Add", MurmurBtn::Primary, 76.0).clicked() {
                     let term = app.vocab_builtin_new_term.trim().to_string();
                     if !term.is_empty() && settings.vocab.add_builtin_term(insp_id, &term) {
                         app.vocab_builtin_new_term.clear();
                         dirty = true;
-                        ui.ctx.request_relayout();
                     }
                 }
             });
 
             let matched_terms: Vec<String> = eff_terms
                 .iter()
-                .filter(|t| q_insp.is_empty() || t.to_ascii_lowercase().contains(&q_insp))
+                .filter(|t| q.is_empty() || t.to_ascii_lowercase().contains(&q))
                 .cloned()
                 .collect();
             let shown_terms: Vec<String> = matched_terms.iter().take(30).cloned().collect();
@@ -508,12 +774,11 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                 && settings.vocab.remove_builtin_term(insp_id, term)
             {
                 dirty = true;
-                ui.ctx.request_relayout();
             }
             if matched_terms.len() > 30 {
                 ui.styled_text(
                     &format!(
-                        "Showing first 30 of {} matching terms — use the Filter box below to locate & edit any term.",
+                        "Showing first 30 of {} matching terms — use the Filter box above to jump to any term.",
                         matched_terms.len()
                     ),
                     TextStyle::new(10.6),
@@ -523,9 +788,8 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
 
             hairline(ui);
 
-            // Add / override spoken -> written rule inside this built-in preset
             micro_section_label(ui, "Spoken → Written Rules (click × to disable a rule)");
-            ui.horizontal_centered(|ui| {
+            studio_row(ui, 30.0, |ui| {
                 ui.spacing = 8.0;
                 let half = ((ui.available_width() - 92.0) * 0.5).max(110.0);
                 ui.add(
@@ -538,7 +802,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                         .hint("Written form")
                         .width(half),
                 );
-                if murmur_button(ui, "Add", MurmurBtn::Quiet).clicked() {
+                if murmur_button_min_w(ui, "Add", MurmurBtn::Quiet, 76.0).clicked() {
                     let sp = app.vocab_builtin_new_spoken.trim().to_string();
                     let wr = app.vocab_builtin_new_written.trim().to_string();
                     if !sp.is_empty()
@@ -548,7 +812,6 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                         app.vocab_builtin_new_spoken.clear();
                         app.vocab_builtin_new_written.clear();
                         dirty = true;
-                        ui.ctx.request_relayout();
                     }
                 }
             });
@@ -556,9 +819,9 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
             let matched_rules: Vec<ReplacementRule> = eff_rules
                 .iter()
                 .filter(|r| {
-                    q_insp.is_empty()
-                        || r.spoken.to_ascii_lowercase().contains(&q_insp)
-                        || r.written.to_ascii_lowercase().contains(&q_insp)
+                    q.is_empty()
+                        || r.spoken.to_ascii_lowercase().contains(&q)
+                        || r.written.to_ascii_lowercase().contains(&q)
                 })
                 .cloned()
                 .collect();
@@ -568,12 +831,11 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                 && settings.vocab.remove_builtin_rule(insp_id, &rule.spoken)
             {
                 dirty = true;
-                ui.ctx.request_relayout();
             }
             if matched_rules.len() > 12 {
                 ui.styled_text(
                     &format!(
-                        "Showing first 12 of {} matching rules — type in Filter below to narrow down.",
+                        "Showing first 12 of {} matching rules — type in Filter above to narrow down.",
                         matched_rules.len()
                     ),
                     TextStyle::new(10.6),
@@ -583,70 +845,173 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
         });
     }
 
-    // 3. Custom User Packs Quick-Toggle Strip
-    ui.horizontal_centered(|ui| {
-        micro_section_label(ui, "Your Custom Packs");
-        ui.spacer();
-        if murmur_button(ui, "+ New Vocab Pack", MurmurBtn::Quiet).clicked() {
-            app.vocab_tab = 2;
-            app.vocab_creating_pack = true;
-            ui.ctx.request_relayout();
-        }
-    });
-
-    if !settings.vocab.packs.is_empty() {
-        ui.horizontal(|ui| {
-            ui.spacing = 8.0;
-            for (i, pack) in settings.vocab.packs.iter_mut().enumerate() {
-                let meta = format!("{}w · {}r", pack.terms.len(), pack.replacements.len());
-                if glass_toggle_chip(ui, &format!("upack-{i}"), &pack.name, &meta, &mut pack.enabled)
-                {
-                    dirty = true;
+    // 2b. Interactive Custom Pack Editor Drawer
+    if let Some(cidx) = app.vocab_inspect_custom
+        && let Some(pack) = settings.vocab.packs.get_mut(cidx)
+    {
+        let mut delete_pack = false;
+        let pack_name = pack.name.clone();
+        subtle_surface_id(ui, ("custom-pack-editor", cidx), vec2(14.0, 12.0), |ui| {
+            ui.spacing = 9.0;
+            studio_row(ui, 30.0, |ui| {
+                ui.spacing = 8.0;
+                ui.styled_text(
+                    &format!("{pack_name} — Custom Pack Editor"),
+                    TextStyle::new(13.0).weight(Weight::Semibold),
+                    ui.surface.text_color(),
+                );
+                ui.styled_text(
+                    &format!(
+                        "{} terms · {} rules",
+                        pack.terms.len(),
+                        pack.replacements.len()
+                    ),
+                    TextStyle::new(11.0),
+                    ui.surface.secondary_color().fade(0.70),
+                );
+                ui.spacer();
+                if murmur_button_min_w(ui, "Export JSON", MurmurBtn::Quiet, 94.0).clicked() {
+                    let slug: String = pack_name
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() {
+                                c.to_ascii_lowercase()
+                            } else {
+                                '-'
+                            }
+                        })
+                        .collect();
+                    spawn_pick_vocab_export_dialog(
+                        app.main_hwnd,
+                        app.core.paths.data_dir.clone(),
+                        format!("murmur-vocab-{}.json", slug.trim_matches('-')),
+                        None,
+                        Some(cidx),
+                        Arc::clone(&app.vocab_export_req),
+                        Arc::clone(&app.waker_slot),
+                    );
                 }
+                if murmur_button_min_w(ui, "Delete Pack", MurmurBtn::Danger, 96.0).clicked() {
+                    delete_pack = true;
+                }
+                if murmur_button_min_w(ui, "Close", MurmurBtn::Quiet, 62.0).clicked() {
+                    app.vocab_inspect_custom = None;
+                    ui.ctx.request_relayout();
+                }
+            });
+
+            hairline(ui);
+
+            micro_section_label(ui, "Pack Hotwords (boosted during decoding)");
+            studio_row(ui, 30.0, |ui| {
+                ui.spacing = 8.0;
+                let w = (ui.available_width() - 88.0).max(160.0);
+                ui.add(
+                    TextEdit::new(&mut app.pack_new_term)
+                        .hint("Add hotword to this pack...")
+                        .width(w),
+                );
+                if murmur_button_min_w(ui, "Add", MurmurBtn::Primary, 76.0).clicked() {
+                    let t = app.pack_new_term.trim().to_string();
+                    if !t.is_empty() && !pack.terms.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+                        pack.terms.push(t);
+                        app.pack_new_term.clear();
+                        dirty = true;
+                    }
+                }
+            });
+            if let Some(rm) = draw_term_chips(ui, "pk-hw", &pack.terms, &q, dark) {
+                pack.terms.remove(rm);
+                dirty = true;
+            }
+
+            hairline(ui);
+
+            micro_section_label(ui, "Pack Exact Rules (spoken → written)");
+            studio_row(ui, 30.0, |ui| {
+                ui.spacing = 8.0;
+                let half = ((ui.available_width() - 92.0) * 0.5).max(110.0);
+                ui.add(
+                    TextEdit::new(&mut app.pack_new_spoken)
+                        .hint("Spoken phrase")
+                        .width(half),
+                );
+                ui.add(
+                    TextEdit::new(&mut app.pack_new_written)
+                        .hint("Written form")
+                        .width(half),
+                );
+                if murmur_button_min_w(ui, "Add", MurmurBtn::Quiet, 76.0).clicked() {
+                    let sp = app.pack_new_spoken.trim().to_string();
+                    let wr = app.pack_new_written.trim().to_string();
+                    if !sp.is_empty() && !wr.is_empty() {
+                        pack.replacements.push(ReplacementRule {
+                            spoken: sp,
+                            written: wr,
+                        });
+                        app.pack_new_spoken.clear();
+                        app.pack_new_written.clear();
+                        dirty = true;
+                    }
+                }
+            });
+            if let Some(rm) = draw_rule_grid(ui, "pk-rule", &pack.replacements, &q, dark) {
+                pack.replacements.remove(rm);
+                dirty = true;
             }
         });
+
+        if delete_pack {
+            settings.vocab.packs.remove(cidx);
+            app.vocab_inspect_custom = None;
+            dirty = true;
+            ui.ctx
+                .toast(Some(Icon::Trash), format!("Deleted pack '{pack_name}'"));
+        }
     }
 
     ui.space(2.0);
     hairline(ui);
 
-    // 4. Unified Searchable Lexicon Bar: Exact Rules | Priority Hotwords | Custom Packs + Filter
+    // 3. Standalone Personal Overrides (Exact Rules | Priority Hotwords — shares global filter!)
+    if app.vocab_tab > 1 {
+        app.vocab_tab = 0;
+    }
     let rep_label = format!("Exact Rules ({})", settings.vocab.replacements.len());
     let hw_label = format!("Priority Hotwords ({})", settings.vocab.custom_terms.len());
-    let pk_label = format!("Custom Packs ({})", settings.vocab.packs.len());
 
-    ui.horizontal_centered(|ui| {
+    studio_row(ui, 32.0, |ui| {
         ui.spacing = 10.0;
-        let tabs = [rep_label.as_str(), hw_label.as_str(), pk_label.as_str()];
-        let seg_w = if ui.available_width() < 700.0 {
-            390.0
+        micro_section_label(ui, "Personal Overrides");
+        let tabs = [rep_label.as_str(), hw_label.as_str()];
+        let seg_w = if ui.available_width() < 640.0 {
+            280.0
         } else {
-            456.0
+            336.0
         };
-        murmur_segment(ui, &mut app.vocab_tab, &tabs, seg_w);
+        if murmur_segment(ui, &mut app.vocab_tab, &tabs, seg_w) {
+            ui.ctx.request_relayout();
+        }
         ui.spacer();
-        let fw = ui.available_width().clamp(140.0, 250.0);
-        ui.add(
-            TextEdit::new(&mut app.vocab_search)
-                .search()
-                .hint("Filter terms & rules...")
-                .width(fw),
-        );
+        if !q.is_empty() {
+            ui.styled_text(
+                &format!("Filtered by \"{q}\""),
+                TextStyle::new(10.8),
+                ui.ctx.theme.accent,
+            );
+        }
     });
-
-    let q = app.vocab_search.trim().to_ascii_lowercase();
 
     match app.vocab_tab {
         0 => {
             ui.styled_text(
-                "Use Exact Rules when a specific phrase always comes out wrong — Murmur matches the spoken phrase cleanly on word boundaries and outputs your exact written form.",
+                "Personal Exact Rules apply globally on top of all active packs — Murmur matches the spoken phrase cleanly on word boundaries and outputs your exact written form.",
                 TextStyle::new(10.6).wrap(ui.available_width().max(240.0)),
                 ui.surface.secondary_color().fade(0.64),
             );
-            // Standalone Spoken -> Written Replacements
-            ui.horizontal_centered(|ui| {
+            studio_row(ui, 30.0, |ui| {
                 ui.spacing = 8.0;
-                let half = ((ui.available_width() - 90.0) * 0.5).max(120.0);
+                let half = ((ui.available_width() - 92.0) * 0.5).max(120.0);
                 ui.add(
                     TextEdit::new(&mut app.new_rule_spoken)
                         .hint("Spoken phrase (e.g. cube control)")
@@ -657,7 +1022,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                         .hint("Written form (e.g. kubectl)")
                         .width(half),
                 );
-                if murmur_button(ui, "Add", MurmurBtn::Primary).clicked() {
+                if murmur_button_min_w(ui, "Add", MurmurBtn::Primary, 76.0).clicked() {
                     let sp = app.new_rule_spoken.trim().to_string();
                     let wr = app.new_rule_written.trim().to_string();
                     if !sp.is_empty() && !wr.is_empty() {
@@ -678,22 +1043,21 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                 dirty = true;
             }
         }
-        1 => {
+        _ => {
             ui.styled_text(
-                "Use Priority Hotwords for names, brands, drugs, or jargon — top-64 active hotwords get direct priority inside the speech engine's decoder and preserve exact capitalization.",
+                "Personal Priority Hotwords get highest decoder priority (top-64 slots) across TinyASR, local GGUF models, and OpenAI-compatible APIs.",
                 TextStyle::new(10.6).wrap(ui.available_width().max(240.0)),
                 ui.surface.secondary_color().fade(0.64),
             );
-            // Standalone Priority Hotwords
-            ui.horizontal_centered(|ui| {
+            studio_row(ui, 30.0, |ui| {
                 ui.spacing = 8.0;
-                let w = (ui.available_width() - 84.0).max(180.0);
+                let w = (ui.available_width() - 88.0).max(180.0);
                 ui.add(
                     TextEdit::new(&mut app.new_term_input)
                         .hint("Add priority hotword (e.g. Kubernetes, PostgreSQL, GraphQL)...")
                         .width(w),
                 );
-                if murmur_button(ui, "Add", MurmurBtn::Primary).clicked() {
+                if murmur_button_min_w(ui, "Add", MurmurBtn::Primary, 76.0).clicked() {
                     let term = app.new_term_input.trim().to_string();
                     if !term.is_empty()
                         && !settings
@@ -715,263 +1079,12 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                 dirty = true;
             }
         }
-        _ => {
-            // 2: Transparent Pack Inspector, Creator & JSON Import/Export!
-            if app.vocab_creating_pack || settings.vocab.packs.is_empty() {
-                subtle_surface_id(ui, "vocab-create-pack", vec2(14.0, 12.0), |ui| {
-                    ui.spacing = 8.0;
-                    ui.horizontal_centered(|ui| {
-                        ui.styled_text(
-                            "Create or Import a Vocabulary Pack",
-                            TextStyle::new(12.5).weight(Weight::Semibold),
-                            ui.surface.text_color(),
-                        );
-                        ui.spacer();
-                        if murmur_button(ui, "Import JSON", MurmurBtn::Quiet).clicked() {
-                            spawn_pick_vocab_import_dialog(
-                                app.main_hwnd,
-                                app.core.paths.data_dir.clone(),
-                                Arc::clone(&app.vocab_import_path),
-                                Arc::clone(&app.waker_slot),
-                            );
-                        }
-                        if !settings.vocab.packs.is_empty()
-                            && murmur_button(ui, "Close", MurmurBtn::Quiet).clicked()
-                        {
-                            app.vocab_creating_pack = false;
-                            ui.ctx.request_relayout();
-                        }
-                    });
-
-                    ui.styled_text(
-                        "Group related hotwords & spoken→written fixes together so you can switch domains or share presets as JSON.",
-                        TextStyle::new(10.9),
-                        ui.surface.secondary_color().fade(0.62),
-                    );
-
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing = 8.0;
-                        let w = (ui.available_width() - 96.0).max(180.0);
-                        ui.add(
-                            TextEdit::new(&mut app.new_pack_name)
-                                .hint("Pack name (e.g. DevOps, Clinic Notes, Legal)...")
-                                .width(w),
-                        );
-                        if murmur_button(ui, "Create", MurmurBtn::Primary).clicked() {
-                            let name = app.new_pack_name.trim().to_string();
-                            if !name.is_empty() {
-                                settings.vocab.packs.push(VocabPack {
-                                    name,
-                                    enabled: true,
-                                    terms: Vec::new(),
-                                    replacements: Vec::new(),
-                                });
-                                app.selected_pack_idx = settings.vocab.packs.len() - 1;
-                                app.new_pack_name.clear();
-                                app.vocab_creating_pack = false;
-                                dirty = true;
-                            }
-                        }
-                    });
-
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing = 8.0;
-                        ui.caption("Optional starter templates:");
-                        for tpl in STARTER_TEMPLATES {
-                            let exists = settings
-                                .vocab
-                                .packs
-                                .iter()
-                                .any(|p| p.name.eq_ignore_ascii_case(tpl.name));
-                            if !exists
-                                && murmur_button(
-                                    ui,
-                                    &format!(
-                                        "+ {} ({}w · {}r)",
-                                        tpl.name,
-                                        tpl.terms.len(),
-                                        tpl.replacements.len()
-                                    ),
-                                    MurmurBtn::Quiet,
-                                )
-                                .clicked()
-                            {
-                                settings.vocab.packs.push(tpl.instantiate());
-                                app.selected_pack_idx = settings.vocab.packs.len() - 1;
-                                app.vocab_creating_pack = false;
-                                dirty = true;
-                            }
-                        }
-                    });
-                });
-            }
-
-            if !settings.vocab.packs.is_empty() {
-                if app.selected_pack_idx >= settings.vocab.packs.len() {
-                    app.selected_pack_idx = settings.vocab.packs.len() - 1;
-                }
-
-                // Pack selector pills (choose which pack to inspect, edit, export or delete!)
-                ui.horizontal_centered(|ui| {
-                    ui.spacing = 6.0;
-                    ui.caption("Inspect & edit:");
-                    for (i, pack) in settings.vocab.packs.iter().enumerate() {
-                        let sel = i == app.selected_pack_idx;
-                        let st = if sel {
-                            MurmurBtn::Primary
-                        } else {
-                            MurmurBtn::Quiet
-                        };
-                        if murmur_button(ui, &pack.name, st).clicked() {
-                            app.selected_pack_idx = i;
-                        }
-                    }
-                    ui.spacer();
-                    if murmur_button(ui, "Export JSON", MurmurBtn::Quiet).clicked()
-                        && let Some(pack) = settings.vocab.packs.get(app.selected_pack_idx)
-                    {
-                        let slug: String = pack
-                            .name
-                            .chars()
-                            .map(|c| {
-                                if c.is_ascii_alphanumeric() {
-                                    c.to_ascii_lowercase()
-                                } else {
-                                    '-'
-                                }
-                            })
-                            .collect();
-                        spawn_pick_vocab_export_dialog(
-                            app.main_hwnd,
-                            app.core.paths.data_dir.clone(),
-                            format!("murmur-vocab-{}.json", slug.trim_matches('-')),
-                            None,
-                            Some(app.selected_pack_idx),
-                            Arc::clone(&app.vocab_export_req),
-                            Arc::clone(&app.waker_slot),
-                        );
-                    }
-                    if murmur_button(ui, "Delete Pack", MurmurBtn::Danger).clicked() {
-                        settings.vocab.packs.remove(app.selected_pack_idx);
-                        if app.selected_pack_idx > 0
-                            && app.selected_pack_idx >= settings.vocab.packs.len()
-                        {
-                            app.selected_pack_idx -= 1;
-                        }
-                        dirty = true;
-                    }
-                });
-
-                if let Some(pack) = settings.vocab.packs.get_mut(app.selected_pack_idx) {
-                    subtle_surface_id(
-                        ui,
-                        ("vocab-edit-pack", app.selected_pack_idx),
-                        vec2(14.0, 12.0),
-                        |ui| {
-                            ui.spacing = 10.0;
-
-                            // Pack header + live status explanation
-                            ui.horizontal_centered(|ui| {
-                                ui.styled_text(
-                                    &pack.name,
-                                    TextStyle::new(13.5).weight(Weight::Semibold),
-                                    ui.surface.text_color(),
-                                );
-                                ui.styled_text(
-                                    &format!(
-                                        "{} hotwords · {} replacements",
-                                        pack.terms.len(),
-                                        pack.replacements.len()
-                                    ),
-                                    TextStyle::new(11.5),
-                                    ui.surface.secondary_color().fade(0.75),
-                                );
-                                ui.spacer();
-                                ui.styled_text(
-                                    if pack.enabled { "Enabled" } else { "Paused" },
-                                    TextStyle::new(11.5),
-                                    ui.surface.secondary_color(),
-                                );
-                                if murmur_toggle(ui, &mut pack.enabled) {
-                                    dirty = true;
-                                }
-                            });
-
-                            hairline(ui);
-
-                            // Pack Hotwords (transparently visible + editable!)
-                            micro_section_label(ui, "Pack Hotwords (boosted during decoding)");
-                            ui.horizontal_centered(|ui| {
-                                ui.spacing = 8.0;
-                                let w = (ui.available_width() - 84.0).max(160.0);
-                                ui.add(
-                                    TextEdit::new(&mut app.pack_new_term)
-                                        .hint("Add hotword to this pack...")
-                                        .width(w),
-                                );
-                                if murmur_button(ui, "Add", MurmurBtn::Quiet).clicked() {
-                                    let t = app.pack_new_term.trim().to_string();
-                                    if !t.is_empty()
-                                        && !pack.terms.iter().any(|x| x.eq_ignore_ascii_case(&t))
-                                    {
-                                        pack.terms.push(t);
-                                        app.pack_new_term.clear();
-                                        dirty = true;
-                                    }
-                                }
-                            });
-                            if let Some(rm) = draw_term_chips(ui, "pk-hw", &pack.terms, &q, dark) {
-                                pack.terms.remove(rm);
-                                dirty = true;
-                            }
-
-                            hairline(ui);
-
-                            // Pack Exact Replacements (transparently visible + editable!)
-                            micro_section_label(ui, "Pack Replacements (exact spoken → written)");
-                            ui.horizontal_centered(|ui| {
-                                ui.spacing = 8.0;
-                                let half = ((ui.available_width() - 90.0) * 0.5).max(110.0);
-                                ui.add(
-                                    TextEdit::new(&mut app.pack_new_spoken)
-                                        .hint("Spoken phrase")
-                                        .width(half),
-                                );
-                                ui.add(
-                                    TextEdit::new(&mut app.pack_new_written)
-                                        .hint("Written form")
-                                        .width(half),
-                                );
-                                if murmur_button(ui, "Add", MurmurBtn::Quiet).clicked() {
-                                    let sp = app.pack_new_spoken.trim().to_string();
-                                    let wr = app.pack_new_written.trim().to_string();
-                                    if !sp.is_empty() && !wr.is_empty() {
-                                        pack.replacements.push(ReplacementRule {
-                                            spoken: sp,
-                                            written: wr,
-                                        });
-                                        app.pack_new_spoken.clear();
-                                        app.pack_new_written.clear();
-                                        dirty = true;
-                                    }
-                                }
-                            });
-                            if let Some(rm) =
-                                draw_rule_grid(ui, "pk-rule", &pack.replacements, &q, dark)
-                            {
-                                pack.replacements.remove(rm);
-                                dirty = true;
-                            }
-                        },
-                    );
-                }
-            }
-        }
     }
 
     if dirty {
         *app.core.settings.lock() = settings;
         app.core.save_settings();
+        ui.ctx.request_relayout();
     } else if slider_changed {
         *app.core.settings.lock() = settings;
         app.schedule_debounced_save(ui.ctx.time);
@@ -1075,7 +1188,7 @@ fn compact_rule_pill(
         .pointer
         .map(|pt| rect.contains(pt))
         .unwrap_or(false);
-    let ht = ui.ctx.animate_bool(id.with("h"), row_hov, Tuning::SNAP);
+    let ht = ui.ctx.animate_bool(id.with("h"), row_hov, anim_tuning(0.11));
 
     let close_r =
         Rect::from_center_size(vec2(rect.max.x - 17.0, rect.center().y), vec2(22.0, 22.0));
@@ -1083,7 +1196,9 @@ fn compact_rule_pill(
     if cr.hovered {
         ui.ctx.cursor = Cursor::Pointer;
     }
-    let ch = ui.ctx.animate_bool(id.with("dh"), cr.hovered, Tuning::SNAP);
+    let ch = ui
+        .ctx
+        .animate_bool(id.with("dh"), cr.hovered, anim_tuning(0.11));
 
     let sp_style = TextStyle::new(12.0).weight(Weight::Regular);
     let ar_style = TextStyle::new(11.0).weight(Weight::Regular);
@@ -1152,7 +1267,9 @@ fn removable_term_chip(ui: &mut Ui, salt: &str, idx: usize, term: &str, dark: bo
     if r.hovered {
         ui.ctx.cursor = Cursor::Pointer;
     }
-    let hov = ui.ctx.animate_bool(id.with("h"), r.hovered, Tuning::SNAP);
+    let hov = ui
+        .ctx
+        .animate_bool(id.with("h"), r.hovered, anim_tuning(0.11));
     let txt_col = ui.surface.text_color();
     let ico_col = ui.surface.secondary_color().lerp(Color::hex(0xF87171), hov);
     let mut p = ui.painter();

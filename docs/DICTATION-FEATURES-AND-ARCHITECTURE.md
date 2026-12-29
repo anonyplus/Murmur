@@ -1,6 +1,6 @@
 # Dictation Features, Competitive Research & Systems Architecture
 
-**Project:** Murmur (`anonyplus/Murmur`) — Pure-Rust, local-first Liquid Glass dictation studio for Windows  
+**Project:** Murmur (`anonyplus/Murmur`) — Pure-Rust, local-first dictation studio for Windows  
 **Scope:** Competitive landscape analysis, spoken punctuation & clinical command disambiguation, vocabulary biasing strategy, and strict architectural separation between Murmur's deterministic **Front-End / App Layer** and future **ASR Model / Back-End Layer** work.
 
 ---

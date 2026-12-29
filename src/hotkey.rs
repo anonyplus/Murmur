@@ -11,7 +11,7 @@
 //!   anchor and NEVER backspaces over manual user edits!
 
 use anyhow::{Result, anyhow};
-use handy_keys::{Hotkey, HotkeyId, HotkeyManager, HotkeyState, KeyboardListener};
+use handy_keys::{Hotkey, HotkeyId, HotkeyManager, HotkeyState, KeyboardListener, Modifiers};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,6 +57,7 @@ enum Cmd {
 pub struct GlobalHotkeyService {
     tx: Mutex<Sender<Cmd>>,
     capturing: Arc<AtomicBool>,
+    capture_preview: Arc<Mutex<String>>,
     #[cfg(windows)]
     observer: Option<win_input_observer::PassiveObserver>,
 }
@@ -226,6 +227,7 @@ impl GlobalHotkeyService {
         Ok(Self {
             tx: Mutex::new(cmd_tx),
             capturing: Arc::new(AtomicBool::new(false)),
+            capture_preview: Arc::new(Mutex::new(String::new())),
             #[cfg(windows)]
             observer,
         })
@@ -284,31 +286,98 @@ impl GlobalHotkeyService {
         self.capturing.load(Ordering::Relaxed)
     }
 
-    /// Capture the next pressed key combination for Settings UI hotkey rebinding.
-    pub fn capture_next_hotkey(&self, on_captured: Arc<dyn Fn(Option<String>) + Send + Sync>) {
+    /// Live preview string of currently held keys during shortcut recording (e.g. `"Ctrl+Alt+…"`).
+    pub fn capture_preview_text(&self) -> String {
+        self.capture_preview.lock().clone()
+    }
+
+    /// Cancel an active shortcut recording cleanly.
+    pub fn cancel_capture(&self) {
+        self.capturing.store(false, Ordering::SeqCst);
+        self.capture_preview.lock().clear();
+    }
+
+    /// Capture ANY pressed key combination (multi-modifier + key, function key, single key,
+    /// or modifier-only chord released cleanly) for Settings UI hotkey rebinding!
+    ///
+    /// Unlike naive keydown capture (which exits on the first `Ctrl` keydown before you can
+    /// finish pressing `Ctrl+Shift+D`), this waits through modifier presses, displays live
+    /// held modifiers, and commits immediately on any non-modifier key (or on full release
+    /// if a modifier-only combo was held). Pressing bare `Escape` cancels.
+    pub fn capture_next_hotkey(
+        &self,
+        on_progress: Arc<dyn Fn() + Send + Sync>,
+        on_captured: Arc<dyn Fn(Option<String>) + Send + Sync>,
+    ) {
         if self.capturing.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.capture_preview.lock().clear();
         let capturing = Arc::clone(&self.capturing);
+        let preview = Arc::clone(&self.capture_preview);
         thread::Builder::new()
             .name("hotkey-capture".into())
             .spawn(move || {
                 let mut result: Option<String> = None;
+                let mut best_mod_only: Option<String> = None;
+                let mut max_mod_bits = 0u32;
+
                 if let Ok(listener) = KeyboardListener::new() {
-                    let deadline = std::time::Instant::now() + Duration::from_secs(8);
-                    while std::time::Instant::now() < deadline {
-                        if let Some(ev) = listener.try_recv()
-                            && ev.is_key_down
-                                && let Ok(hk) = ev.as_hotkey() {
-                                    let s = hk.to_string();
-                                    if !s.eq_ignore_ascii_case("Escape") {
-                                        result = Some(s);
+                    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+                    while capturing.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                        while let Some(ev) = listener.try_recv() {
+                            if ev.is_key_down {
+                                if let Ok(hk) = ev.as_hotkey() {
+                                    if let Some(key) = hk.key {
+                                        // Bare Escape cancels cleanly; Ctrl/Alt+Escape or any other combo commits!
+                                        if hk.modifiers.is_empty()
+                                            && key.to_string().eq_ignore_ascii_case("Escape")
+                                        {
+                                            capturing.store(false, Ordering::SeqCst);
+                                            result = None;
+                                            break;
+                                        }
+                                        let norm_mods = normalize_either_side_modifiers(hk.modifiers);
+                                        let formatted = format_windows_hotkey(norm_mods, Some(key));
+                                        result = Some(formatted);
+                                        capturing.store(false, Ordering::SeqCst);
+                                        break;
+                                    } else if !hk.modifiers.is_empty() {
+                                        // Pure modifier held so far — keep waiting for the main key!
+                                        let bits = hk.modifiers.bits().count_ones();
+                                        let disp = format_windows_hotkey(
+                                            normalize_either_side_modifiers(hk.modifiers),
+                                            None,
+                                        );
+                                        if bits >= max_mod_bits {
+                                            max_mod_bits = bits;
+                                            best_mod_only = Some(format_windows_hotkey(
+                                                if bits == 1 {
+                                                    hk.modifiers
+                                                } else {
+                                                    normalize_either_side_modifiers(hk.modifiers)
+                                                },
+                                                None,
+                                            ));
+                                        }
+                                        *preview.lock() = format!("{disp}+…");
+                                        on_progress();
                                     }
-                                    break;
                                 }
-                        thread::sleep(Duration::from_millis(15));
+                            } else if ev.modifiers.is_empty() && best_mod_only.is_some() {
+                                // All keys released after holding a modifier-only chord (e.g. Ctrl+Win or Right Alt)!
+                                result = best_mod_only.take();
+                                capturing.store(false, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                        if !capturing.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(12));
                     }
                 }
+                preview.lock().clear();
                 capturing.store(false, Ordering::SeqCst);
                 on_captured(result);
             })
@@ -322,6 +391,65 @@ impl GlobalHotkeyService {
         }
         let _ = self.tx.lock().send(Cmd::Shutdown);
     }
+}
+
+/// Convert side-specific flags (`CtrlLeft`) into ergonomic either-side flags (`Ctrl`) for multi-key combos.
+fn normalize_either_side_modifiers(m: Modifiers) -> Modifiers {
+    let mut out = Modifiers::empty();
+    if m.intersects(Modifiers::CTRL) {
+        out |= Modifiers::CTRL;
+    }
+    if m.intersects(Modifiers::OPT) {
+        out |= Modifiers::OPT;
+    }
+    if m.intersects(Modifiers::SHIFT) {
+        out |= Modifiers::SHIFT;
+    }
+    if m.intersects(Modifiers::CMD) {
+        out |= Modifiers::CMD;
+    }
+    if m.contains(Modifiers::FN) {
+        out |= Modifiers::FN;
+    }
+    out
+}
+
+/// Format a `handy-keys` hotkey using natural Windows labels (`Alt`, `Win`, `Ctrl`, `Shift`)
+/// that parse cleanly back via `str::parse::<Hotkey>()`.
+fn format_windows_hotkey(mods: Modifiers, key: Option<handy_keys::Key>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if mods.contains(Modifiers::CTRL) {
+        parts.push("Ctrl".into());
+    } else if mods.contains(Modifiers::CTRL_LEFT) {
+        parts.push("CtrlLeft".into());
+    } else if mods.contains(Modifiers::CTRL_RIGHT) {
+        parts.push("CtrlRight".into());
+    }
+    if mods.contains(Modifiers::OPT) {
+        parts.push("Alt".into());
+    } else if mods.contains(Modifiers::OPT_LEFT) {
+        parts.push("AltLeft".into());
+    } else if mods.contains(Modifiers::OPT_RIGHT) {
+        parts.push("AltRight".into());
+    }
+    if mods.contains(Modifiers::SHIFT) {
+        parts.push("Shift".into());
+    } else if mods.contains(Modifiers::SHIFT_LEFT) {
+        parts.push("ShiftLeft".into());
+    } else if mods.contains(Modifiers::SHIFT_RIGHT) {
+        parts.push("ShiftRight".into());
+    }
+    if mods.contains(Modifiers::CMD) {
+        parts.push("Win".into());
+    } else if mods.contains(Modifiers::CMD_LEFT) {
+        parts.push("WinLeft".into());
+    } else if mods.contains(Modifiers::CMD_RIGHT) {
+        parts.push("WinRight".into());
+    }
+    if let Some(k) = key {
+        parts.push(k.to_string());
+    }
+    parts.join("+")
 }
 
 #[cfg(windows)]

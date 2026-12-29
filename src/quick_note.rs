@@ -14,6 +14,7 @@
 //! - Header action bar: `Rec`/`Stop`, warm-gold `★` Star (syncs to SQLite History),
 //!   `Copy` (with 1.6 s `"Copied ✓"` feedback), undoable `Clear`, and `×` Close.
 
+use crate::settings::{ColorTheme, QuickNoteAppearance, QuickNoteCorner};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -64,7 +65,9 @@ enum NoteCommand {
     },
     ApplyTheme {
         dark_mode: bool,
+        color_theme: ColorTheme,
         accent_rgb: (u8, u8, u8),
+        appearance: QuickNoteAppearance,
     },
     Destroy,
 }
@@ -138,7 +141,13 @@ impl QuickNoteWindow {
         }
     }
 
-    pub fn spawn(dark_mode: bool, accent_rgb: (u8, u8, u8), callbacks: QuickNoteCallbacks) -> Self {
+    pub fn spawn(
+        dark_mode: bool,
+        color_theme: ColorTheme,
+        accent_rgb: (u8, u8, u8),
+        appearance: QuickNoteAppearance,
+        callbacks: QuickNoteCallbacks,
+    ) -> Self {
         let shared = Arc::new(Mutex::new(SharedNoteState {
             enabled: true,
             text: String::new(),
@@ -165,7 +174,7 @@ impl QuickNoteWindow {
         }));
 
         #[cfg(not(windows))]
-        let _ = callbacks;
+        let _ = (color_theme, appearance, callbacks);
 
         #[cfg(windows)]
         let hwnd_atomic = Arc::new(AtomicIsize::new(0));
@@ -182,7 +191,15 @@ impl QuickNoteWindow {
                 .name("murmur-quick-note".into())
                 .spawn(move || {
                     win32_note::run_quick_note_thread(
-                        sh, hw, vis, dark_mode, accent_rgb, callbacks, ready_tx,
+                        sh,
+                        hw,
+                        vis,
+                        dark_mode,
+                        color_theme,
+                        accent_rgb,
+                        appearance,
+                        callbacks,
+                        ready_tx,
                     );
                 })
                 .is_ok()
@@ -437,8 +454,14 @@ impl QuickNoteWindow {
         }
     }
 
-    /// Sync Dark/Light mode and palette accent RGB live with Murmur's Appearance settings.
-    pub fn apply_theme(&self, dark_mode: bool, accent_rgb: (u8, u8, u8)) {
+    /// Sync Dark/Light mode, ColorTheme, accent RGB, and Quick Note Appearance live with Settings.
+    pub fn apply_theme(
+        &self,
+        dark_mode: bool,
+        color_theme: ColorTheme,
+        accent_rgb: (u8, u8, u8),
+        appearance: QuickNoteAppearance,
+    ) {
         #[cfg(windows)]
         {
             {
@@ -448,13 +471,16 @@ impl QuickNoteWindow {
                 }
                 s.queue.push_back(NoteCommand::ApplyTheme {
                     dark_mode,
+                    color_theme,
                     accent_rgb,
+                    appearance,
                 });
             }
             self.notify_thread();
         }
         #[cfg(not(windows))]
         {
+            let _ = (color_theme, appearance);
             let mut s = self.shared.lock();
             if !s.enabled {
                 return;
@@ -759,13 +785,14 @@ mod win32_note {
     };
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
-        CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DT_CENTER,
-        DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC,
-        DeleteObject, DrawTextW, Ellipse, EndPaint, FF_SWISS, FW_MEDIUM, FW_REGULAR, FW_SEMIBOLD,
-        FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, HDC, HFONT, InvalidateRect, LineTo,
-        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MoveToEx,
-        NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_NULL, PS_SOLID, Polygon, RoundRect,
-        SRCCOPY, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+        CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
+        DEFAULT_CHARSET, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+        DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_SWISS,
+        FW_MEDIUM, FW_REGULAR, FW_SEMIBOLD, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH,
+        HDC, HFONT, InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MonitorFromPoint, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+        Polygon, RoundRect, SRCCOPY, ScreenToClient, SelectObject, SetBkColor,
+        SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -784,17 +811,18 @@ mod win32_note {
         GWLP_WNDPROC, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
         GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
         GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
-        HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-        IsWindowVisible, KillTimer, LoadCursorW, MINMAXINFO, MSG, MoveWindow, PostQuitMessage,
-        RegisterClassExW, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow,
-        SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow,
-        TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-        WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-        WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE,
-        WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SIZE,
-        WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_RIGHT, WS_EX_RTLREADING,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
+        HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
+        IDC_HAND, IsWindowVisible, KillTimer, LWA_ALPHA, LoadCursorW, MINMAXINFO, MSG, MoveWindow,
+        PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor,
+        SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+        SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WA_INACTIVE,
+        WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
+        WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+        WM_PAINT, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WNDPROC,
+        WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_RIGHT, WS_EX_RTLREADING, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
     };
 
     pub const WM_NOTE_SYNC: u32 = WM_APP + 51;
@@ -893,44 +921,56 @@ mod win32_note {
         btn_pressed_bg: (u8, u8, u8),
     }
 
-    fn build_palette(dark: bool, accent: (u8, u8, u8)) -> ThemePalette {
+    fn build_palette(dark: bool, theme: ColorTheme, accent: (u8, u8, u8)) -> ThemePalette {
+        // Match Murmur's main Studio Glass dashboard palettes closely (subtle tonal depth,
+        // calm obsidian/chalk backgrounds, crisp chamfered edges, zero harsh opaque boxes!).
+        let frame_bg = match (theme, dark) {
+            (ColorTheme::StudioAmber, true) => (14, 13, 15),
+            (ColorTheme::StudioAmber, false) => (243, 239, 232),
+            (ColorTheme::MineralJade, true) => (10, 15, 18),
+            (ColorTheme::MineralJade, false) => (237, 242, 245),
+            (ColorTheme::Rosewood, true) => (16, 12, 15),
+            (ColorTheme::Rosewood, false) => (244, 238, 241),
+            (ColorTheme::Monochrome, true) => (12, 13, 16),
+            (ColorTheme::Monochrome, false) => (244, 245, 248),
+        };
         if dark {
-            let frame_bg = (14, 16, 21); // #0E1015 Studio Glass Dark
+            let editor_bg = blend_rgb(frame_bg, (255, 255, 255), 0.036);
             ThemePalette {
                 frame_bg,
-                editor_bg: (20, 23, 31),
+                editor_bg,
                 editor_fg: (241, 244, 250),
-                editor_border: (36, 42, 56),
-                divider: (29, 34, 46),
-                catchlight: blend_rgb((72, 82, 102), accent, 0.22),
-                dwm_border: blend_rgb((44, 51, 66), accent, 0.14),
+                editor_border: blend_rgb(frame_bg, (255, 255, 255), 0.095),
+                divider: blend_rgb(frame_bg, (255, 255, 255), 0.070),
+                catchlight: blend_rgb(frame_bg, (255, 255, 255), 0.24),
+                dwm_border: blend_rgb(blend_rgb(frame_bg, (255, 255, 255), 0.14), accent, 0.12),
                 text_primary: (243, 245, 250),
-                text_secondary: (150, 160, 180),
-                text_muted: (106, 116, 136),
-                btn_bg: (24, 28, 38),
-                btn_border: (44, 51, 67),
-                btn_hover_bg: (36, 42, 57),
-                btn_hover_border: (66, 76, 98),
-                btn_pressed_bg: (46, 54, 72),
+                text_secondary: (152, 160, 176),
+                text_muted: (106, 114, 130),
+                btn_bg: blend_rgb(frame_bg, (255, 255, 255), 0.055),
+                btn_border: blend_rgb(frame_bg, (255, 255, 255), 0.12),
+                btn_hover_bg: blend_rgb(frame_bg, (255, 255, 255), 0.105),
+                btn_hover_border: blend_rgb(frame_bg, (255, 255, 255), 0.22),
+                btn_pressed_bg: blend_rgb(frame_bg, (255, 255, 255), 0.14),
             }
         } else {
-            let frame_bg = (246, 247, 250); // #F6F7FA Studio Glass Light
+            let editor_bg = blend_rgb(frame_bg, (255, 255, 255), 0.62);
             ThemePalette {
                 frame_bg,
-                editor_bg: (255, 255, 255),
-                editor_fg: (18, 22, 32),
-                editor_border: (220, 225, 234),
-                divider: (226, 230, 238),
+                editor_bg,
+                editor_fg: (18, 22, 30),
+                editor_border: blend_rgb(frame_bg, (0, 0, 0), 0.095),
+                divider: blend_rgb(frame_bg, (0, 0, 0), 0.075),
                 catchlight: (255, 255, 255),
-                dwm_border: blend_rgb((204, 210, 222), accent, 0.12),
-                text_primary: (18, 22, 32),
-                text_secondary: (86, 96, 116),
-                text_muted: (122, 132, 150),
-                btn_bg: (236, 239, 246),
-                btn_border: (212, 218, 229),
-                btn_hover_bg: (224, 229, 239),
-                btn_hover_border: (188, 196, 212),
-                btn_pressed_bg: (213, 219, 232),
+                dwm_border: blend_rgb(blend_rgb(frame_bg, (0, 0, 0), 0.14), accent, 0.10),
+                text_primary: (18, 22, 30),
+                text_secondary: (84, 92, 108),
+                text_muted: (122, 130, 146),
+                btn_bg: blend_rgb(frame_bg, (0, 0, 0), 0.042),
+                btn_border: blend_rgb(frame_bg, (0, 0, 0), 0.11),
+                btn_hover_bg: blend_rgb(frame_bg, (0, 0, 0), 0.080),
+                btn_hover_border: blend_rgb(frame_bg, (0, 0, 0), 0.18),
+                btn_pressed_bg: blend_rgb(frame_bg, (0, 0, 0), 0.115),
             }
         }
     }
@@ -1030,13 +1070,18 @@ mod win32_note {
     }
 
     impl Fonts {
-        unsafe fn create(dpi: u32) -> Self {
+        unsafe fn create(dpi: u32, font_size_tier: u8) -> Self {
+            let edit_px = match font_size_tier {
+                0 => 13,
+                2 => 17,
+                _ => 15,
+            };
             unsafe {
                 Self {
                     title: make_font(scale(14, dpi), FW_SEMIBOLD),
                     ui: make_font(scale(12, dpi), FW_MEDIUM),
                     meta: make_font(scale(11, dpi), FW_REGULAR),
-                    edit: make_font(scale(15, dpi), FW_REGULAR),
+                    edit: make_font(scale(edit_px, dpi), FW_REGULAR),
                 }
             }
         }
@@ -1092,7 +1137,9 @@ mod win32_note {
         edit_hwnd: HWND,
         dpi: u32,
         dark_mode: bool,
+        color_theme: ColorTheme,
         accent_rgb: (u8, u8, u8),
+        appearance: QuickNoteAppearance,
         fonts: Fonts,
         edit_bg_brush: HBRUSH,
         cursor_hand: *mut core::ffi::c_void,
@@ -1133,7 +1180,7 @@ mod win32_note {
 
     impl WindowState {
         fn palette(&self) -> ThemePalette {
-            build_palette(self.dark_mode, self.accent_rgb)
+            build_palette(self.dark_mode, self.color_theme, self.accent_rgb)
         }
 
         fn header_buttons(&self, client_w: i32) -> [ButtonHit; 5] {
@@ -1251,6 +1298,58 @@ mod win32_note {
                     &border_col as *const COLORREF as *const core::ffi::c_void,
                     std::mem::size_of::<COLORREF>() as u32,
                 );
+
+                // Smooth configurable Studio Glass translucency (`68%..=100%`)
+                let alpha = (self.appearance.opacity.clamp(0.68, 1.0) * 255.0).round() as u8;
+                let _ = SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA);
+
+                // Dynamic always-on-top pin preference
+                let z_after = if self.appearance.always_on_top {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                };
+                SetWindowPos(
+                    self.hwnd,
+                    z_after,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+
+                self.apply_corner_region();
+            }
+        }
+
+        unsafe fn apply_corner_region(&self) {
+            unsafe {
+                let mut rc: RECT = std::mem::zeroed();
+                if GetClientRect(self.hwnd, &mut rc) == 0 {
+                    return;
+                }
+                let w = rc.right - rc.left;
+                let h = rc.bottom - rc.top;
+                if w <= 0 || h <= 0 {
+                    return;
+                }
+                match self.appearance.corner_style {
+                    QuickNoteCorner::Crisp => {
+                        // Native Win11 DWM rounded corner + crisp OS drop shadow
+                        let _ = SetWindowRgn(self.hwnd, ptr::null_mut(), 1);
+                    }
+                    QuickNoteCorner::Rounded | QuickNoteCorner::ExtraRounded => {
+                        let r = scale(self.appearance.corner_style.radius_px(), self.dpi);
+                        let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2);
+                        if !rgn.is_null() {
+                            // Windows owns `rgn` once `SetWindowRgn` succeeds!
+                            if SetWindowRgn(self.hwnd, rgn, 1) == 0 {
+                                DeleteObject(rgn);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1791,10 +1890,15 @@ mod win32_note {
                 }
                 NoteCommand::ApplyTheme {
                     dark_mode,
+                    color_theme,
                     accent_rgb,
+                    appearance,
                 } => {
+                    let font_changed = appearance.font_size != self.appearance.font_size;
                     self.dark_mode = dark_mode;
+                    self.color_theme = color_theme;
                     self.accent_rgb = accent_rgb;
+                    self.appearance = appearance;
                     let pal = self.palette();
                     unsafe {
                         let new_brush = CreateSolidBrush(rgb_tuple(pal.editor_bg));
@@ -1803,6 +1907,18 @@ mod win32_note {
                                 DeleteObject(self.edit_bg_brush);
                             }
                             self.edit_bg_brush = new_brush;
+                        }
+                        if font_changed {
+                            let new_fonts = Fonts::create(self.dpi, self.appearance.font_size);
+                            if !self.edit_hwnd.is_null() {
+                                SendMessageW(
+                                    self.edit_hwnd,
+                                    WM_SETFONT,
+                                    new_fonts.edit as usize,
+                                    1,
+                                );
+                            }
+                            self.fonts = new_fonts;
                         }
                         self.apply_dwm_attributes();
                         self.invalidate_all();
@@ -1876,22 +1992,37 @@ mod win32_note {
                 FillRect(dc, &frame_rc, bg_brush);
                 DeleteObject(bg_brush);
 
-                // 2. Crisp 1 px top specular catchlight
+                // 2. Crisp Studio Glass outer rounded hairline frame + top specular catchlight
+                let outer_r = scale(self.appearance.corner_style.radius_px(), dpi);
+                if self.appearance.corner_style != QuickNoteCorner::Crisp {
+                    let pen = CreatePen(PS_SOLID, 1, rgb_tuple(pal.dwm_border));
+                    let old_p = SelectObject(dc, pen);
+                    let old_b = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                    RoundRect(dc, 0, 0, w, h, outer_r * 2, outer_r * 2);
+                    SelectObject(dc, old_p);
+                    SelectObject(dc, old_b);
+                    DeleteObject(pen);
+                }
+                let catch_inset = outer_r.max(scale(14, dpi));
                 let catch_rc = RECT {
-                    left: 0,
-                    top: 0,
-                    right: w,
-                    bottom: 1,
+                    left: catch_inset,
+                    top: 1,
+                    right: (w - catch_inset).max(catch_inset),
+                    bottom: 2,
                 };
                 let catch_brush = CreateSolidBrush(rgb_tuple(pal.catchlight));
                 FillRect(dc, &catch_rc, catch_brush);
                 DeleteObject(catch_brush);
 
-                // 3. Recessed rounded glass editor card framing the child EDIT control
-                let well_x = scale(10, dpi);
+                // 3. Recessed rounded glass editor well matching Murmur's subtle_surface cards
+                let well_x = scale(12, dpi);
                 let well_top = header_h + scale(2, dpi);
                 let well_bottom = (h - footer_h - scale(2, dpi)).max(well_top + 10);
-                let well_r = scale(10, dpi);
+                let well_r = match self.appearance.corner_style {
+                    QuickNoteCorner::Crisp => scale(8, dpi),
+                    QuickNoteCorner::Rounded => scale(12, dpi),
+                    QuickNoteCorner::ExtraRounded => scale(16, dpi),
+                };
                 draw_rounded_rect(
                     dc,
                     RECT {
@@ -1908,16 +2039,16 @@ mod win32_note {
                 // 4. Subtle header & footer hairline dividers
                 let div_brush = CreateSolidBrush(rgb_tuple(pal.divider));
                 let h_div = RECT {
-                    left: scale(10, dpi),
+                    left: scale(14, dpi),
                     top: header_h - 1,
-                    right: (w - scale(10, dpi)).max(scale(10, dpi)),
+                    right: (w - scale(14, dpi)).max(scale(14, dpi)),
                     bottom: header_h,
                 };
                 FillRect(dc, &h_div, div_brush);
                 let f_div = RECT {
-                    left: scale(10, dpi),
+                    left: scale(14, dpi),
                     top: h - footer_h,
-                    right: (w - scale(10, dpi)).max(scale(10, dpi)),
+                    right: (w - scale(14, dpi)).max(scale(14, dpi)),
                     bottom: h - footer_h + 1,
                 };
                 FillRect(dc, &f_div, div_brush);
@@ -1930,31 +2061,53 @@ mod win32_note {
                     self.paint_header_button(dc, btn, &pal);
                 }
 
-                // 6. Header left: pulsing status dot + "Quick Note" + compact status text
-                let dot_cx = scale(18, dpi);
-                let dot_cy = header_h / 2;
-                let pulse = 0.5 + 0.5 * ((self.pulse_tick as f32) * 0.34).sin();
-                let dot_rgb = if self.recording {
+                // 6. Header left: Murmur signature 3-bar acoustic logo mark + lowercase "quick note"
+                let mark_x = scale(16, dpi);
+                let mark_cy = header_h / 2;
+                let phase = (self.pulse_tick as f32) * 0.34;
+                let bar_rgb = if self.recording {
                     (242, 95, 92) // Crimson #F25F5C
                 } else if self.transcribing {
-                    self.accent_rgb
-                } else if !self.current_text.is_empty() {
-                    (52, 211, 153) // Subtle emerald when note has content
+                    (245, 165, 36) // Warm amber finalizing pulse
                 } else {
-                    pal.text_muted
+                    self.accent_rgb
                 };
-
-                if self.recording || self.transcribing {
-                    let halo_col = blend_rgb(pal.frame_bg, dot_rgb, 0.18 + 0.22 * pulse);
-                    let hr = scale(7, dpi);
-                    draw_filled_circle(dc, dot_cx, dot_cy, hr, rgb_tuple(halo_col));
+                let bar_hs: [i32; 3] = if self.recording {
+                    [
+                        scale((8.0 + 4.5 * phase.sin().abs()).round() as i32, dpi),
+                        scale((12.0 + 5.0 * (phase + 1.1).sin().abs()).round() as i32, dpi),
+                        scale((9.0 + 4.5 * (phase + 2.2).sin().abs()).round() as i32, dpi),
+                    ]
+                } else if self.transcribing {
+                    [
+                        scale((8.0 + 3.0 * phase.sin().abs()).round() as i32, dpi),
+                        scale((14.0 + 3.0 * (phase + 0.9).sin().abs()).round() as i32, dpi),
+                        scale((10.0 + 3.0 * (phase + 1.8).sin().abs()).round() as i32, dpi),
+                    ]
+                } else {
+                    [scale(8, dpi), scale(14, dpi), scale(10, dpi)]
+                };
+                let bw = scale(3, dpi).max(2);
+                let bgap = scale(5, dpi).max(4);
+                for (i, bh) in bar_hs.iter().enumerate() {
+                    let bx = mark_x + (i as i32) * bgap;
+                    let col = if i == 1 {
+                        bar_rgb
+                    } else {
+                        blend_rgb(pal.frame_bg, bar_rgb, 0.78)
+                    };
+                    let br = RECT {
+                        left: bx,
+                        top: mark_cy - bh / 2,
+                        right: bx + bw,
+                        bottom: mark_cy + (bh + 1) / 2,
+                    };
+                    draw_rounded_rect(dc, br, bw / 2 + 1, rgb_tuple(col), rgb_tuple(col));
                 }
-                let core_r = scale(4, dpi).max(3);
-                draw_filled_circle(dc, dot_cx, dot_cy, core_r, rgb_tuple(dot_rgb));
 
                 SetBkMode(dc, TRANSPARENT as i32);
-                let title_left = dot_cx + scale(11, dpi);
-                let title_w = scale(78, dpi);
+                let title_left = mark_x + bgap * 3 + scale(6, dpi);
+                let title_w = scale(74, dpi);
                 let max_title_right = (buttons_left - scale(6, dpi)).max(title_left);
                 let title_right = (title_left + title_w).min(max_title_right);
 
@@ -1966,7 +2119,7 @@ mod win32_note {
                     right: title_right,
                     bottom: header_h,
                 };
-                let title_wstr = to_wide_null("Quick Note");
+                let title_wstr = to_wide_null("quick note");
                 DrawTextW(
                     dc,
                     title_wstr.as_ptr(),
@@ -2262,26 +2415,6 @@ mod win32_note {
         }
     }
 
-    unsafe fn draw_filled_circle(dc: HDC, cx: i32, cy: i32, radius: i32, fill: COLORREF) {
-        unsafe {
-            let pen = CreatePen(PS_NULL, 0, fill);
-            let brush = CreateSolidBrush(fill);
-            let old_p = SelectObject(dc, pen);
-            let old_b = SelectObject(dc, brush);
-            Ellipse(
-                dc,
-                cx - radius,
-                cy - radius,
-                cx + radius + 1,
-                cy + radius + 1,
-            );
-            SelectObject(dc, old_p);
-            SelectObject(dc, old_b);
-            DeleteObject(pen);
-            DeleteObject(brush);
-        }
-    }
-
     unsafe fn draw_star_icon(
         dc: HDC,
         cx: i32,
@@ -2443,7 +2576,7 @@ mod win32_note {
                 if new_dpi >= 72 {
                     st.dpi = new_dpi;
                     unsafe {
-                        let new_fonts = Fonts::create(new_dpi);
+                        let new_fonts = Fonts::create(new_dpi, st.appearance.font_size);
                         if !st.edit_hwnd.is_null() {
                             SendMessageW(st.edit_hwnd, WM_SETFONT, new_fonts.edit as usize, 1);
                         }
@@ -2461,6 +2594,7 @@ mod win32_note {
                                 SWP_NOZORDER | SWP_NOACTIVATE,
                             );
                         }
+                        st.apply_corner_region();
                         st.layout_editor();
                         st.invalidate_all();
                     }
@@ -2469,6 +2603,7 @@ mod win32_note {
             }
             WM_SIZE => {
                 unsafe {
+                    st.apply_corner_region();
                     st.layout_editor();
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
@@ -2689,12 +2824,15 @@ mod win32_note {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn run_quick_note_thread(
         shared: Arc<Mutex<SharedNoteState>>,
         hwnd_atomic: Arc<AtomicIsize>,
         visible_atomic: Arc<AtomicBool>,
         dark_mode: bool,
+        color_theme: ColorTheme,
         accent_rgb: (u8, u8, u8),
+        appearance: QuickNoteAppearance,
         callbacks: QuickNoteCallbacks,
         ready_tx: std::sync::mpsc::SyncSender<()>,
     ) {
@@ -2736,8 +2874,13 @@ mod win32_note {
             };
             RegisterClassExW(&wc);
 
+            let ex_topmost = if appearance.always_on_top {
+                WS_EX_TOPMOST
+            } else {
+                0
+            };
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                WS_EX_LAYERED | ex_topmost | WS_EX_TOOLWINDOW,
                 cls_name.as_ptr(),
                 title_name.as_ptr(),
                 WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN,
@@ -2785,7 +2928,7 @@ mod win32_note {
                 ptr::null(),
             );
 
-            let fonts = Fonts::create(dpi);
+            let fonts = Fonts::create(dpi, appearance.font_size);
             if !edit_hwnd.is_null() {
                 SendMessageW(edit_hwnd, WM_SETFONT, fonts.edit as usize, 0);
                 // Remove Win32's default ~30 KB EDIT text limit.
@@ -2801,7 +2944,7 @@ mod win32_note {
                 SetWindowLongPtrW(edit_hwnd, GWLP_USERDATA, Box::into_raw(sub_data) as isize);
             }
 
-            let pal = build_palette(dark_mode, accent_rgb);
+            let pal = build_palette(dark_mode, color_theme, accent_rgb);
             let edit_bg_brush = CreateSolidBrush(rgb_tuple(pal.editor_bg));
 
             let state = Box::new(WindowState {
@@ -2813,7 +2956,9 @@ mod win32_note {
                 edit_hwnd,
                 dpi,
                 dark_mode,
+                color_theme,
                 accent_rgb,
+                appearance,
                 fonts,
                 edit_bg_brush,
                 cursor_hand,

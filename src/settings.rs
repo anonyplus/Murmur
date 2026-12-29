@@ -300,6 +300,92 @@ impl CustomModelEntry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum HistoryLayout {
+    /// Responsive 1–4 column Bento masonry cards (default).
+    #[default]
+    Grid,
+    /// Single-column spacious editorial reading list.
+    List,
+    /// High-density 1–2 line rows for rapid scanning.
+    Compact,
+}
+
+impl HistoryLayout {
+    pub const ALL: &'static [Self] = &[Self::Grid, Self::List, Self::Compact];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Grid => 0,
+            Self::List => 1,
+            Self::Compact => 2,
+        }
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or(Self::Grid)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum QuickNoteCorner {
+    /// Subtle chamfered 10 px corners matching Murmur's inner cards.
+    Crisp,
+    /// Smooth 18 px rounded Studio Glass corners (default).
+    #[default]
+    Rounded,
+    /// Extra-rounded 26 px pill-soft floating note corners.
+    ExtraRounded,
+}
+
+impl QuickNoteCorner {
+    pub const ALL: &'static [Self] = &[Self::Crisp, Self::Rounded, Self::ExtraRounded];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Crisp => 0,
+            Self::Rounded => 1,
+            Self::ExtraRounded => 2,
+        }
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or(Self::Rounded)
+    }
+
+    pub fn radius_px(self) -> i32 {
+        match self {
+            Self::Crisp => 10,
+            Self::Rounded => 18,
+            Self::ExtraRounded => 26,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickNoteAppearance {
+    /// Window opacity (`0.68..=1.0`, default `0.92` subtle studio translucency).
+    pub opacity: f32,
+    /// Outer corner roundness (`Crisp`, `Rounded`, `ExtraRounded`).
+    pub corner_style: QuickNoteCorner,
+    /// Keep Quick Note floating above other windows (`true` default).
+    pub always_on_top: bool,
+    /// Editor font size preset: `0` = Compact (13 px), `1` = Normal (15 px), `2` = Large (17 px).
+    pub font_size: u8,
+}
+
+impl Default for QuickNoteAppearance {
+    fn default() -> Self {
+        Self {
+            opacity: 0.92,
+            corner_style: QuickNoteCorner::Rounded,
+            always_on_top: true,
+            font_size: 1,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OverlayPosition {
     TopLeft,
@@ -523,6 +609,8 @@ pub struct AppSettings {
     pub glass_tint: f32,
     /// How liquid and stretchy glass droplets/tabs feel (`0.0` rigid .. `1.0` fluid liquid).
     pub liquidity: f32,
+    /// Animation speed multiplier across UI springs and the floating indicator (`0.5` relaxed .. `2.0` snappy, default `1.0`).
+    pub animation_speed: f32,
     /// Legacy refraction field kept for JSON compatibility.
     pub refraction_strength: f32,
     /// Always defaulted to calm reduced motion (kept in JSON only for backwards compatibility).
@@ -531,12 +619,18 @@ pub struct AppSettings {
     pub show_overlay: bool,
     /// Visual style for the floating live status indicator (`Pill`, `EdgeBar`, `Notch`, `CompactOrb`).
     pub overlay_style: OverlayStyle,
+    /// Proportional size scale for the floating indicator (`0.75..=1.50`, default `1.0`).
+    pub overlay_scale: f32,
     /// Floating indicator home anchor (`TopCenter`, `TopLeft`, `TopRight`, `BottomCenter`, etc.).
     /// Dragging during a dictation moves it temporarily for that transcript only; the next
     /// dictation always appears cleanly at this chosen position.
     pub overlay_position: OverlayPosition,
     /// Permanently hide the floating indicator from screenshots, Snipping Tool & screen shares (`WDA_EXCLUDEFROMCAPTURE`).
     pub hide_overlay_from_screenshots: bool,
+    /// History display layout (`Grid`, `List`, or `Compact`).
+    pub history_layout: HistoryLayout,
+    /// Quick Note floating scratchpad visual appearance (translucency, roundness, pin, font size).
+    pub quick_note: QuickNoteAppearance,
     /// Domain terminology / hotword specialization & replacement rules.
     pub vocab: VocabConfig,
     /// Per-engine runtime options for GGUF speech families (Canary, Cohere, Parakeet, Nemotron, Whisper).
@@ -587,12 +681,16 @@ impl Default for AppSettings {
             color_theme: ColorTheme::Monochrome,
             glass_tint: 0.30,
             liquidity: 0.72,
+            animation_speed: 1.0,
             refraction_strength: 1.0,
             reduce_motion: true,
             show_overlay: true,
             overlay_style: OverlayStyle::Pill,
+            overlay_scale: 1.0,
             overlay_position: OverlayPosition::TopCenter,
             hide_overlay_from_screenshots: false,
+            history_layout: HistoryLayout::Grid,
+            quick_note: QuickNoteAppearance::default(),
             vocab: VocabConfig::default(),
             gguf: GgufEngineOptions::default(),
             custom_models: Vec::new(),
@@ -696,5 +794,24 @@ mod tests {
         };
         assert!(t.is_tinyasr());
         assert!(!t.is_gguf());
+    }
+
+    #[test]
+    fn v031_settings_defaults_and_backward_compat_deserialize() {
+        let s: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.history_layout, HistoryLayout::Grid);
+        assert!((s.overlay_scale - 1.0).abs() < 1e-4);
+        assert!((s.animation_speed - 1.0).abs() < 1e-4);
+        assert_eq!(s.quick_note.corner_style, QuickNoteCorner::Rounded);
+        assert!((s.quick_note.opacity - 0.92).abs() < 1e-4);
+        assert!(s.quick_note.always_on_top);
+        assert_eq!(s.quick_note.font_size, 1);
+
+        for &hl in HistoryLayout::ALL {
+            assert_eq!(HistoryLayout::from_index(hl.index()), hl);
+        }
+        for &qc in QuickNoteCorner::ALL {
+            assert_eq!(QuickNoteCorner::from_index(qc.index()), qc);
+        }
     }
 }
