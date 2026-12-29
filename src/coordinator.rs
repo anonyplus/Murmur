@@ -10,11 +10,11 @@
 
 use crate::audio::{ActiveRecording, SoundPlayer, TARGET_SR};
 use crate::catalog::DownloadManager;
-use crate::engine::{EngineManager, LivePreview};
+use crate::engine::{EngineManager, LivePreview, TranscriptionResult};
 use crate::history::{HistoryEntry, HistoryStore};
 use crate::hotkey::GlobalHotkeyService;
 use crate::live_typer::{LiveTyper, combine_live_text};
-use crate::overlay::SiriOverlay;
+use crate::overlay::FloatingOverlay;
 use crate::paste;
 use crate::portable::PortablePaths;
 use crate::settings::{ActivationMode, AppSettings, AutoUpdateMode};
@@ -170,7 +170,7 @@ struct ActiveSession {
     recording: ActiveRecording,
     live_tx: Option<Sender<Vec<f32>>>,
     live_stop: Arc<AtomicBool>,
-    live_join: Option<std::thread::JoinHandle<()>>,
+    live_join: Option<std::thread::JoinHandle<Option<TranscriptionResult>>>,
     live_typer: Arc<LiveTyper>,
     cancel: Arc<AtomicBool>,
     started_at: Instant,
@@ -222,7 +222,7 @@ pub struct AppCore {
     pub engines: Arc<EngineManager>,
     pub sound: Arc<SoundPlayer>,
     pub updater: Arc<AppUpdater>,
-    pub overlay: SiriOverlay,
+    pub overlay: FloatingOverlay,
     pub main_hwnd: Arc<AtomicIsize>,
     hotkeys: Mutex<Option<Arc<GlobalHotkeyService>>>,
     trigger: Mutex<TriggerState>,
@@ -269,9 +269,12 @@ impl AppCore {
         let stop_weak = Arc::clone(&core_weak);
         let discard_weak = Arc::clone(&core_weak);
         let overlay = if spawn_overlay {
-            SiriOverlay::spawn(
+            FloatingOverlay::spawn(
+                settings.show_overlay,
+                settings.overlay_style,
                 settings.overlay_position,
-                // Click pill body OR hover Stop (`■`): STOP & KEEP transcription cleanly!
+                settings.hide_overlay_from_screenshots,
+                // Click indicator body OR hover Stop (`■`): STOP & KEEP transcription cleanly!
                 Arc::new(move || {
                     if let Some(c) = stop_weak.lock().as_ref().and_then(|w| w.upgrade()) {
                         log::info!("Overlay stop-and-keep triggered");
@@ -288,7 +291,7 @@ impl AppCore {
                 }),
             )
         } else {
-            SiriOverlay::disabled()
+            FloatingOverlay::disabled()
         };
 
         let core = Arc::new(Self {
@@ -481,7 +484,12 @@ impl AppCore {
         if let Err(e) = s.save(&self.paths.settings_path) {
             log::error!("Failed to save settings: {e}");
         }
-        self.overlay.set_position(s.overlay_position);
+        self.overlay.apply_config(
+            s.show_overlay,
+            s.overlay_style,
+            s.overlay_position,
+            s.hide_overlay_from_screenshots,
+        );
     }
 
     pub fn set_notice(&self, msg: impl Into<String>, is_error: bool) {
@@ -779,14 +787,15 @@ impl AppCore {
         std::thread::Builder::new()
             .name("transcribe-job".into())
             .spawn(move || {
-                // CRITICAL ORDER: stop the cpal mic stream FIRST so AudioIngest drops its
-                // cloned `live_tx`, THEN drop `session.live_tx`, THEN join the streaming
-                // worker (which now exits cleanly in <5 ms with zero deadlock!).
+                // CRITICAL ORDER: stop the cpal mic stream FIRST so AudioIngest flushes its
+                // final audio tail & drops its cloned `live_tx`, THEN drop `session.live_tx`,
+                // THEN join the streaming worker — which calls `session.finish()` / `stream.finalize()`
+                // on ONLY the tiny open tail (~40–120 ms!) instead of re-decoding the whole clip!
                 let (pcm, peak_rms) = session.recording.finish();
                 drop(session.live_tx);
-                if let Some(join) = session.live_join {
-                    let _ = join.join();
-                }
+                let streamed_result = session
+                    .live_join
+                    .and_then(|join| join.join().ok().flatten());
 
                 let audio_ms = ((pcm.len() as f64 / TARGET_SR as f64) * 1000.0) as u32;
                 let duration_ms = audio_ms;
@@ -810,7 +819,13 @@ impl AppCore {
 
                 let cancel = session.cancel;
                 let live_typer = session.live_typer;
-                let res = core.engines.transcribe_pcm(&pcm, &settings, &cancel);
+                let res = if let Some(tr) = streamed_result
+                    && !tr.text.trim().is_empty()
+                {
+                    Ok(tr)
+                } else {
+                    core.engines.transcribe_pcm(&pcm, &settings, &cancel)
+                };
                 if cancel.load(Ordering::SeqCst) {
                     live_typer.undo_on_cancel();
                     core.finish_to_idle(Some(("Cancelled".into(), false)), false);

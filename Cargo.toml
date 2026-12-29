@@ -1,6 +1,6 @@
 [package]
 name = "murmur"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/anonyplus/Murmur"
@@ -9,7 +9,7 @@ documentation = "https://github.com/anonyplus/Murmur#readme"
 readme = "README.md"
 keywords = ["speech-to-text", "dictation", "asr", "whisper", "tinyasr"]
 categories = ["multimedia::audio", "gui"]
-description = "Pure-Rust local Windows Liquid Glass dictation studio with TinyASR, 7 modular speech engine families, and a real-time refractive Siri pill."
+description = "Pure-Rust local Windows Liquid Glass dictation studio with TinyASR, 7 modular speech engine families, OpenAI-compatible API mode, and a refractive floating dictation indicator."
 
 [dependencies]
 # GPU Liquid Glass UI framework (wgpu + winit)
@@ -31,15 +31,14 @@ flate2 = "1.1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-chrono = { version = "0.4", features = ["serde", "clock"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
-# Global shortcuts, system tray, clipboard & paste
+# Global shortcuts, system tray & clipboard (pure Win32 SendInput replaces enigo!)
 handy-keys = "0.3.5"
 tray-icon = "0.24"
 arboard = "3.6"
-enigo = "0.6"
 
-# HTTP model downloads & integrity verification
+# HTTP model downloads, OpenAI-compatible API mode & SHA-256 verification
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 sha2 = "0.10"
 
@@ -71,7 +70,12 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
+panic = "abort"
 strip = true
+
+# Keep hot AVX2 neural ASR decoding at peak O3 speed while trimming cold UI/HTTP code size!
+[profile.release.package.tinyasr]
+opt-level = 3

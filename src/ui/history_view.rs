@@ -172,14 +172,20 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui, snap: &UiSnapshot) {
         return;
     }
 
-    // 4. Balanced 2-Column Masonry Bento Card Grid (zero per-frame transcript cloning!)
+    // 4. Responsive Balanced Masonry Bento Card Grid (1 col < 660px, 2 cols, 3 cols >= 1180px!)
     let playing_id = app.core.sound.playing_history_id();
     let dark = ui.ctx.theme.dark;
+    let avail_w = ui.available_width();
+    let num_cols = if avail_w >= 1180.0 {
+        3usize
+    } else if avail_w >= 660.0 {
+        2usize
+    } else {
+        1usize
+    };
 
-    let mut left_idx: Vec<usize> = Vec::with_capacity(app.history_items.len().div_ceil(2));
-    let mut right_idx: Vec<usize> = Vec::with_capacity(app.history_items.len() / 2);
-    let mut left_weight = 0usize;
-    let mut right_weight = 0usize;
+    let mut cols_idx: Vec<Vec<usize>> = vec![Vec::new(); num_cols];
+    let mut col_weights: Vec<usize> = vec![0; num_cols];
 
     for (idx, entry) in app.history_items.iter().enumerate() {
         let is_exp = app.expanded_history_ids.contains(&entry.id);
@@ -190,22 +196,22 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui, snap: &UiSnapshot) {
             chars.min(PREVIEW_CHAR_LIMIT)
         };
         let weight = 85 + (shown_chars / 48) * 20;
-        if left_weight <= right_weight {
-            left_weight += weight;
-            left_idx.push(idx);
-        } else {
-            right_weight += weight;
-            right_idx.push(idx);
-        }
+        let best_col = col_weights
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, w)| *w)
+            .map(|(c, _)| c)
+            .unwrap_or(0);
+        col_weights[best_col] += weight;
+        cols_idx[best_col].push(idx);
     }
 
     let mut need_refresh = false;
     let mut toggle_expand_ids: Vec<i64> = Vec::new();
 
-    ui.grid(2, 12.0, |ui, col| {
+    ui.grid(num_cols, 12.0, |ui, col| {
         ui.spacing = 12.0;
-        let list = if col == 0 { &left_idx } else { &right_idx };
-        for &idx in list {
+        for &idx in &cols_idx[col] {
             let entry = &app.history_items[idx];
             let is_expanded = app.expanded_history_ids.contains(&entry.id);
             let outcome = draw_bento_card(app, ui, entry, playing_id, is_expanded, dark);
@@ -218,10 +224,13 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui, snap: &UiSnapshot) {
         }
     });
 
-    for id in toggle_expand_ids {
-        if !app.expanded_history_ids.remove(&id) {
-            app.expanded_history_ids.insert(id);
+    if !toggle_expand_ids.is_empty() {
+        for id in toggle_expand_ids {
+            if !app.expanded_history_ids.remove(&id) {
+                app.expanded_history_ids.insert(id);
+            }
         }
+        ui.ctx.request_relayout();
     }
 
     if need_refresh {
@@ -249,17 +258,19 @@ fn draw_bento_card(
 
     let card_id = ui.make_id(("hist-card", entry.id));
     let w = ui.available_width();
-    let prev_h = ui
+    let cursor_y0 = ui.cursor.y;
+    let default_y_off = if ui.used().height() > 0.0 {
+        ui.spacing
+    } else {
+        0.0
+    };
+    let (prev_y_off, prev_h) = ui
         .ctx
-        .try_get::<f32>(card_id.with("h"))
-        .unwrap_or(112.0)
-        .max(76.0);
+        .try_get::<(f32, f32)>(card_id.with("geom"))
+        .unwrap_or((default_y_off, 112.0));
     let card_rect = Rect::from_min_size(
-        vec2(
-            ui.cursor.x,
-            ui.cursor.y + if ui.used().height() > 0.0 { ui.spacing } else { 0.0 },
-        ),
-        vec2(w, prev_h),
+        vec2(ui.cursor.x, cursor_y0 + prev_y_off),
+        vec2(w, prev_h.max(76.0)),
     );
     let pointer_in = ui
         .ctx
@@ -475,8 +486,10 @@ fn draw_bento_card(
         });
     });
 
-    if (used_rect.height() - prev_h).abs() > 0.5 {
-        ui.ctx.set(card_id.with("h"), used_rect.height());
+    let actual_y_off = used_rect.min.y - cursor_y0;
+    if (used_rect.height() - prev_h).abs() > 0.5 || (actual_y_off - prev_y_off).abs() > 0.5 {
+        ui.ctx
+            .set(card_id.with("geom"), (actual_y_off, used_rect.height()));
         ui.ctx.request_relayout();
     }
 

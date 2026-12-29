@@ -12,16 +12,17 @@ use crate::catalog::{
     resolve_custom_model_path,
 };
 use crate::portable::format_bytes;
-use crate::settings::{AppSettings, CustomModelEntry};
+use crate::settings::{ApiEndpointConfig, AppSettings, CustomModelEntry};
 use crate::ui::{
     MurmurApp, MurmurBtn, accent_secondary, active_palette, fixed_width_label, hairline,
     micro_section_label, murmur_button, murmur_segment, murmur_slider, murmur_toggle, pref_row,
-    spawn_pick_local_model_dialog, subtle_surface,
+    spawn_pick_local_model_dialog, subtle_surface_id,
 };
 use rust_glass::context::{Cursor, Sense};
 use rust_glass::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
     let mut settings = app.core.settings.lock().clone();
@@ -60,7 +61,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
     }
 
     // 1. Universal Automatic Language Detection bar (works across ANY installed Language Packs!)
-    subtle_surface(ui, vec2(16.0, 12.0), |ui| {
+    subtle_surface_id(ui, "models-lid-bar", vec2(16.0, 12.0), |ui| {
         ui.spacing = 8.0;
         ui.horizontal_centered(|ui| {
             ui.spacing = 10.0;
@@ -184,6 +185,14 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
     }
 
     ui.space(4.0);
+    micro_section_label(ui, "OpenAI-Compatible API · Local LAN or Cloud Endpoints");
+
+    // 3b. OpenAI-Compatible Transcription API Endpoints (`/v1/audio/transcriptions`)
+    if draw_api_endpoints_card(app, ui, &mut settings, dark) {
+        settings_dirty = true;
+    }
+
+    ui.space(4.0);
     micro_section_label(ui, "GGUF Engine Families · Variants, Quantizations & Options");
 
     // 4. ALL 6 GGUF Engine Families with the EXACT same modular dropdown, chips & options treatment!
@@ -237,7 +246,7 @@ fn draw_family_card(
     let mut dirty = false;
     let mut toggle_expand = false;
 
-    subtle_surface(ui, vec2(15.0, 11.0), |ui| {
+    subtle_surface_id(ui, ("models-fam-card", fam_idx), vec2(15.0, 11.0), |ui| {
         ui.spacing = 8.0;
 
         // Header Row (status dot + family name + specs + Active/Use + Expand/Collapse toggle)
@@ -532,6 +541,7 @@ fn draw_family_card(
 
     if toggle_expand {
         app.family_expanded[fam_idx] = Some(!expanded);
+        ui.ctx.request_relayout();
     }
 
     dirty
@@ -770,7 +780,7 @@ fn draw_custom_models_card(
         .unwrap_or(!settings.custom_models.is_empty());
     let mut toggle_expand = false;
 
-    subtle_surface(ui, vec2(15.0, 11.0), |ui| {
+    subtle_surface_id(ui, "models-custom-card", vec2(15.0, 11.0), |ui| {
         ui.spacing = 8.0;
 
         ui.horizontal_centered(|ui| {
@@ -921,6 +931,320 @@ fn draw_custom_models_card(
 
     if toggle_expand {
         app.custom_models_expanded = Some(!expanded);
+        ui.ctx.request_relayout();
+    }
+
+    dirty
+}
+
+fn register_api_endpoint(
+    settings: &mut AppSettings,
+    name_raw: &str,
+    url_raw: &str,
+    key_raw: &str,
+    model_raw: &str,
+    lang_raw: &str,
+) -> Option<ApiEndpointConfig> {
+    let base_url = url_raw.trim().trim_end_matches('/').to_string();
+    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+        return None;
+    }
+    let model = if model_raw.trim().is_empty() {
+        "whisper-1".to_string()
+    } else {
+        model_raw.trim().to_string()
+    };
+    let name = if !name_raw.trim().is_empty() {
+        name_raw.trim().to_string()
+    } else {
+        let host = base_url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or("API");
+        format!("{host} ({model})")
+    };
+    let lang = if lang_raw.trim().is_empty() {
+        "auto".to_string()
+    } else {
+        lang_raw.trim().to_ascii_lowercase()
+    };
+
+    let base_slug: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let clean_slug = base_slug.trim_matches('-');
+    let mut id = format!(
+        "api:{}",
+        if clean_slug.is_empty() {
+            "endpoint"
+        } else {
+            clean_slug
+        }
+    );
+    let mut suffix = 2usize;
+    while settings.api_endpoints.iter().any(|e| e.id == id) {
+        id = format!("api:{clean_slug}-{suffix}");
+        suffix += 1;
+    }
+
+    let entry = ApiEndpointConfig {
+        id,
+        name,
+        base_url,
+        api_key: key_raw.trim().to_string(),
+        model,
+        language: lang,
+        timeout_secs: 30,
+    };
+    settings.api_endpoints.push(entry.clone());
+    Some(entry)
+}
+
+fn draw_api_endpoints_card(
+    app: &mut MurmurApp,
+    ui: &mut Ui,
+    settings: &mut AppSettings,
+    dark: bool,
+) -> bool {
+    let mut dirty = false;
+    let api_active = settings
+        .api_endpoints
+        .iter()
+        .any(|e| e.id == settings.active_model_id);
+    let expanded = app
+        .api_expanded
+        .unwrap_or(!settings.api_endpoints.is_empty());
+    let mut toggle_expand = false;
+
+    subtle_surface_id(ui, "models-api-card", vec2(15.0, 11.0), |ui| {
+        ui.spacing = 8.0;
+
+        ui.horizontal_centered(|ui| {
+            ui.spacing = 10.0;
+            let dot_r = ui.allocate_fixed(vec2(8.0, 8.0));
+            let pal = active_palette(ui.ctx);
+            let ring_col = ui.surface.secondary_color().fade(0.4);
+            {
+                let mut p = ui.painter();
+                if api_active {
+                    p.shadow(
+                        dot_r.expand(2.5),
+                        Corner::Capsule,
+                        6.0,
+                        pal.secondary.alpha(0.6),
+                    );
+                    p.fill(dot_r, Corner::Capsule, pal.secondary);
+                } else if !settings.api_endpoints.is_empty() {
+                    p.fill(dot_r, Corner::Capsule, pal.accent.alpha(0.65));
+                } else {
+                    p.stroke(dot_r, Corner::Capsule, 1.2, ring_col);
+                }
+            }
+
+            ui.styled_text(
+                "OpenAI-Compatible API",
+                TextStyle::new(13.5).weight(Weight::Semibold),
+                ui.surface.text_color(),
+            );
+            ui.styled_text(
+                "Connect local/LAN servers (whisper.cpp, speaches, LocalAI) or cloud /v1/audio/transcriptions",
+                TextStyle::new(11.2),
+                ui.surface.secondary_color().fade(0.72),
+            );
+            ui.spacer();
+            if api_active {
+                ui.styled_text(
+                    "Active",
+                    TextStyle::new(12.0).weight(Weight::Semibold),
+                    accent_secondary(ui.ctx),
+                );
+            }
+            let exp_lbl = if expanded { "Hide ▴" } else { "Configure ▾" };
+            if murmur_button(ui, exp_lbl, MurmurBtn::Quiet).clicked() {
+                toggle_expand = true;
+            }
+        });
+
+        if expanded {
+            ui.styled_text(
+                "Audio is uploaded as 16 kHz WAV to your endpoint only when selected as the active model. Vocabulary hotwords are sent in the prompt field and post-processed locally.",
+                TextStyle::new(11.0),
+                ui.surface.secondary_color().fade(0.64),
+            );
+
+            // Configured API endpoint chips (click to activate; × removes endpoint)
+            if !settings.api_endpoints.is_empty() {
+                let mut remove_idx: Option<usize> = None;
+                let mut activate_id: Option<(String, String)> = None;
+                ui.horizontal(|ui| {
+                    ui.spacing = 8.0;
+                    for (idx, ep) in settings.api_endpoints.iter().enumerate() {
+                        let chip_lbl = format!("{} · {}", ep.name, ep.model);
+                        let is_primary = settings.active_model_id == ep.id;
+                        match installed_variant_chip(ui, &ep.id, &chip_lbl, is_primary, dark) {
+                            ChipAction::Select => {
+                                activate_id = Some((ep.id.clone(), ep.name.clone()));
+                            }
+                            ChipAction::Delete => {
+                                remove_idx = Some(idx);
+                            }
+                            ChipAction::None => {}
+                        }
+                    }
+                });
+                if let Some((id, name)) = activate_id {
+                    settings.active_model_id = id;
+                    dirty = true;
+                    ui.ctx
+                        .toast(Some(Icon::Check), format!("Active API: {name}"));
+                }
+                if let Some(rm) = remove_idx {
+                    let removed = settings.api_endpoints.remove(rm);
+                    if settings.active_model_id == removed.id {
+                        settings.active_model_id = "tinyasr-en".into();
+                    }
+                    dirty = true;
+                    ui.ctx
+                        .toast(Some(Icon::Trash), format!("Removed API {}", removed.name));
+                }
+            }
+
+            // Row 1: Base URL + Model name
+            ui.horizontal_centered(|ui| {
+                ui.spacing = 8.0;
+                let avail = ui.available_width();
+                let url_w = ((avail - 12.0) * 0.64).clamp(200.0, 460.0);
+                let model_w = (avail - url_w - 8.0).clamp(130.0, 260.0);
+                ui.add(
+                    TextEdit::new(&mut app.api_url_input)
+                        .hint("Base URL (e.g. http://127.0.0.1:8000/v1)")
+                        .width(url_w),
+                );
+                ui.add(
+                    TextEdit::new(&mut app.api_model_input)
+                        .hint("Model (e.g. whisper-1)")
+                        .width(model_w),
+                );
+            });
+
+            // Row 2: Friendly Name + Optional API Key + Language
+            ui.horizontal_centered(|ui| {
+                ui.spacing = 8.0;
+                let avail = ui.available_width();
+                let lang_w = 84.0;
+                let name_w = ((avail - lang_w - 16.0) * 0.44).clamp(130.0, 280.0);
+                let key_w = (avail - lang_w - name_w - 16.0).clamp(140.0, 320.0);
+                ui.add(
+                    TextEdit::new(&mut app.api_name_input)
+                        .hint("Label (optional)")
+                        .width(name_w),
+                );
+                ui.add(
+                    TextEdit::new(&mut app.api_key_input)
+                        .hint("API key (optional for local)")
+                        .width(key_w),
+                );
+                ui.add(
+                    TextEdit::new(&mut app.api_lang_input)
+                        .hint("auto")
+                        .width(lang_w),
+                );
+            });
+
+            // Row 3: Test Connection + Add Endpoint + Live Status Readout
+            ui.horizontal_centered(|ui| {
+                ui.spacing = 8.0;
+                let testing = app.api_testing.load(Ordering::Acquire);
+                let test_lbl = if testing { "Testing..." } else { "Test" };
+                if !testing && murmur_button(ui, test_lbl, MurmurBtn::Quiet).clicked() {
+                    let probe = ApiEndpointConfig {
+                        id: "api:probe".into(),
+                        name: app.api_name_input.trim().to_string(),
+                        base_url: app.api_url_input.trim().to_string(),
+                        api_key: app.api_key_input.trim().to_string(),
+                        model: if app.api_model_input.trim().is_empty() {
+                            "whisper-1".into()
+                        } else {
+                            app.api_model_input.trim().to_string()
+                        },
+                        language: app.api_lang_input.trim().to_string(),
+                        timeout_secs: 15,
+                    };
+                    app.api_testing.store(true, Ordering::Release);
+                    *app.api_test_status.lock() = None;
+                    let slot = Arc::clone(&app.api_test_status);
+                    let flag = Arc::clone(&app.api_testing);
+                    let waker = Arc::clone(&app.waker_slot);
+                    std::thread::Builder::new()
+                        .name("murmur-api-test".into())
+                        .spawn(move || {
+                            let res = crate::engine::api_engine::test_api_connection(&probe);
+                            *slot.lock() = Some(match res {
+                                Ok(msg) => (msg, false),
+                                Err(e) => (e.to_string(), true),
+                            });
+                            flag.store(false, Ordering::Release);
+                            if let Some(ref w) = *waker.lock() {
+                                w.wake();
+                            }
+                        })
+                        .ok();
+                } else if testing {
+                    let _ = murmur_button(ui, test_lbl, MurmurBtn::Quiet);
+                }
+
+                if murmur_button(ui, "Add & Activate", MurmurBtn::Primary).clicked() {
+                    if let Some(added) = register_api_endpoint(
+                        settings,
+                        &app.api_name_input,
+                        &app.api_url_input,
+                        &app.api_key_input,
+                        &app.api_model_input,
+                        &app.api_lang_input,
+                    ) {
+                        settings.active_model_id = added.id.clone();
+                        app.api_name_input.clear();
+                        app.api_key_input.clear();
+                        *app.api_test_status.lock() = None;
+                        dirty = true;
+                        ui.ctx
+                            .toast(Some(Icon::Check), format!("Added & activated {}", added.name));
+                    } else {
+                        ui.ctx.toast(
+                            Some(Icon::Warning),
+                            "Enter a valid http:// or https:// base URL",
+                        );
+                    }
+                }
+
+                if let Some((ref msg, is_err)) = *app.api_test_status.lock() {
+                    ui.styled_text(
+                        msg,
+                        TextStyle::new(11.0).weight(Weight::Medium),
+                        if is_err {
+                            Color::hex(0xF87171)
+                        } else {
+                            accent_secondary(ui.ctx)
+                        },
+                    );
+                }
+                ui.spacer();
+            });
+        }
+    });
+
+    if toggle_expand {
+        app.api_expanded = Some(!expanded);
+        ui.ctx.request_relayout();
     }
 
     dirty

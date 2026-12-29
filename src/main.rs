@@ -216,7 +216,7 @@ fn main() {
     let options = Options {
         title: "Murmur".into(),
         size: (960.0, 660.0),
-        min_size: Some((820.0, 540.0)),
+        min_size: Some((760.0, 520.0)),
         vsync: true,
         low_power: true,
         visible: !start_hidden,
@@ -283,10 +283,12 @@ fn run_engine_verification(report_path: &PathBuf) -> anyhow::Result<()> {
                     }
                 }
             }
+            let t_fin = std::time::Instant::now();
             let finished = sess.finish();
+            let finish_ms = t_fin.elapsed().as_millis();
             let lid_res = lid.detect(&pcm, &["en", "ar"]);
             lines.push(format!(
-                "LIVE STREAM TEST on real WAV ({:.1}s @ {}Hz): updates={}, first_word_at_audio={}ms, max_live_chars={}, finish_chars={}, compute={}ms, lid={:?}",
+                "LIVE STREAM TEST on real WAV ({:.1}s @ {}Hz): updates={}, first_word_at_audio={}ms, max_live_chars={}, finish_chars={}, total_compute={}ms, instant_finish_tail={}ms, lid={:?}",
                 pcm.len() as f32 / sr.max(1) as f32,
                 sr,
                 live_updates,
@@ -294,9 +296,75 @@ fn run_engine_verification(report_path: &PathBuf) -> anyhow::Result<()> {
                 max_live_chars,
                 finished.chars().count(),
                 ts.elapsed().as_millis(),
+                finish_ms,
                 lid_res
             ));
         }
+
+    // Empirical Massive Built-In Vocabulary Benchmark (ALL 6 packs enabled simultaneously!)
+    let mut all_vocab = vocab::VocabConfig::default();
+    all_vocab.set_all_builtins(true);
+    let (v_terms, v_rules) = all_vocab.active_counts();
+    let t_cg = std::time::Instant::now();
+    let top64 = all_vocab.decoder_priority_phrases(64);
+    let cg_sess = en.start_stream("en", &all_vocab)?;
+    let cg_build_ms = t_cg.elapsed().as_millis();
+    let _ = cg_sess.finish();
+
+    let clinical_cases = [
+        (
+            "Patient taking metaprolol and a torva statin after choly cystectomy had new mo thorax on e k g.",
+            "Patient taking metoprolol and atorvastatin after cholecystectomy had pneumothorax on EKG.",
+        ),
+        (
+            "Start furose mide 40 mg IV and check troponins for suspected myocardial infarction.",
+            "Start furosemide 40 mg IV and check troponins for suspected myocardial infarction.",
+        ),
+        (
+            "Deploy the stateful set on kuber netes with post gres and wire guard over g r p c.",
+            "Deploy the StatefulSet on Kubernetes with PostgreSQL and WireGuard over gRPC.",
+        ),
+        (
+            "ان شاء الله سنراجع تخطيط قلب المريض غدا",
+            "إن شاء الله سنراجع تخطيط القلب المريض غدا",
+        ),
+    ];
+    let mut domain_pass = 0usize;
+    let t_pp = std::time::Instant::now();
+    for (inp, exp) in &clinical_cases {
+        let got = all_vocab.post_process(inp);
+        if got == *exp {
+            domain_pass += 1;
+        } else {
+            lines.push(format!("VOCAB MISMATCH: expected={exp:?} got={got:?}"));
+        }
+    }
+    let everyday_cases = [
+        "Hey, can we grab coffee tomorrow morning after the quick design review? Everything looks great so far.",
+        "I went to the grocery store to buy apples, bread, milk, and a bunch of fresh vegetables.",
+        "Please send me the slides before noon so I can read through the summary before our call.",
+        "The weather outside is really nice today, maybe we should go for a long walk in the park.",
+        "Thanks for helping out with the schedule yesterday, that saved us a lot of time.",
+    ];
+    let mut false_positives = 0usize;
+    for s in &everyday_cases {
+        let got = all_vocab.post_process(s);
+        if got != *s {
+            false_positives += 1;
+            lines.push(format!("FALSE POSITIVE: in={s:?} out={got:?}"));
+        }
+    }
+    let pp_us = t_pp.elapsed().as_micros();
+    lines.push(format!(
+        "MASSIVE VOCAB EMPIRICAL BENCHMARK: packs=6/6, active_terms={v_terms}, active_rules={v_rules}, tinyasr_context_graph_phrases={}, tinyasr_context_graph_build={}ms, domain_rescue={}/{}, everyday_false_positives={}/{}, total_post_process={}us",
+        top64.len(),
+        cg_build_ms,
+        domain_pass,
+        clinical_cases.len(),
+        false_positives,
+        everyday_cases.len(),
+        pp_us
+    ));
 
     std::fs::write(report_path, lines.join("\n") + "\n")?;
     Ok(())
@@ -383,6 +451,8 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
                 }
         }
         let mut s = core.settings.lock();
+        s.vocab.set_builtin_enabled("medical", true);
+        s.vocab.set_builtin_enabled("engineering", true);
         s.vocab.packs.push(vocab::STARTER_TEMPLATES[0].instantiate());
         s.vocab.replacements = vec![
             vocab::ReplacementRule {
@@ -412,6 +482,7 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
     // Default Monochrome Dark Mode — all 4 views
     {
         let mut s = app.core.settings.lock();
+        s.theme_mode = settings::ThemeMode::Dark;
         s.dark_mode = true;
         s.color_theme = settings::ColorTheme::Monochrome;
         s.glass_tint = 0.28;
@@ -428,7 +499,7 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
         write_rgba_as_bmp(&out_dir.join(name), pw, ph, &headless.pixels())?;
     }
 
-    // Capture all remaining Settings sub-tabs (Appearance, Privacy, Updates)
+    // Capture all remaining Settings sub-tabs (Appearance with Live Preview, Privacy, System)
     app.page = Page::Settings;
     for (tab_idx, fname) in [
         (1usize, "settings_appearance_dark.bmp"),
@@ -441,16 +512,10 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
     }
     app.settings_tab = 0;
 
-    // Also capture Models page with NVIDIA Canary & Parakeet expanded to verify GGUF family options!
-    app.page = Page::Models;
-    app.family_expanded[catalog::ModelFamily::Parakeet.index()] = Some(true);
-    app.family_expanded[catalog::ModelFamily::Canary.index()] = Some(true);
-    headless.settle(&mut app, 0.7);
-    write_rgba_as_bmp(&out_dir.join("models_expanded_dark.bmp"), pw, ph, &headless.pixels())?;
-
-    // Default Monochrome Light Mode — History Bento Grid
+    // Default Monochrome Light Mode — History & Appearance preview
     {
         let mut s = app.core.settings.lock();
+        s.theme_mode = settings::ThemeMode::Light;
         s.dark_mode = false;
         s.color_theme = settings::ColorTheme::Monochrome;
         s.glass_tint = 0.28;
@@ -459,39 +524,20 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
     headless.settle(&mut app, 0.7);
     write_rgba_as_bmp(&out_dir.join("history_light.bmp"), pw, ph, &headless.pixels())?;
 
-    // Alternate Palette captures (Dark + Light + Appearance pane)
-    {
-        let mut s = app.core.settings.lock();
-        s.dark_mode = true;
-        s.color_theme = settings::ColorTheme::MineralJade;
-        s.glass_tint = 0.28;
-    }
-    app.page = Page::History;
-    headless.settle(&mut app, 0.7);
-    write_rgba_as_bmp(&out_dir.join("history_jade_dark.bmp"), pw, ph, &headless.pixels())?;
-
     app.page = Page::Settings;
     app.settings_tab = 1;
     headless.settle(&mut app, 0.7);
     write_rgba_as_bmp(
-        &out_dir.join("settings_appearance_jade_dark.bmp"),
+        &out_dir.join("settings_appearance_light.bmp"),
         pw,
         ph,
         &headless.pixels(),
     )?;
 
+    // Models page showcasing Bring Your Own Model + OpenAI-Compatible API expanded in Monochrome Dark!
     {
         let mut s = app.core.settings.lock();
-        s.dark_mode = false;
-        s.color_theme = settings::ColorTheme::MineralJade;
-    }
-    app.page = Page::History;
-    headless.settle(&mut app, 0.7);
-    write_rgba_as_bmp(&out_dir.join("history_jade_light.bmp"), pw, ph, &headless.pixels())?;
-
-    // Models page showcasing Bring Your Own Model (Custom Local Models expanded in default Monochrome!)
-    {
-        let mut s = app.core.settings.lock();
+        s.theme_mode = settings::ThemeMode::Dark;
         s.dark_mode = true;
         s.color_theme = settings::ColorTheme::Monochrome;
         if demo_mode {
@@ -505,16 +551,26 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
                 path: demo_file.to_string_lossy().to_string(),
                 default_lang: "auto".into(),
             });
-            s.active_model_id = "custom:whisper-large-v3-q5".into();
+            s.api_endpoints.push(settings::ApiEndpointConfig {
+                id: "api:local-whisper".into(),
+                name: "Local whisper.cpp".into(),
+                base_url: "http://127.0.0.1:8000/v1".into(),
+                api_key: String::new(),
+                model: "whisper-1".into(),
+                language: "auto".into(),
+                timeout_secs: 30,
+            });
+            s.active_model_id = "tinyasr-en".into();
         }
     }
     app.page = Page::Models;
     app.family_expanded = [Some(false); 7];
     app.custom_models_expanded = Some(true);
+    app.api_expanded = Some(true);
     headless.settle(&mut app, 0.7);
-    write_rgba_as_bmp(&out_dir.join("models_custom_dark.bmp"), pw, ph, &headless.pixels())?;
+    write_rgba_as_bmp(&out_dir.join("models_custom_api_dark.bmp"), pw, ph, &headless.pixels())?;
 
-    // Render themed Liquid Glass Tray Context Menu (Default Monochrome Dark + Light + Alternate)
+    // Render themed Liquid Glass Tray Context Menu (Default Monochrome Dark + Light)
     for (fname, dark_m, theme_p, lid_on, hov, bg) in [
         (
             "tray_menu_dark.bmp",
@@ -531,14 +587,6 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
             false,
             Some(3usize),
             (228u8, 232u8, 238u8),
-        ),
-        (
-            "tray_menu_jade_dark.bmp",
-            true,
-            settings::ColorTheme::MineralJade,
-            true,
-            Some(2usize),
-            (12u8, 22u8, 26u8),
         ),
     ] {
         let st = tray::TrayMenuState {
@@ -563,106 +611,73 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
         write_rgba_as_bmp(&out_dir.join(fname), mw as u32, mh as u32, &comp)?;
     }
 
-    // Render 4 stages of the budding white-to-rainbow Liquid Glass pill over REAL desktop!
-    let scr_w = {
-        #[cfg(windows)]
-        unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
-                windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSCREEN,
-            )
-        }
-        #[cfg(not(windows))]
-        {
-            1920
-        }
-    };
+    // Render all 4 Floating Indicator styles over a clean synthetic studio backdrop (zero real desktop pixels!)
     let (ow, oh) = (overlay::CANVAS_W as usize, overlay::CANVAS_H as usize);
-    let ox = ((scr_w - ow as i32) / 2).max(0);
-    let oy = 0i32;
-    let crop = pill_capture::capture_screen_strip_gdi(ox, oy, ow as i32, oh as i32, 36);
-
-    let quiet_bins = [0.02f32; 16];
+    let synth_crop = build_synthetic_backdrop(ow, oh);
     let loud_bins = [
         0.24, 0.42, 0.68, 0.85, 0.96, 0.88, 0.76, 0.92, 0.98, 0.84, 0.72, 0.60, 0.46, 0.34, 0.25,
         0.18,
     ];
 
-    // (filename, bw, bh, cy, neck_k, hover_a, stop_hot, levels, rms, t_val)
-    type PillCaptureStage<'a> = (&'a str, f32, f32, f32, f32, f32, bool, &'a [f32; 16], f32, f32);
-    let stages: [PillCaptureStage<'_>; 4] = [
+    let indicator_styles = [
         (
-            "pill_stage1_budding.bmp",
-            68.0,
-            48.0,
+            "indicator_capsule.bmp",
+            settings::OverlayStyle::Pill,
+            overlay::PILL_BODY_W,
+            overlay::PILL_BODY_H,
+            overlay::SETTLED_CY_TOP,
+            0.0f32,
+        ),
+        (
+            "indicator_minibar.bmp",
+            settings::OverlayStyle::EdgeBar,
+            148.0,
+            16.0,
             24.0,
-            21.0,
             0.0,
-            false,
-            &loud_bins,
-            0.025,
-            0.40,
         ),
         (
-            "pill_stage2_quiet_white.bmp",
-            overlay::PILL_BODY_W,
-            overlay::PILL_BODY_H,
-            overlay::SETTLED_CY_TOP,
-            0.0,
-            0.0,
-            false,
-            &quiet_bins,
-            0.001,
-            1.15,
+            "indicator_notch.bmp",
+            settings::OverlayStyle::Notch,
+            136.0,
+            32.0,
+            16.0,
+            14.0,
         ),
         (
-            "pill_stage3_voice_rainbow.bmp",
-            overlay::PILL_BODY_W,
-            overlay::PILL_BODY_H,
-            overlay::SETTLED_CY_TOP,
+            "indicator_orb.bmp",
+            settings::OverlayStyle::CompactOrb,
+            44.0,
+            44.0,
+            40.0,
             0.0,
-            0.0,
-            false,
-            &loud_bins,
-            0.025,
-            1.55,
-        ),
-        (
-            "pill_stage4_hovered_controls.bmp",
-            overlay::PILL_BODY_W,
-            overlay::PILL_BODY_H,
-            overlay::SETTLED_CY_TOP,
-            0.0,
-            1.0,
-            true,
-            &loud_bins,
-            0.022,
-            1.95,
         ),
     ];
 
-    for (fname, bw, bh, cy, neck_k, hover_a, stop_hot, bins, rms, t_val) in stages {
+    for (fname, style, bw, bh, cy, neck_k) in indicator_styles {
         let mut bgra = vec![0u8; ow * oh * 4];
         let params = overlay::PillRenderParams {
-            win_x: ox,
-            win_y: oy,
+            win_x: 0,
+            win_y: 0,
             w: ow,
             h: oh,
-            t: t_val,
+            t: 1.55,
+            style,
             body_w: bw,
             body_h: bh,
             center_y: cy,
             neck_k,
             from_top: true,
             opacity: 1.0,
-            hover_alpha: hover_a,
-            hover_stop_hot: stop_hot,
+            hover_alpha: 0.0,
+            hover_stop_hot: false,
             hover_discard_hot: false,
-            levels: bins,
-            rms,
+            levels: &loud_bins,
+            rms: 0.025,
             is_recording: true,
             is_transcribing: false,
             is_error_toast: false,
-            backdrop: crop.as_ref(),
+            backdrop: Some(&synth_crop),
         };
         overlay::render_morphing_pill_bgra(&params, &mut bgra);
 
@@ -671,14 +686,10 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
             for x in 0..ow {
                 let i = y * ow + x;
                 let a = bgra[i * 4 + 3] as f32 / 255.0;
-                let (dr, dg, db) = if let Some(ref c) = crop {
-                    let cx = ((ox - c.origin_x) as usize + x).min(c.width as usize - 1);
-                    let cy_p = ((oy - c.origin_y) as usize + y).min(c.height as usize - 1);
-                    let ci = (cy_p * c.width as usize + cx) * 4;
-                    (c.rgba[ci] as f32, c.rgba[ci + 1] as f32, c.rgba[ci + 2] as f32)
-                } else {
-                    (20.0, 24.0, 32.0)
-                };
+                let ci = i * 4;
+                let dr = synth_crop.rgba[ci] as f32;
+                let dg = synth_crop.rgba[ci + 1] as f32;
+                let db = synth_crop.rgba[ci + 2] as f32;
                 rgba[i * 4] = (bgra[i * 4 + 2] as f32 + dr * (1.0 - a)).clamp(0.0, 255.0) as u8;
                 rgba[i * 4 + 1] = (bgra[i * 4 + 1] as f32 + dg * (1.0 - a)).clamp(0.0, 255.0) as u8;
                 rgba[i * 4 + 2] = (bgra[i * 4] as f32 + db * (1.0 - a)).clamp(0.0, 255.0) as u8;
@@ -689,6 +700,37 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
     }
 
     Ok(())
+}
+
+/// Clean synthetic dark studio gradient + crisp subtle grid for privacy-safe indicator renders.
+fn build_synthetic_backdrop(w: usize, h: usize) -> pill_capture::BackdropCrop {
+    let mut rgba = vec![255u8; w * h * 4];
+    for y in 0..h {
+        let fy = y as f32 / h.max(1) as f32;
+        for x in 0..w {
+            let fx = x as f32 / w.max(1) as f32;
+            let dx = fx - 0.5;
+            let dy = fy - 0.45;
+            let glow = (-(dx * dx * 5.0 + dy * dy * 7.0)).exp();
+            let grid = if x % 24 == 0 || y % 24 == 0 { 10.0 } else { 0.0 };
+            let r = (16.0 + 18.0 * fx + 22.0 * glow + grid).clamp(0.0, 255.0) as u8;
+            let g = (19.0 + 14.0 * fy + 26.0 * glow + grid).clamp(0.0, 255.0) as u8;
+            let b = (26.0 + 24.0 * (1.0 - fx) + 34.0 * glow + grid).clamp(0.0, 255.0) as u8;
+            let i = (y * w + x) * 4;
+            rgba[i] = r;
+            rgba[i + 1] = g;
+            rgba[i + 2] = b;
+            rgba[i + 3] = 255;
+        }
+    }
+    pill_capture::BackdropCrop {
+        origin_x: 0,
+        origin_y: 0,
+        width: w as u32,
+        height: h as u32,
+        rgba,
+        mean_luma: 0.16,
+    }
 }
 
 fn write_rgba_as_bmp(path: &PathBuf, w: u32, h: u32, rgba: &[u8]) -> anyhow::Result<()> {

@@ -131,8 +131,16 @@ if (-not (Test-Path (Join-Path $OutDir "portable.mode"))) {
 
 $LibsDir = Join-Path $ProjRoot "transcribe-libs"
 if (Test-Path $LibsDir) {
+    $KeepDlls = @{}
     Get-ChildItem $LibsDir -Filter "*.dll" | ForEach-Object {
+        $KeepDlls[$_.Name.ToLowerInvariant()] = $true
         Copy-Item $_.FullName (Join-Path $OutDir $_.Name) -Force
+    }
+    # Prune stale runtime DLLs removed in newer optimized builds (never touches Data/).
+    Get-ChildItem $OutDir -Filter "*.dll" | ForEach-Object {
+        if (-not $KeepDlls.ContainsKey($_.Name.ToLowerInvariant())) {
+            Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 

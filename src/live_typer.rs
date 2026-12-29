@@ -4,18 +4,15 @@
 //! - **Tagged Synthetic Input (`MURMUR_EXTRA_INFO`):** Every `SendInput` event carries
 //!   our signature so the global input observer distinguishes real physical user keystrokes
 //!   and mouse clicks from Murmur's own injected characters.
-//! - **Concurrent Manual Editing & Caret Protection (`on_user_manual_edit`):** If the user
-//!   physically types, hits Backspace/Enter, or clicks inside the active textbox while
-//!   dictating, `LiveTyper` seals its anchor strictly at `typed_asr` (never wiping un-typed
-//!   words spoken while unfocused!) so it **never** backspaces over manual user edits.
-//! - **Zero Stale Bursts Across Focus Switches:** Switching to Murmur (or another app)
-//!   pauses live typing while keeping the full session recording and History intact. Returning
-//!   to your textbox seals strictly at `latest_asr` so sentences spoken while viewing Murmur
-//!   are **never** retroactively dumped into the middle of an existing draft — only brand-new
-//!   words spoken after returning stream at the caret!
-//! - **Shell Chrome Immunity & Smooth Re-Latching:** Taskbar/tray/desktop chrome windows
-//!   (`Shell_TrayWnd`, `Progman`, `WorkerW`, etc.) never hijack `target_hwnd`; staying in a
-//!   genuinely different external app for `>= 300 ms` seals `latest_asr` and re-latches cleanly.
+//! - **Strict Anchor Window Locking (Zero Stray Typing on Tab-Out):** Locks onto the initial
+//!   external window where dictation began (`target_hwnd`) and **never** hijacks another
+//!   window if you Alt+Tab away to check a reference tab. While away, live typing pauses
+//!   safely (zero stray keystrokes or accidental auto-selects in other windows) and buffers
+//!   newly spoken words; the instant you switch back to your original window, Murmur
+//!   seamlessly continues typing right into your selected textbox!
+//! - **Concurrent Manual Editing & Caret Protection (`on_user_manual_edit`):** If you
+//!   physically type or click *inside* the active anchor window while dictating, `LiveTyper`
+//!   seals cleanly so it **never** backspaces over your manual edits.
 //! - **Anchored Sliding-Window Prefix Freezing + Word-Anchored Resync:** Long monologues
 //!   never stall or freeze if ASR re-capitalizes word #1 hundreds of characters earlier.
 
@@ -31,11 +28,6 @@ const MAX_FINAL_BACKSPACES: usize = 48;
 const MAX_UNANCHORED_FINAL_BACKSPACES: usize = 140;
 const AUTO_FREEZE_THRESHOLD_CHARS: usize = 68;
 const MUTABLE_TAIL_KEEP_CHARS: usize = 34;
-const RELATCH_EXTERNAL_DELAY: Duration = Duration::from_millis(300);
-/// Brief OS shell-chrome blips (e.g. a toast notification flashing for <1.2 s) preserve
-/// queued text; switching to Murmur itself or another app ALWAYS seals at `latest_asr`
-/// so returning never dumps stale sentences into the middle of an existing draft!
-const SHELL_CHROME_BLIP_LIMIT: Duration = Duration::from_millis(1200);
 
 /// Pure diff computation: given `emitted` (already typed in the textbox) and `desired`
 /// (the latest tail text), returns `(backspaces_needed, suffix_to_type)`.
@@ -205,16 +197,58 @@ pub fn locate_anchor_end(anchor_spoken: &str, desired: &str) -> Option<usize> {
         }
     }
 
-    // Single-word match allowed ONLY for short anchors (<= 2 words) or within tight ±3 words
-    // of expected position so common words ("the", "and") NEVER falsely match mid-sentence!
+    // Resilient back-off suffix anchor: if full-context re-decode or vocab rescue revised
+    // the exact 1..=4 words sitting at the end of `anchor_spoken` (e.g. "same ID as the app"
+    // -> "same idea as the application"), anchor on the preceding 3-word / 2-word n-gram and
+    // step forward `skip` words so live streaming NEVER freezes mid-paragraph!
+    for skip in 1..=4usize {
+        for k in [3usize, 2] {
+            if n < k + skip || d_words.len() < k {
+                continue;
+            }
+            let target_start = n - k - skip;
+            let radius = if k >= 3 { d_words.len() } else { 32 };
+            let lo = target_start.saturating_sub(radius);
+            let hi = (target_start + radius).min(d_words.len() - k);
+            let mut best: Option<(usize, usize)> = None;
+            for i in lo..=hi {
+                let mut matched = true;
+                for j in 0..k {
+                    if d_words[i + j].norm != a_words[target_start + j].norm {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    let dist = i.abs_diff(target_start);
+                    let stepped_end = (i + k - 1 + skip).min(d_words.len() - 1);
+                    if best.map(|(bd, _)| dist < bd).unwrap_or(true) {
+                        best = Some((dist, stepped_end));
+                    }
+                }
+            }
+            if let Some((_, end_idx)) = best {
+                return Some(advance_punct(d_words[end_idx].end_byte));
+            }
+        }
+    }
+
+    // Single-word match (exact or shared >=3-char prefix for morphological revisions like
+    // "app" -> "application" or "transcribing" -> "transcribed") within tight ±3 words.
     let target_last = n - 1;
     let lo = target_last.saturating_sub(3);
     let hi = (target_last + 3).min(d_words.len() - 1);
     let last_norm = &a_words[target_last].norm;
     let mut best1: Option<(usize, usize)> = None;
     for (i, word) in d_words.iter().enumerate().take(hi + 1).skip(lo) {
-        if &word.norm == last_norm {
-            let dist = i.abs_diff(target_last);
+        let exact = &word.norm == last_norm;
+        let prefix_match = !exact
+            && last_norm.chars().count() >= 3
+            && word.norm.chars().count() >= 3
+            && (word.norm.starts_with(last_norm.as_str())
+                || last_norm.starts_with(word.norm.as_str()));
+        if exact || prefix_match {
+            let dist = i.abs_diff(target_last) + usize::from(!exact);
             if best1.map(|(bd, _)| dist < bd).unwrap_or(true) {
                 best1 = Some((dist, i));
             }
@@ -226,6 +260,34 @@ pub fn locate_anchor_end(anchor_spoken: &str, desired: &str) -> Option<usize> {
 
     // No high-confidence alignment -> refuse to guess an arbitrary mid-sentence byte offset!
     None
+}
+
+/// Proportional boundary fallback used ONLY by the self-healing watchdog when ASR rewrites
+/// an entire 5+ word clause across the freeze boundary while speech keeps growing.
+fn proportional_anchor_recovery(anchor_spoken: &str, desired: &str) -> Option<usize> {
+    let a_words = tokenize_words(anchor_spoken);
+    let d_words = tokenize_words(desired);
+    if a_words.len() < 3 || d_words.len() <= a_words.len() + 1 {
+        return None;
+    }
+    // Verify the utterance actually shares at least 2 words with our anchor (never fire on unrelated text!)
+    let shared = a_words
+        .iter()
+        .filter(|aw| d_words.iter().any(|dw| dw.norm == aw.norm))
+        .count();
+    if shared < 2 {
+        return None;
+    }
+    let idx = (a_words.len() - 1).min(d_words.len() - 1);
+    let mut end_b = d_words[idx].end_byte;
+    while let Some(ch) = desired[end_b..].chars().next() {
+        if matches!(ch, '.' | ',' | '?' | '!' | ';' | ':' | '؟' | '،') {
+            end_b += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some(end_b)
 }
 
 fn format_tail_slice(raw_slice: &str, prepend_space_when_word: bool) -> String {
@@ -274,6 +336,7 @@ fn split_prefix_for_freeze(tail: &str, keep_chars: usize) -> Option<(&str, &str)
 #[derive(Debug)]
 struct TyperInner {
     main_hwnd: isize,
+    /// Strictly locked anchor window where dictation began (never hijacked onto tabbed-out windows!).
     target_hwnd: isize,
     feature_enabled: bool,
     /// Spoken prefix that is frozen and MUST NEVER be backspaced over.
@@ -282,30 +345,27 @@ struct TyperInner {
     anchor_needs_space: bool,
     /// Short mutable tail currently emitted in `target_hwnd` after `anchor_spoken`.
     emitted_tail: String,
-    /// Exact full ASR string already typed into the textbox (NEVER includes un-typed
-    /// words spoken while paused in Murmur!).
+    /// Exact full ASR string already typed into `target_hwnd`.
     typed_asr: String,
-    /// Most recent full ASR string received from live streaming (even while paused!).
+    /// Most recent full ASR string received from live streaming (even while paused away!).
     latest_asr: String,
-    /// Queued full ASR text waiting strictly for modifier release or brief shell-chrome blip.
+    /// Buffered latest ASR waiting to resume cleanly once focus returns to `target_hwnd`
+    /// or modifiers are released.
     pending: Option<String>,
-    /// True whenever focus switched to Murmur (`main_hwnd`) or another app — returning
-    /// ALWAYS seals at `latest_asr` so words spoken while viewing the app are never dumped!
-    paused_in_app: bool,
-    /// Timestamp of a transient Windows shell-chrome focus blip (toast / taskbar hover).
-    shell_blip_since: Option<Instant>,
-    /// True right after sealing at `latest_asr` until new speech is actually emitted in the
-    /// textbox, ensuring `finalize()` never injects trailing away-words on immediate stop!
+    /// True whenever focus is currently away from `target_hwnd` (another window, Murmur,
+    /// or shell chrome). Returning to `target_hwnd` seals on `typed_asr` and flushes `pending`!
+    paused_away: bool,
+    /// True right after a manual edit inside `target_hwnd` until new speech is emitted,
+    /// ensuring `finalize()` never injects pre-edit words on immediate stop.
     awaiting_post_seal_speech: bool,
-    /// Tracks a genuinely different external app before re-latching.
-    other_fg_since: Option<(isize, Instant)>,
     user_intervened: bool,
     any_typed: bool,
+    anchor_miss_streak: u32,
 }
 
 impl TyperInner {
     /// Seal ONLY what has ACTUALLY been typed (`typed_asr`), preserving any un-typed
-    /// speech queued in `pending` / `latest_asr` (used only for brief OS shell blips).
+    /// speech spoken while tabbed away so returning to `target_hwnd` continues seamlessly!
     fn seal_anchor_on_typed(&mut self, needs_space_before_next: bool) {
         if !self.typed_asr.trim().is_empty() {
             self.anchor_spoken = self.typed_asr.trim().to_string();
@@ -319,9 +379,8 @@ impl TyperInner {
         }
     }
 
-    /// Seal at `latest_asr` and drop stale queued text so resuming after being away in
-    /// Murmur or clicking manually only types brand-new words spoken FROM NOW ON
-    /// (zero sudden multi-sentence dumps into the middle of an existing draft!).
+    /// Seal at `latest_asr` when the user manually types or clicks INSIDE `target_hwnd`,
+    /// so Murmur NEVER backspaces over manual user edits.
     fn seal_anchor_at_latest(&mut self, needs_space_before_next: bool) {
         if !self.latest_asr.trim().is_empty() {
             self.anchor_spoken = self.latest_asr.trim().to_string();
@@ -345,11 +404,24 @@ impl TyperInner {
         self.latest_asr = desired.to_string();
 
         let desired_tail = if self.anchor_spoken.is_empty() {
+            self.anchor_miss_streak = 0;
             desired.to_string()
-        } else {
-            let split_byte = locate_anchor_end(&self.anchor_spoken, desired)?;
+        } else if let Some(split_byte) = locate_anchor_end(&self.anchor_spoken, desired) {
+            self.anchor_miss_streak = 0;
             let raw_after = &desired[split_byte..];
             format_tail_slice(raw_after, self.anchor_needs_space)
+        } else {
+            self.anchor_miss_streak = self.anchor_miss_streak.saturating_add(1);
+            if self.anchor_miss_streak >= 2
+                && let Some(rec_byte) = proportional_anchor_recovery(&self.anchor_spoken, desired)
+            {
+                self.anchor_miss_streak = 0;
+                log::info!("LiveTyper anchor self-healed after boundary revision");
+                let raw_after = &desired[rec_byte..];
+                format_tail_slice(raw_after, self.anchor_needs_space)
+            } else {
+                return None;
+            }
         };
 
         if self.emitted_tail == desired_tail {
@@ -433,12 +505,11 @@ impl LiveTyper {
                 typed_asr: String::new(),
                 latest_asr: String::new(),
                 pending: None,
-                paused_in_app: target_hwnd == 0,
-                shell_blip_since: None,
+                paused_away: target_hwnd == 0,
                 awaiting_post_seal_speech: false,
-                other_fg_since: None,
                 user_intervened: false,
                 any_typed: false,
+                anchor_miss_streak: 0,
             }),
         }
     }
@@ -450,35 +521,28 @@ impl LiveTyper {
     pub fn external_window_focused(&self) -> bool {
         let g = self.inner.lock();
         let fg = foreground_hwnd();
-        fg != 0 && fg != g.main_hwnd && !is_shell_chrome_hwnd(fg)
+        if g.target_hwnd != 0 {
+            fg == g.target_hwnd
+        } else {
+            fg != 0 && fg != g.main_hwnd && !is_shell_chrome_hwnd(fg)
+        }
     }
 
     /// Called by the passive physical input observer on real user keystrokes or mouse clicks!
     ///
-    /// - If the user clicks back into an external window after viewing Murmur or another app
-    ///   (note: `WH_MOUSE_LL` fires ~1 ms BEFORE Windows updates `GetForegroundWindow()`!),
-    ///   immediately seal at `latest_asr` so the focus-returning click NEVER dumps stale
-    ///   sentences spoken while away into the middle of an existing draft!
-    /// - If the user types or clicks inside the active textbox, seal at `latest_asr` so
-    ///   Murmur NEVER backspaces over manual edits or injects old words at the new caret!
+    /// - Clicks or keystrokes while tabbed away in ANOTHER window (`paused_away || fg != target_hwnd`)
+    ///   are ignored so switching away to browse/read NEVER drops words queued for `target_hwnd`!
+    /// - Physical typing or clicks INSIDE the active `target_hwnd` seal at `latest_asr` so
+    ///   Murmur NEVER backspaces over manual user edits.
     pub fn on_user_manual_edit(&self, ended_with_whitespace: bool, is_mouse_click: bool) {
         let mut g = self.inner.lock();
-        if !g.feature_enabled {
+        if !g.feature_enabled || g.target_hwnd == 0 || g.paused_away {
             return;
         }
         let fg = foreground_hwnd();
-
-        // Catch focus-returning mouse click while Murmur was still briefly foreground
-        // (`WH_MOUSE_LL` delivers `WM_LBUTTONDOWN` ~1 ms before `SetForegroundWindow`).
-        if is_mouse_click && g.paused_in_app {
-            let needs_space = !g.typed_asr.trim().is_empty();
-            g.seal_anchor_at_latest(needs_space);
-            g.user_intervened = true;
-            log::info!("LiveTyper sealed at latest_asr on focus-return click (zero stale dump)");
-            return;
-        }
-
-        if fg == 0 || fg == g.main_hwnd || is_shell_chrome_hwnd(fg) {
+        if fg != g.target_hwnd {
+            // Focus is on another window (or a mouse click is switching away/back) ->
+            // do NOT drop buffered speech or mess with `target_hwnd`'s anchor!
             return;
         }
 
@@ -486,92 +550,48 @@ impl LiveTyper {
         g.seal_anchor_at_latest(needs_space);
         g.user_intervened = true;
         log::info!(
-            "LiveTyper sealed anchor on manual user input (needs_space={needs_space}, anchor_chars={})",
+            "LiveTyper sealed anchor on manual user {} inside target HWND (needs_space={needs_space}, anchor_chars={})",
+            if is_mouse_click { "click" } else { "typing" },
             g.anchor_spoken.chars().count()
         );
     }
 
-    fn resolve_target_locked(g: &mut TyperInner, now: Instant) -> bool {
+    fn resolve_target_locked(g: &mut TyperInner) -> bool {
         let fg = foreground_hwnd();
-        if fg == 0 || fg == g.main_hwnd {
-            // User explicitly focused Murmur (or desktop lost focus) -> pause cleanly
-            // and drop pending buffer so returning NEVER dumps speech spoken while in-app!
-            g.other_fg_since = None;
-            g.shell_blip_since = None;
-            g.paused_in_app = true;
-            g.pending = None;
-            return false;
-        }
-        if is_shell_chrome_hwnd(fg) {
-            g.other_fg_since = None;
-            if g.target_hwnd != 0 && g.shell_blip_since.is_none() {
-                g.shell_blip_since = Some(now);
+        if fg == 0 || fg == g.main_hwnd || is_shell_chrome_hwnd(fg) {
+            if g.target_hwnd != 0 {
+                g.paused_away = true;
             }
             return false;
         }
         if g.target_hwnd == 0 {
+            // Dictation was started from Murmur's dashboard; latch once onto the first
+            // external window the user focuses and lock strictly to it.
             g.target_hwnd = fg;
-            g.other_fg_since = None;
-            g.shell_blip_since = None;
-            g.paused_in_app = false;
-            // If user already spoke while Murmur was focused before clicking into an
-            // external textbox, seal at `latest_asr` so those in-app sentences are NOT dumped!
-            if !g.latest_asr.trim().is_empty() {
-                g.seal_anchor_at_latest(false);
-                g.user_intervened = true;
-            }
-            log::info!("LiveTyper late-latched onto external HWND 0x{fg:X}");
+            g.paused_away = false;
+            log::info!("LiveTyper locked onto first external HWND 0x{fg:X}");
             return true;
         }
         if fg == g.target_hwnd {
-            if g.paused_in_app {
+            if g.paused_away {
+                // Returned to original locked anchor window! Seal strictly on what was ALREADY
+                // typed (`typed_asr`) and preserve any continuation words spoken while tabbed
+                // away so they stream cleanly right at the existing caret!
+                let needs_space = !g.typed_asr.trim().is_empty();
+                g.seal_anchor_on_typed(needs_space);
+                g.paused_away = false;
                 log::info!(
-                    "LiveTyper resumed on HWND 0x{fg:X} after viewing app -> fresh anchor (zero stale dump)"
+                    "LiveTyper resumed on locked HWND 0x{fg:X} (pending_buffered={})",
+                    g.pending.is_some()
                 );
-                let needs_space = !g.typed_asr.trim().is_empty();
-                g.seal_anchor_at_latest(needs_space);
-                g.user_intervened = true;
-                g.paused_in_app = false;
-            } else if let Some(since) = g.shell_blip_since.take() {
-                let blip_dur = now.duration_since(since);
-                let needs_space = !g.typed_asr.trim().is_empty();
-                if blip_dur >= SHELL_CHROME_BLIP_LIMIT {
-                    g.seal_anchor_at_latest(needs_space);
-                    g.user_intervened = true;
-                } else {
-                    g.seal_anchor_on_typed(needs_space);
-                }
             }
-            g.other_fg_since = None;
             return true;
         }
 
-        // Genuinely different external window: wait 300 ms before re-latching cleanly.
-        match g.other_fg_since {
-            Some((other_hwnd, since)) if other_hwnd == fg => {
-                if now.duration_since(since) >= RELATCH_EXTERNAL_DELAY {
-                    log::info!(
-                        "LiveTyper smoothly re-latched from HWND 0x{:X} -> 0x{fg:X}",
-                        g.target_hwnd
-                    );
-                    g.target_hwnd = fg;
-                    g.other_fg_since = None;
-                    g.shell_blip_since = None;
-                    g.paused_in_app = false;
-                    // Fresh external window -> start streaming only brand-new words from now on!
-                    g.seal_anchor_at_latest(false);
-                    g.user_intervened = true;
-                    return true;
-                }
-                false
-            }
-            _ => {
-                g.other_fg_since = Some((fg, now));
-                g.paused_in_app = true;
-                g.pending = None;
-                false
-            }
-        }
+        // Different external window (`fg != g.target_hwnd`): NEVER hijack focus or spray
+        // stray keystrokes into a tabbed-out window! Pause safely and buffer for `target_hwnd`.
+        g.paused_away = true;
+        false
     }
 
     pub fn update_live(&self, desired_raw: &str) {
@@ -585,13 +605,10 @@ impl LiveTyper {
         }
         g.latest_asr = desired.to_string();
 
-        let now = Instant::now();
-        if !Self::resolve_target_locked(&mut g, now) {
-            // Only queue pending text during brief OS shell-chrome blips, NEVER while paused
-            // inside Murmur or another app!
-            if !g.paused_in_app {
-                g.pending = Some(desired.to_string());
-            }
+        if !Self::resolve_target_locked(&mut g) {
+            // Buffer latest ASR while tabbed away so returning to `target_hwnd` continues
+            // cleanly without dropping words or typing into the wrong window!
+            g.pending = Some(desired.to_string());
             return;
         }
 
@@ -612,8 +629,7 @@ impl LiveTyper {
         if are_command_modifiers_held() {
             return;
         }
-        let now = Instant::now();
-        if !Self::resolve_target_locked(&mut g, now) {
+        if !Self::resolve_target_locked(&mut g) {
             return;
         }
         if let Some(pending) = g.pending.take() {
@@ -914,12 +930,11 @@ mod tests {
             typed_asr: String::new(),
             latest_asr: String::new(),
             pending: None,
-            paused_in_app: false,
-            shell_blip_since: None,
+            paused_away: false,
             awaiting_post_seal_speech: false,
-            other_fg_since: None,
             user_intervened: false,
             any_typed: false,
+            anchor_miss_streak: 0,
         }
     }
 
@@ -1003,62 +1018,62 @@ mod tests {
     }
 
     #[test]
-    fn returning_from_murmur_flushes_second_sentence_without_duplicating_first() {
+    fn tabbing_away_buffers_and_resumes_in_original_textbox_without_duplicating() {
         let mut inner = test_inner();
         let mut box_text = String::new();
 
-        // 1. User speaks first sentence in textbox.
+        // 1. User speaks first sentence in original locked textbox (HWND 2).
         sim_update(&mut inner, &mut box_text, "First sentence here.");
         assert_eq!(box_text, "First sentence here.");
 
-        // 2. Brief Windows shell-chrome blip (<1.2 s, e.g. toast notification) while speaking.
-        inner.shell_blip_since = Some(Instant::now());
+        // 2. User tabs out to another window -> typing pauses safely and buffers continuation.
+        inner.paused_away = true;
         inner.latest_asr = "First sentence here. Second sentence spoken while away.".into();
         inner.pending = Some(inner.latest_asr.clone());
 
-        // 3. Focus returns quickly from shell blip -> preserves queued words cleanly!
+        // 3. Focus returns to original locked HWND 2 -> seals strictly on `typed_asr` and
+        //    flushes buffered continuation right at the caret!
         let needs_space = !inner.typed_asr.trim().is_empty();
         inner.seal_anchor_on_typed(needs_space);
-        inner.shell_blip_since = None;
+        inner.paused_away = false;
 
         let pend = inner
             .pending
             .take()
-            .expect("pending second sentence must be preserved on brief shell blip");
+            .expect("buffered second sentence must flush when returning to original textbox");
         sim_update(&mut inner, &mut box_text, &pend);
         assert_eq!(
             box_text,
             "First sentence here. Second sentence spoken while away."
         );
+
+        // 4. Further live speech continues cleanly!
+        sim_update(
+            &mut inner,
+            &mut box_text,
+            "First sentence here. Second sentence spoken while away. Third sentence too.",
+        );
+        assert_eq!(
+            box_text,
+            "First sentence here. Second sentence spoken while away. Third sentence too."
+        );
     }
 
     #[test]
-    fn switching_to_app_never_dumps_stale_sentences_into_existing_draft() {
+    fn manual_edit_inside_target_seals_without_backspacing_user_text() {
         let mut inner = test_inner();
         let mut box_text = String::new();
 
         sim_update(&mut inner, &mut box_text, "Start of my message.");
         assert_eq!(box_text, "Start of my message.");
 
-        // User opens Murmur while speaking (even briefly!) -> paused_in_app drops pending.
-        inner.paused_in_app = true;
-        inner.latest_asr =
-            "Start of my message. Two long sentences spoken while viewing the app.".into();
-        inner.pending = None;
-
-        // Returning to textbox seals at `latest_asr` + sets `awaiting_post_seal_speech` ->
-        // ZERO stale burst dumped at the click point!
+        // User manually clicks/types inside target HWND -> seal at latest_asr.
         inner.seal_anchor_at_latest(true);
-        inner.paused_in_app = false;
         assert!(inner.pending.is_none());
         assert!(inner.awaiting_post_seal_speech);
 
-        // Brand-new speech after returning streams cleanly and clears `awaiting_post_seal_speech`!
-        sim_update(
-            &mut inner,
-            &mut box_text,
-            "Start of my message. Two long sentences spoken while viewing the app. Fresh new words.",
-        );
+        // Brand-new speech after manual edit streams cleanly and clears flag!
+        sim_update(&mut inner, &mut box_text, "Start of my message. Fresh new words.");
         assert!(!inner.awaiting_post_seal_speech);
         assert_eq!(box_text, "Start of my message. Fresh new words.");
     }
@@ -1093,5 +1108,26 @@ mod tests {
         let pos = locate_anchor_end(anchor, desired).expect("Arabic anchor must match");
         let tail = format_tail_slice(&desired[pos..], false);
         assert_eq!(tail, "كيف حالك اليوم");
+    }
+
+    #[test]
+    fn long_paragraph_boundary_revision_never_stalls_live_typing() {
+        let mut inner = test_inner();
+        let mut box_text = String::new();
+
+        // Speak enough text to trigger auto-freeze into `anchor_spoken` (>68 chars).
+        let p1 = "This is going to be a self hosted service with the same ID as the app and people can save all their transcripts";
+        sim_update(&mut inner, &mut box_text, p1);
+        assert_eq!(box_text, p1);
+        assert!(!inner.anchor_spoken.is_empty());
+
+        // Simulate TinyASR full-context re-decode revising the exact words right at the
+        // freeze boundary ("ID as the app" -> "idea as the application") while speaking continues!
+        let p2 = "This is going to be a self hosted service with the same idea as the application and people can save all their transcripts plus apply medical vocabularies live";
+        sim_update(&mut inner, &mut box_text, p2);
+        assert!(
+            box_text.ends_with("plus apply medical vocabularies live"),
+            "Boundary revision must NOT freeze live streaming! Got: {box_text:?}"
+        );
     }
 }

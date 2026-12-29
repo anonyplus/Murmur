@@ -2,6 +2,7 @@
 //! streaming, TinyLID auto EN <-> AR detection, and `ContextGraph` hotwords) and
 //! AVX2 `transcribe-cpp` GGUF engines, plus automatic idle RAM unloading.
 
+pub mod api_engine;
 pub mod gguf_engine;
 pub mod tinyasr_engine;
 
@@ -57,6 +58,11 @@ pub struct EngineManager {
     paths: PortablePaths,
     cache: Mutex<EngineCache>,
 }
+
+pub type LiveStreamHandle = (
+    std::sync::mpsc::Sender<Vec<f32>>,
+    std::thread::JoinHandle<Option<TranscriptionResult>>,
+);
 
 impl EngineManager {
     pub fn new(paths: PortablePaths) -> Self {
@@ -187,8 +193,16 @@ impl EngineManager {
         self.installed_lid_candidates(settings).len() >= 2
     }
 
-    /// Resolve which installed model (built-in catalog OR user custom `.gguf`/`.tzf`) to run.
+    /// Resolve which installed local model, custom `.gguf`/`.tzf`, or OpenAI-compatible
+    /// API endpoint to run.
     pub fn effective_model_id(&self, settings: &AppSettings) -> Option<String> {
+        if let Some(ep) = settings
+            .api_endpoints
+            .iter()
+            .find(|e| e.id == settings.active_model_id && !e.base_url.trim().is_empty())
+        {
+            return Some(ep.id.clone());
+        }
         if let Some(entry) = settings
             .custom_models
             .iter()
@@ -210,11 +224,19 @@ impl EngineManager {
                 return Some(entry.id.clone());
             }
         }
+        for ep in &settings.api_endpoints {
+            if !ep.base_url.trim().is_empty() {
+                return Some(ep.id.clone());
+            }
+        }
         None
     }
 
-    /// Friendly display name for any catalog or custom model ID.
+    /// Friendly display name for any catalog, custom local, or API model ID.
     pub fn display_name(&self, settings: &AppSettings, model_id: &str) -> String {
+        if let Some(ep) = settings.api_endpoints.iter().find(|e| e.id == model_id) {
+            return format!("{} (API)", ep.name);
+        }
         if let Some(spec) = find_model(model_id) {
             return spec.name.to_string();
         }
@@ -248,8 +270,22 @@ impl EngineManager {
     ) -> Result<TranscriptionResult> {
         let start = Instant::now();
         let Some(primary_id) = self.effective_model_id(settings) else {
-            bail!("No speech model installed yet — open Models tab to download or add a local model");
+            bail!("No speech model installed yet — open Models tab to download, add a local model, or connect an API");
         };
+
+        // Handle OpenAI-compatible remote/LAN transcription API endpoints.
+        if let Some(ep) = settings.api_endpoints.iter().find(|e| e.id == primary_id) {
+            let (raw_text, detected_lang) =
+                api_engine::transcribe_via_api(ep, pcm, &settings.vocab, cancel)?;
+            let processed = settings.vocab.post_process(&raw_text);
+            let latency_ms = start.elapsed().as_millis() as u32;
+            return Ok(TranscriptionResult {
+                text: processed,
+                model_id: ep.id.clone(),
+                language: detected_lang,
+                latency_ms,
+            });
+        }
 
         // Handle user-supplied local `.gguf` or `.tzf` models ("Bring Your Own Model").
         if let Some(custom) = settings.custom_models.iter().find(|c| c.id == primary_id) {
@@ -435,11 +471,11 @@ impl EngineManager {
     }
 
     /// Spawn a live streaming worker for `TinyASR` (or streaming GGUF models) with
-    /// **early bilingual TinyLID EN ↔ AR auto-locking** (~1.0 s voiced audio -> instant
-    /// EN or AR live streaming directly into the user's focused textbox!).
+    /// early bilingual `TinyLID` auto-locking AND **instant streaming finalization**!
     ///
-    /// Returns `(pcm_sender, worker_join_handle)` so `stop_and_transcribe` can close the
-    /// channel and join cleanly before applying the final 2nd-pass diff.
+    /// Returns `(pcm_sender, worker_join_handle)` where `worker_join_handle` resolves to
+    /// `Option<TranscriptionResult>` directly from `session.finish()` / `stream.finalize()`
+    /// (~40–120 ms!) so stopping a streaming recording never re-decodes the entire audio clip!
     pub fn start_live_preview_worker(
         self: &Arc<Self>,
         settings: &AppSettings,
@@ -447,11 +483,16 @@ impl EngineManager {
         cancel: Arc<AtomicBool>,
         on_preview: Arc<dyn Fn(LivePreview) + Send + Sync>,
         on_tick: Arc<dyn Fn() + Send + Sync>,
-    ) -> Option<(std::sync::mpsc::Sender<Vec<f32>>, std::thread::JoinHandle<()>)> {
+    ) -> Option<LiveStreamHandle> {
         if !settings.live_stream_to_textbox && !settings.live_streaming_preview {
             return None;
         }
         let primary_id = self.effective_model_id(settings)?;
+
+        // API endpoints run cleanly on Stop (avoiding duplicate cloud billing per chunk).
+        if settings.api_endpoints.iter().any(|e| e.id == primary_id) {
+            return None;
+        }
 
         // User-supplied local `.tzf` / streaming `.gguf` live preview!
         if let Some(custom) = settings.custom_models.iter().find(|c| c.id == primary_id) {
@@ -505,39 +546,47 @@ impl EngineManager {
 
         let handle = std::thread::Builder::new()
             .name("tinyasr-live".into())
-            .spawn(move || {
-                // Start streaming IMMEDIATELY with zero LID delay on the primary pack!
-                // When Auto Language Detection is active across 2+ languages, accumulate
-                // voiced speech in parallel and run TinyLID (~20 ms) after ~0.85 s of speech,
-                // seamlessly swapping to whichever installed TinyASR pack matches!
+            .spawn(move || -> Option<TranscriptionResult> {
                 let Ok(loaded_primary) = mgr.ensure_tiny(&primary_model_id) else {
                     log::warn!("Live stream: failed to load {primary_model_id}");
-                    return;
+                    return None;
                 };
+                let mut active_model_id = primary_model_id.clone();
                 let mut active_lang = primary_lang.clone();
                 let mut lid_done = !auto_lid || lid_candidates.len() < 2;
                 let mut speech_buf: Vec<f32> = Vec::with_capacity(24_000);
                 let mut voiced_samples = 0usize;
                 let mut updates_emitted = 0u32;
                 let mut swap_target: Option<(String, String)> = None;
+                let mut finished_raw: Option<(String, u32)> = None;
 
                 {
                     let mut session = match loaded_primary.start_stream(&active_lang, &vocab) {
                         Ok(s) => s,
                         Err(e) => {
                             log::warn!("Live stream init failed: {e}");
-                            return;
+                            return None;
                         }
                     };
 
                     loop {
-                        if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
-                            return;
+                        if cancel.load(Ordering::Relaxed) {
+                            return None;
                         }
-                        let chunk = match rx.recv_timeout(Duration::from_millis(35)) {
+                        let chunk = match rx.recv_timeout(Duration::from_millis(25)) {
                             Ok(c) => c,
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                                 on_tick();
+                                if stop.load(Ordering::Relaxed) {
+                                    // Drain any final audio tail queued before mic closed.
+                                    while let Ok(rem) = rx.try_recv() {
+                                        if !lid_done {
+                                            speech_buf.extend_from_slice(&rem);
+                                        }
+                                        let _ = session.push(&rem);
+                                    }
+                                    break;
+                                }
                                 continue;
                             }
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -554,21 +603,20 @@ impl EngineManager {
                                 if let Ok(lid) = mgr.ensure_lid()
                                     && let Some((lang, prob)) =
                                         lid.detect(&speech_buf, &lid_candidates)
+                                {
+                                    log::info!(
+                                        "Live-stream TinyLID: detected='{lang}' (p={prob:.2}, threshold={switch_threshold:.2})"
+                                    );
+                                    if lang != active_lang
+                                        && prob >= switch_threshold
+                                        && let Some(target_pack) = installed_tinyasr_packs(&mgr.paths)
+                                            .into_iter()
+                                            .find(|p| p.lang_codes.contains(&lang.as_str()))
                                     {
-                                        log::info!(
-                                            "Live-stream TinyLID: detected='{lang}' (p={prob:.2}, threshold={switch_threshold:.2})"
-                                        );
-                                        if lang != active_lang && prob >= switch_threshold
-                                            && let Some(target_pack) =
-                                                installed_tinyasr_packs(&mgr.paths)
-                                                    .into_iter()
-                                                    .find(|p| p.lang_codes.contains(&lang.as_str()))
-                                            {
-                                                swap_target =
-                                                    Some((target_pack.id.to_string(), lang));
-                                                break;
-                                            }
+                                        swap_target = Some((target_pack.id.to_string(), lang));
+                                        break;
                                     }
+                                }
                                 speech_buf.clear();
                             }
                         }
@@ -581,48 +629,101 @@ impl EngineManager {
                             });
                         }
                     }
+
+                    // If stopped on a brief utterance (<0.85s) before LID ran, verify language
+                    // now (~20 ms) before trusting the primary session's finish!
+                    if swap_target.is_none()
+                        && !cancel.load(Ordering::Relaxed)
+                        && !lid_done
+                        && speech_buf.len() >= 4800
+                        && let Ok(lid) = mgr.ensure_lid()
+                        && let Some((lang, prob)) = lid.detect(&speech_buf, &lid_candidates)
+                        && lang != active_lang
+                        && prob >= switch_threshold
+                    {
+                        log::info!(
+                            "Short-clip TinyLID detected non-primary '{lang}' (p={prob:.2}) -> delegating to full pass"
+                        );
+                        return None;
+                    }
+
+                    if swap_target.is_none() && !cancel.load(Ordering::Relaxed) {
+                        let t_fin = Instant::now();
+                        let raw = session.finish();
+                        finished_raw = Some((raw, t_fin.elapsed().as_millis() as u32));
+                    }
                 }
 
-                // If Auto Language Detection flipped language mid-recording, seamlessly stream on the swapped model!
+                // If Auto Language Detection swapped pack mid-recording, stream & finalize on swapped pack!
                 if let Some((swap_id, swap_lang)) = swap_target {
+                    active_model_id = swap_id.clone();
                     active_lang = swap_lang.clone();
                     if let Ok(loaded_swap) = mgr.ensure_tiny(&swap_id)
-                        && let Ok(mut swap_sess) = loaded_swap.start_stream(&swap_lang, &vocab) {
-                            if !speech_buf.is_empty()
-                                && !stop.load(Ordering::Relaxed)
-                                && !cancel.load(Ordering::Relaxed)
-                                && let Some((c, t)) = swap_sess.push(&speech_buf) {
-                                    updates_emitted += 1;
-                                    on_preview(LivePreview {
-                                        committed: vocab.post_process(&c),
-                                        tentative: vocab.post_process(&t),
-                                    });
-                                }
-                            loop {
-                                if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                let chunk = match rx.recv_timeout(Duration::from_millis(35)) {
-                                    Ok(c) => c,
-                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                        on_tick();
-                                        continue;
+                        && let Ok(mut swap_sess) = loaded_swap.start_stream(&swap_lang, &vocab)
+                    {
+                        if !speech_buf.is_empty()
+                            && !cancel.load(Ordering::Relaxed)
+                            && let Some((c, t)) = swap_sess.push(&speech_buf)
+                        {
+                            updates_emitted += 1;
+                            on_preview(LivePreview {
+                                committed: vocab.post_process(&c),
+                                tentative: vocab.post_process(&t),
+                            });
+                        }
+                        loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                return None;
+                            }
+                            let chunk = match rx.recv_timeout(Duration::from_millis(25)) {
+                                Ok(c) => c,
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                    on_tick();
+                                    if stop.load(Ordering::Relaxed) {
+                                        while let Ok(rem) = rx.try_recv() {
+                                            let _ = swap_sess.push(&rem);
+                                        }
+                                        break;
                                     }
-                                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                                };
-                                on_tick();
-                                if let Some((committed, tentative)) = swap_sess.push(&chunk) {
-                                    updates_emitted += 1;
-                                    on_preview(LivePreview {
-                                        committed: vocab.post_process(&committed),
-                                        tentative: vocab.post_process(&tentative),
-                                    });
+                                    continue;
                                 }
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            };
+                            on_tick();
+                            if let Some((committed, tentative)) = swap_sess.push(&chunk) {
+                                updates_emitted += 1;
+                                on_preview(LivePreview {
+                                    committed: vocab.post_process(&committed),
+                                    tentative: vocab.post_process(&tentative),
+                                });
                             }
                         }
+                        if !cancel.load(Ordering::Relaxed) {
+                            let t_fin = Instant::now();
+                            let raw = swap_sess.finish();
+                            finished_raw = Some((raw, t_fin.elapsed().as_millis() as u32));
+                        }
+                    }
                 }
 
-                log::info!("Live stream finished (lang={active_lang}, updates={updates_emitted})");
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let (raw, fin_ms) = finished_raw?;
+                let processed = vocab.post_process(&raw);
+                log::info!(
+                    "Live stream instant-finalized (lang={active_lang}, updates={updates_emitted}, finalize={fin_ms} ms, chars={})",
+                    processed.chars().count()
+                );
+                if processed.is_empty() {
+                    return None;
+                }
+                Some(TranscriptionResult {
+                    text: processed,
+                    model_id: active_model_id,
+                    language: active_lang,
+                    latency_ms: fin_ms,
+                })
             })
             .ok()?;
 
@@ -639,13 +740,16 @@ impl EngineManager {
         cancel: Arc<AtomicBool>,
         on_preview: Arc<dyn Fn(LivePreview) + Send + Sync>,
         on_tick: Arc<dyn Fn() + Send + Sync>,
-    ) -> Option<(std::sync::mpsc::Sender<Vec<f32>>, std::thread::JoinHandle<()>)> {
+    ) -> Option<LiveStreamHandle> {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
         let mgr = Arc::clone(self);
+        let default_lang = find_model(model_id)
+            .map(|s| s.default_lang.to_string())
+            .unwrap_or_else(|| "auto".into());
 
         let handle = std::thread::Builder::new()
             .name("gguf-live".into())
-            .spawn(move || {
+            .spawn(move || -> Option<TranscriptionResult> {
                 let mut c = mgr.cache.lock();
                 c.last_used = Instant::now();
                 let need_load = c
@@ -659,40 +763,68 @@ impl EngineManager {
                         Ok(loaded) => c.gguf = Some(loaded),
                         Err(e) => {
                             log::warn!("GGUF live preview load skipped: {e}");
-                            return;
+                            return None;
                         }
                     }
                 }
-                let Some(gguf) = c.gguf.as_mut() else {
-                    return;
-                };
+                let gguf = c.gguf.as_mut()?;
                 let Ok(mut stream) = gguf.begin_stream(None, &vocab, &gguf_opts) else {
-                    return;
+                    return None;
                 };
                 loop {
-                    if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
-                        break;
+                    if cancel.load(Ordering::Relaxed) {
+                        stream.reset();
+                        return None;
                     }
-                    let chunk = match rx.recv_timeout(Duration::from_millis(35)) {
+                    let chunk = match rx.recv_timeout(Duration::from_millis(25)) {
                         Ok(c) => c,
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             on_tick();
+                            if stop.load(Ordering::Relaxed) {
+                                while let Ok(rem) = rx.try_recv() {
+                                    let _ = stream.feed(&rem);
+                                }
+                                break;
+                            }
                             continue;
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     };
                     on_tick();
                     if let Ok(upd) = stream.feed(&chunk)
-                        && upd.result_changed {
-                            let txt = stream.text();
-                            on_preview(LivePreview {
-                                committed: vocab.post_process(&txt.committed),
-                                tentative: vocab.post_process(&txt.tentative),
-                            });
-                        }
+                        && upd.result_changed
+                    {
+                        let txt = stream.text();
+                        on_preview(LivePreview {
+                            committed: vocab.post_process(&txt.committed),
+                            tentative: vocab.post_process(&txt.tentative),
+                        });
+                    }
                 }
-                // Release compute lease cleanly on exit.
+                if cancel.load(Ordering::Relaxed) {
+                    stream.reset();
+                    return None;
+                }
+                let t_fin = Instant::now();
+                let _ = stream.finalize();
+                let txt = stream.text();
+                let combined = crate::live_typer::combine_live_text(&txt.committed, &txt.tentative);
                 stream.reset();
+                let processed = vocab.post_process(&combined);
+                let fin_ms = t_fin.elapsed().as_millis() as u32;
+                if processed.is_empty() {
+                    return None;
+                }
+                log::info!(
+                    "GGUF stream instant-finalized (model={model_id}, finalize={fin_ms} ms, chars={})",
+                    processed.chars().count()
+                );
+                Some(TranscriptionResult {
+                    text: processed,
+                    model_id: model_id.to_string(),
+                    language: default_lang,
+                    latency_ms: fin_ms,
+                })
             })
             .ok()?;
 
@@ -708,15 +840,15 @@ impl EngineManager {
         cancel: Arc<AtomicBool>,
         on_preview: Arc<dyn Fn(LivePreview) + Send + Sync>,
         on_tick: Arc<dyn Fn() + Send + Sync>,
-    ) -> Option<(std::sync::mpsc::Sender<Vec<f32>>, std::thread::JoinHandle<()>)> {
+    ) -> Option<LiveStreamHandle> {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
         let mgr = Arc::clone(self);
 
         let handle = std::thread::Builder::new()
             .name("custom-tinyasr-live".into())
-            .spawn(move || {
+            .spawn(move || -> Option<TranscriptionResult> {
                 let Ok(loaded) = mgr.ensure_custom_tiny(&entry) else {
-                    return;
+                    return None;
                 };
                 let lang = if entry.default_lang.is_empty() || entry.default_lang == "auto" {
                     loaded
@@ -729,16 +861,22 @@ impl EngineManager {
                     entry.default_lang.clone()
                 };
                 let Ok(mut session) = loaded.start_stream(&lang, &vocab) else {
-                    return;
+                    return None;
                 };
                 loop {
-                    if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
-                        break;
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
                     }
-                    let chunk = match rx.recv_timeout(Duration::from_millis(35)) {
+                    let chunk = match rx.recv_timeout(Duration::from_millis(25)) {
                         Ok(c) => c,
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             on_tick();
+                            if stop.load(Ordering::Relaxed) {
+                                while let Ok(rem) = rx.try_recv() {
+                                    let _ = session.push(&rem);
+                                }
+                                break;
+                            }
                             continue;
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -751,6 +889,21 @@ impl EngineManager {
                         });
                     }
                 }
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let t_fin = Instant::now();
+                let raw = session.finish();
+                let processed = vocab.post_process(&raw);
+                if processed.is_empty() {
+                    return None;
+                }
+                Some(TranscriptionResult {
+                    text: processed,
+                    model_id: entry.id,
+                    language: lang,
+                    latency_ms: t_fin.elapsed().as_millis() as u32,
+                })
             })
             .ok()?;
 
@@ -767,13 +920,13 @@ impl EngineManager {
         cancel: Arc<AtomicBool>,
         on_preview: Arc<dyn Fn(LivePreview) + Send + Sync>,
         on_tick: Arc<dyn Fn() + Send + Sync>,
-    ) -> Option<(std::sync::mpsc::Sender<Vec<f32>>, std::thread::JoinHandle<()>)> {
+    ) -> Option<LiveStreamHandle> {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
         let mgr = Arc::clone(self);
 
         let handle = std::thread::Builder::new()
             .name("custom-gguf-live".into())
-            .spawn(move || {
+            .spawn(move || -> Option<TranscriptionResult> {
                 let resolved = resolve_custom_model_path(&mgr.paths, &entry.path);
                 let mut c = mgr.cache.lock();
                 c.last_used = Instant::now();
@@ -788,15 +941,13 @@ impl EngineManager {
                         Ok(loaded) => c.gguf = Some(loaded),
                         Err(e) => {
                             log::warn!("Custom GGUF live preview load skipped: {e}");
-                            return;
+                            return None;
                         }
                     }
                 }
-                let Some(gguf) = c.gguf.as_mut() else {
-                    return;
-                };
+                let gguf = c.gguf.as_mut()?;
                 if !gguf.supports_streaming() {
-                    return;
+                    return None;
                 }
                 let lang_hint = if entry.default_lang.is_empty() || entry.default_lang == "auto" {
                     None
@@ -804,16 +955,23 @@ impl EngineManager {
                     Some(entry.default_lang.as_str())
                 };
                 let Ok(mut stream) = gguf.begin_stream(lang_hint, &vocab, &gguf_opts) else {
-                    return;
+                    return None;
                 };
                 loop {
-                    if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
-                        break;
+                    if cancel.load(Ordering::Relaxed) {
+                        stream.reset();
+                        return None;
                     }
-                    let chunk = match rx.recv_timeout(Duration::from_millis(35)) {
+                    let chunk = match rx.recv_timeout(Duration::from_millis(25)) {
                         Ok(c) => c,
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             on_tick();
+                            if stop.load(Ordering::Relaxed) {
+                                while let Ok(rem) = rx.try_recv() {
+                                    let _ = stream.feed(&rem);
+                                }
+                                break;
+                            }
                             continue;
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -829,7 +987,25 @@ impl EngineManager {
                         });
                     }
                 }
+                if cancel.load(Ordering::Relaxed) {
+                    stream.reset();
+                    return None;
+                }
+                let t_fin = Instant::now();
+                let _ = stream.finalize();
+                let txt = stream.text();
+                let combined = crate::live_typer::combine_live_text(&txt.committed, &txt.tentative);
                 stream.reset();
+                let processed = vocab.post_process(&combined);
+                if processed.is_empty() {
+                    return None;
+                }
+                Some(TranscriptionResult {
+                    text: processed,
+                    model_id: entry.id,
+                    language: entry.default_lang,
+                    latency_ms: t_fin.elapsed().as_millis() as u32,
+                })
             })
             .ok()?;
 

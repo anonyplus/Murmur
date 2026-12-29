@@ -12,10 +12,6 @@
 
 *Zero WebView2 · Zero Electron · Zero cloud telemetry · Works Portable or Installed via WinGet*
 
-<br />
-
-<img src="docs/images/pill_demo.gif" alt="Murmur — 60 FPS Refractive Floating Dictation Pill" width="560" />
-
 </div>
 
 ---
@@ -28,18 +24,33 @@
   <img src="docs/images/history_light.png" alt="Murmur History — Light Mode" width="48%" />
 </p>
 <p align="center">
-  <img src="docs/images/settings_appearance_dark.png" alt="Murmur Appearance — 4-Swatch Color Palette" width="48%" />
+  <img src="docs/images/settings_appearance_dark.png" alt="Murmur Appearance — Live Optical Preview & 4 Indicator Styles (Dark)" width="48%" />
   &nbsp;
-  <img src="docs/images/settings_appearance_jade_dark.png" alt="Murmur Appearance — Alternate Palette" width="48%" />
+  <img src="docs/images/settings_appearance_light.png" alt="Murmur Appearance — Live Optical Preview (Light)" width="48%" />
 </p>
 <p align="center">
-  <img src="docs/images/models_custom_dark.png" alt="Murmur Models Catalog & Bring Your Own Local Model" width="48%" />
+  <img src="docs/images/models_custom_api_dark.png" alt="Murmur Models — Local .gguf/.tzf & OpenAI-Compatible API Endpoints" width="48%" />
   &nbsp;
-  <img src="docs/images/vocab_dark.png" alt="Murmur Custom Vocabulary Packs" width="48%" />
+  <img src="docs/images/vocab_dark.png" alt="Murmur Built-in Medical, Engineering & Multilingual Vocabulary Packs" width="48%" />
+</p>
+
+### Floating Indicator Styles
+
+<p align="center">
+  <img src="docs/images/indicator_capsule.png" alt="Capsule Style" width="23%" />
+  &nbsp;
+  <img src="docs/images/indicator_minibar.png" alt="Mini Bar Style" width="23%" />
+  &nbsp;
+  <img src="docs/images/indicator_notch.png" alt="Notch Style" width="23%" />
+  &nbsp;
+  <img src="docs/images/indicator_orb.png" alt="Orb Style" width="23%" />
+</p>
+<p align="center">
+  <em>Capsule · Mini Bar · Notch · Orb — 6-point home anchor, per-transcript drag, and optional screenshot exclusion</em>
 </p>
 
 <details>
-<summary><strong>More screenshots (Dictation, Privacy, System Updater, Alternate Themes, Refractive Pill & Tray Menus)</strong></summary>
+<summary><strong>More screenshots (Dictation, Privacy, System Updater, Full Model Catalog & Tray Menus)</strong></summary>
 
 <p align="center">
   <img src="docs/images/settings_dark.png" alt="Murmur Settings — 01 Dictation" width="48%" />
@@ -50,16 +61,6 @@
   <img src="docs/images/settings_system_dark.png" alt="Murmur Settings — 04 System & Auto-Updater" width="48%" />
   &nbsp;
   <img src="docs/images/models_dark.png" alt="Murmur Unified 7-Family Speech Catalog" width="48%" />
-</p>
-<p align="center">
-  <img src="docs/images/history_jade_dark.png" alt="Murmur History — Alternate Dark Palette" width="48%" />
-  &nbsp;
-  <img src="docs/images/history_jade_light.png" alt="Murmur History — Alternate Light Palette" width="48%" />
-</p>
-<p align="center">
-  <img src="docs/images/pill_voice_rainbow.png" alt="Murmur 60 FPS Refractive Floating Pill" width="290" />
-  &nbsp;&nbsp;
-  <img src="docs/images/pill_hovered_controls.png" alt="Murmur Pill Hover Controls (Stop & Discard)" width="290" />
 </p>
 <p align="center">
   <img src="docs/images/tray_menu_dark.png" alt="Murmur Themed Liquid Glass Tray Menu — Dark" width="240" />
@@ -73,13 +74,13 @@
 
 ## Why Murmur?
 
-- **Real-Time Live Typing Into Any App:** Press **`Ctrl+Space`** (configurable) anywhere on Windows and speak. Murmur streams Unicode directly into your focused textbox with concurrent-edit safety — if you manually type, click inside a sentence, or switch to Murmur mid-dictation, it seals cleanly and **never** backspaces over your edits or dumps stale bursts into the middle of your draft.
-- **Bespoke Glass UI (`MasterKPG/rust-glass`) with Dark & Light Color Palettes:** Native frameless Windows 11 rounded window on DirectX 12 (`Quality::Auto` adaptive frame pacing) with custom chamfered glass controls (rocker switches, calibrated console faders, prism selectors, and architectural top navigation deck), calm zero-overshoot transitions, zero scrollbars, a 2-column Bento History grid (with automatic RTL support), a numbered split-rail Settings workspace, and **4 visual color palettes** each supporting dedicated **Dark** and **Light** modes — synced across the GPU canvas, DWM border, and custom Liquid Glass system tray popup.
-- **60 FPS Refractive Top-Edge Siri Pill:** Buds organically out of the top monitor edge via metaball `smin`, refracts live scrolling desktop content behind the capsule via pill-only DXGI Desktop Duplication (`0%` idle CPU/GPU when hidden), centers accurately across Per-Monitor V2 DPI displays, retracts smoothly with zero bounce on stop, stays visible in screenshots (`Win+Shift+S` / `PrintScreen`), blooms from pearlescent white into voice-reactive rainbow waves, and reveals symmetric **`■` Stop** and **`×` Discard** controls only on hover.
-- **7 Modular Offline Speech Engine Families (47 Verified Models/Packs) + Bring Your Own Model:** Run tiny `~30–37 MB` pure-Rust streaming models via upstream [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr) (language packs fetched on demand from [`TelegramMessenger/TinyASR`](https://huggingface.co/TelegramMessenger/TinyASR) + `TinyLID` automatic language switching), download heavier AVX2 GGUF engines (`NVIDIA Parakeet`, `Cohere Transcribe`, `NVIDIA Canary`, `NVIDIA Nemotron`, `Moonshine Streaming`, `OpenAI Whisper`) with SHA-256 verification, **or bring your own local `.gguf` or `.tzf` model** directly from disk or `Data/models/custom/` with automatic capability detection.
-- **Custom Open-Source Vocabulary Packs:** Bundle domain hotwords and exact `spoken → written` replacements (with optional *Engineering*, *Medical*, and *Finance & Legal* starter templates) — wired directly into TinyASR's Aho-Corasick BPE `ContextGraph` decoder and post-processor.
+- **Locked-Anchor Real-Time Live Typing & Instant Stop:** Press **`Ctrl+Space`** (configurable) anywhere on Windows and speak. Murmur streams Unicode directly into your focused textbox with strict window-anchor safety — if you tab away to check another app, Murmur silently buffers without injecting into the new window and resumes cleanly when you return, and if you manually type mid-sentence it seals cleanly without backspacing over your words. On streaming models (`TinyASR`, streaming GGUF), hitting Stop finalizes the live decoder tail in **`~200 ms`** instead of re-decoding the whole clip.
+- **Resizable Frameless Glass UI (`MasterKPG/rust-glass`) with System / Dark / Light Modes:** Native frameless Windows 11 rounded window on DirectX 12 (`Quality::Auto` adaptive frame pacing) with native 8-edge resizing, custom chamfered studio-glass controls, calm zero-overshoot transitions, zero scrollbars, a responsive 1–3 column Bento History grid (with automatic RTL support), live optical & indicator previews inside **02 Appearance**, automatic **System** (Windows Light/Dark) theme tracking, and **4 visual color palettes** synced across the GPU canvas, DWM border, and custom Liquid Glass system tray popup.
+- **Refractive Floating Dictation Indicator (4 Styles + Screenshot Privacy):** Choose between **Capsule**, **Mini Bar**, **Notch**, or **Orb** styles anchored to any of **6 screen positions** (`Top/Bottom` × `Left/Center/Right`) — or turn it completely off in Settings. Drag it anywhere during a recording to dodge UI for that transcript (automatically returns to your chosen home anchor on the next recording), toggle **Hide indicator from screenshots & screen shares** (`WDA_EXCLUDEFROMCAPTURE`) for privacy, and enjoy DWM-VSync-locked live desktop refraction with hover-only **`■` Stop** and **`×` Discard** controls.
+- **7 Modular Offline Speech Engine Families (47 Verified Models/Packs) + BYOM + OpenAI-Compatible API Mode:** Run tiny `~30–37 MB` pure-Rust streaming models via upstream [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr) (language packs fetched on demand from [`TelegramMessenger/TinyASR`](https://huggingface.co/TelegramMessenger/TinyASR) + `TinyLID` automatic language switching), download heavier AVX2 GGUF engines (`NVIDIA Parakeet`, `Cohere Transcribe`, `NVIDIA Canary`, `NVIDIA Nemotron`, `Moonshine Streaming`, `OpenAI Whisper`) with SHA-256 verification, **bring your own local `.gguf` or `.tzf` model** from disk, **or connect any local/LAN or cloud OpenAI-compatible `/v1/audio/transcriptions` endpoint** (e.g. `whisper.cpp`, `speaches`, LocalAI, OpenAI, Groq) with built-in connection testing.
+- **Massive Built-In Domain & Multilingual Vocabulary Packs (4,290+ Terms & 380+ Rules):** Toggle built-in **Medical & Clinical** (`3,060+` drugs, anatomy, pathology, lab & procedure terms), **Software & Systems** (`629+` engineering/DevOps/AI terms), **Science & Math**, **Finance & Legal**, **Arabic Clinical & Tech**, and **European (ES/FR/DE/IT/PT)** packs individually or **all at once** alongside your own custom packs. Top-64 priority terms feed native decoder biasing (`TinyASR::ContextGraph`, GGUF `vocabulary`, or API `prompt`) while **100%** of enabled terms, exact rules, canonical casing, and common-English-shielded phonetic & split-compound rescue run in single-pass O(N) local post-processing with zero false positives on everyday speech.
 - **In-App Auto-Updater (`Stable` & `Nightly`) + Launch at Sign-In:** Choose **Stable** releases or rolling **Nightly** prereleases right inside **Settings**, toggle **`Off` / `Notify` / `Auto`** background update behavior, and apply updates with 1 click — cryptographically verified against `SHA256SUMS.txt` before touching a single file (runs Inno Setup silent upgrade when installed, or swaps binaries while preserving `.\Data\` when portable). Also includes a pure-Win32 **`Launch at Windows sign-in`** toggle (zero admin required).
-- **Granular Storage & Privacy Toggles:** Every feature can be turned on or off cleanly in **Settings** — disable **Save history** for zero-trace dictation, disable **Save audio recordings** to keep text-only transcripts (`~0.2 KB/item`) without saving audio clips, or enable compact 4:1 IMA-ADPCM WAV (`~486 KB/min`) with starred-safe automatic retention policies. You can also independently toggle live textbox streaming, clipboard preservation, chimes, the floating pill, and tray behavior.
+- **Lean Native Footprint & Granular Privacy Toggles:** Fat-LTO size-optimized native executable (`~11.4 MB` + `12` runtime DLLs, zero `enigo`, zero dead Xeon/CRT DLLs). Independently disable **Save history** for zero-trace dictation, keep text-only transcripts (`~0.2 KB/item`), or store compact 4:1 IMA-ADPCM WAV (`~486 KB/min`) with starred-safe automatic retention policies.
 
 ---
 
@@ -134,6 +135,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-portable.ps1
 | **Moonshine Streaming** (3 variants) | GGUF AVX2 (`transcribe-cpp`) | Yes | Ultra-compact edge streaming (`Tiny`, `Small`, `Medium` Q8) |
 | **OpenAI Whisper** (6 variants) | GGUF AVX2 (`transcribe-cpp`) | Batch | Classic multilingual fallback (`Tiny` through `Large v3 Turbo` Q4/Q8 + Translate-to-English) |
 | **Custom Local Models (BYOM)** | Any `.gguf` or TinyASR `.tzf` | Auto-detected | Browse, paste a path, or drop models into `Data/models/custom/` — capabilities auto-detected without copying weights |
+| **OpenAI-Compatible API** | Any `/v1/audio/transcriptions` HTTP API | Batch | Connect local/LAN servers (`whisper.cpp`, `speaches`, LocalAI) or cloud APIs (OpenAI, Groq) with optional Bearer key & connection tester |
 
 ---
 
@@ -142,9 +144,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-portable.ps1
 | Shortcut / Action | Behavior |
 | --- | --- |
 | **`Ctrl+Space`** (Smart mode, default) | Tap to start hands-free & tap again to stop and keep; hold `>550 ms` for Push-to-Talk |
-| **Hover Pill → `■` (left) or click pill** | Stop dictation, keep transcript, and dismiss pill |
-| **Hover Pill → `×` (right) or `Esc`** | Cancel and discard active recording |
-| **Right-click Tray Orb** | Themed Dark/Light Liquid Glass menu (Start/Stop, Auto Language Detection toggle with `✓`, Open Dashboard, Quit) |
+| **Hover Indicator → `■` (left) or click** | Stop dictation, keep transcript, and dismiss indicator |
+| **Drag Indicator while recording** | Temporarily move it out of the way for the current transcript (resets to Appearance home anchor next time) |
+| **Hover Indicator → `×` (right) or `Esc`** | Cancel and discard active recording |
+| **Right-click Tray Icon** | Themed Dark/Light Liquid Glass menu (Start/Stop, Auto Language Detection toggle with `✓`, Open Dashboard, Quit) |
 
 ### CLI Flags
 - `murmur.exe` — launch dashboard + system tray (closing the window minimizes to tray).

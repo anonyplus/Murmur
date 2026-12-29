@@ -77,7 +77,7 @@ impl LoadedTinyAsr {
         let mut tr = Transcription::new(&self.models, lang, tinyasr::DEFAULT_BEAM)
             .map_err(|e| anyhow::anyhow!("TinyASR session failed: {e}"))?;
 
-        let phrases = vocab.active_phrases();
+        let phrases = vocab.decoder_priority_phrases(64);
         if !phrases.is_empty() {
             let refs: Vec<&str> = phrases.iter().map(|s| s.as_str()).collect();
             tr.set_context_phrases(&refs, vocab.context_bias_score.clamp(0.5, 4.0));
@@ -102,22 +102,27 @@ impl LoadedTinyAsr {
         Ok(join_words(&words))
     }
 
-    /// Create a live streaming session (Zipformer2 transducer + periodic 0.32 s full-context
-    /// re-decode + native `ContextGraph` hotword biasing).
+    /// Create a live streaming session (Zipformer2 transducer + full-context sentence re-decodes
+    /// + native `ContextGraph` hotword biasing).
+    ///
+    /// Uses `low_cpu: true` with `beam: DEFAULT_BEAM` (4): mid-sentence live refreshes run greedy
+    /// (`beam = 1`, ~3–4× faster!) so long continuous paragraphs NEVER exceed TinyASR's `0.45` RTF
+    /// throttle (which would otherwise permanently kill `stream` and stall output for several
+    /// seconds), while every sentence commit and final stop still decode at full `beam = 4`!
     pub fn start_stream<'m>(
         &'m self,
         lang: &str,
         vocab: &VocabConfig,
     ) -> Result<TinyAsrLiveSession<'m>> {
-        // Keep full responsive 0.32 s refresh cadence so words stream immediately!
         let opts = Options {
-            low_cpu: false,
+            low_cpu: true,
+            beam: tinyasr::DEFAULT_BEAM,
             ..Default::default()
         };
         let mut session = Session::new(&self.models, lang, opts)
             .map_err(|e| anyhow::anyhow!("TinyASR live session failed: {e}"))?;
 
-        let phrases = vocab.active_phrases();
+        let phrases = vocab.decoder_priority_phrases(64);
         if !phrases.is_empty() {
             let refs: Vec<&str> = phrases.iter().map(|s| s.as_str()).collect();
             session.set_context_phrases(&refs, vocab.context_bias_score.clamp(0.5, 4.0));

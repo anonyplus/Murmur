@@ -22,7 +22,7 @@ pub mod vocab_view;
 use crate::audio;
 use crate::coordinator::{AppCore, CoordinatorStage, UiSnapshot};
 use crate::history::{HistoryEntry, StorageStats};
-use crate::settings::ColorTheme;
+use crate::settings::{ColorTheme, ThemeMode};
 use crate::tray::{TrayCommand, TrayController, TrayMenuState, TrayStatus};
 use parking_lot::Mutex;
 use rust_glass::context::{Cursor, Sense};
@@ -32,10 +32,16 @@ use rust_glass::{Painter, Quality, Waker};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::time::Duration;
 
 static ACTIVE_COLOR_THEME: AtomicU8 = AtomicU8::new(0);
+#[cfg(windows)]
+static SYSTEM_THEME_DIRTY: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static ORIG_MAIN_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+#[cfg(windows)]
+static GLOBAL_UI_WAKER: Mutex<Option<Waker>> = Mutex::new(None);
 
 const SPRING_POINTS: f32 = 0.01;
 const TOP_BAR_HEIGHT: f32 = 58.0;
@@ -665,21 +671,39 @@ pub fn pref_row(ui: &mut Ui, label: &str, right: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// Subtle elevated translucent surface container (used sparingly — never stacked 5-deep!).
+/// Subtle elevated translucent surface container with zero-glitch exact-height relayout.
 pub fn subtle_surface<R>(ui: &mut Ui, pad: Vec2, f: impl FnOnce(&mut Ui) -> R) -> R {
     let id = ui.next_id();
+    subtle_surface_inner(ui, id, pad, f)
+}
+
+/// Keyed variant of [`subtle_surface`] whose cached height stays stable across conditional siblings
+/// (prevents 1-frame border glitches when cards expand or collapse!).
+pub fn subtle_surface_id<R>(
+    ui: &mut Ui,
+    key: impl std::hash::Hash,
+    pad: Vec2,
+    f: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let id = ui.make_id(key);
+    subtle_surface_inner(ui, id, pad, f)
+}
+
+fn subtle_surface_inner<R>(ui: &mut Ui, id: Id, pad: Vec2, f: impl FnOnce(&mut Ui) -> R) -> R {
     let w = ui.available_width();
-    let prev_h = ui
+    let cursor_y0 = ui.cursor.y;
+    let default_y_off = if ui.used().height() > 0.0 {
+        ui.spacing
+    } else {
+        0.0
+    };
+    let (prev_y_off, prev_h) = ui
         .ctx
-        .try_get::<f32>(id.with("h"))
-        .unwrap_or(44.0)
-        .max(24.0);
+        .try_get::<(f32, f32)>(id.with("geom"))
+        .unwrap_or((default_y_off, 44.0));
     let bg_rect = Rect::from_min_size(
-        vec2(
-            ui.cursor.x,
-            ui.cursor.y + if ui.used().height() > 0.0 { ui.spacing } else { 0.0 },
-        ),
-        vec2(w, prev_h),
+        vec2(ui.cursor.x, cursor_y0 + prev_y_off),
+        vec2(w, prev_h.max(20.0)),
     );
     let dark = ui.ctx.theme.dark;
     let pal = active_palette(ui.ctx);
@@ -697,9 +721,10 @@ pub fn subtle_surface<R>(ui: &mut Ui, pad: Vec2, f: impl FnOnce(&mut Ui) -> R) -
         );
         p.fill(spec_r, 0.0, top_spec);
     }
-    let (out, rect) = ui.scope(|ui| ui.padded(pad, f));
-    if (rect.height() - prev_h).abs() > 0.5 {
-        ui.ctx.set(id.with("h"), rect.height());
+    let (out, rect) = ui.scope_id(id.with("body"), |ui| ui.padded(pad, f));
+    let actual_y_off = rect.min.y - cursor_y0;
+    if (rect.height() - prev_h).abs() > 0.5 || (actual_y_off - prev_y_off).abs() > 0.5 {
+        ui.ctx.set(id.with("geom"), (actual_y_off, rect.height()));
         ui.ctx.request_relayout();
     }
     out
@@ -928,13 +953,12 @@ struct TopNavMotion {
 /// spring velocity stretch + rainbow prism edge splitting):
 /// - **Click:** Glides directly to the clicked tab center with zero overshoot!
 /// - **Hold & Drag:** Lifts into the stretchy magnifying crystal droplet and follows smoothly!
-fn top_glass_nav(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
+fn top_glass_nav(ui: &mut Ui, selected: &mut usize, labels: &[&str], item_w: f32) -> bool {
     if labels.is_empty() {
         return false;
     }
     let before = *selected;
     let n = labels.len();
-    let item_w = 88.0f32;
     let track_pad = 4.0f32;
     let pill_h = 30.0f32;
     let track_h = pill_h + track_pad * 2.0;
@@ -1219,7 +1243,60 @@ fn top_glass_nav(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
 // ---------- Native Frameless Window Helpers (Windows 11 DWM Rounded Corners + Drag) ----------
 
 #[cfg(windows)]
+fn create_hicon_from_rgba(size: u32) -> *mut core::ffi::c_void {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, LR_DEFAULTCOLOR};
+    let rgba = crate::tray::render_orb_rgba(size, crate::tray::TrayStatus::Idle);
+    let w = size as usize;
+    let h = size as usize;
+    let xor_bytes = w * h * 4;
+    let and_row = w.div_ceil(32) * 4;
+    let and_bytes = and_row * h;
+
+    let mut dib = Vec::with_capacity(40 + xor_bytes + and_bytes);
+    dib.extend_from_slice(&40u32.to_le_bytes());
+    dib.extend_from_slice(&(size as i32).to_le_bytes());
+    dib.extend_from_slice(&((size * 2) as i32).to_le_bytes());
+    dib.extend_from_slice(&1u16.to_le_bytes());
+    dib.extend_from_slice(&32u16.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+    dib.extend_from_slice(&((xor_bytes + and_bytes) as u32).to_le_bytes());
+    dib.extend_from_slice(&[0u8; 16]);
+
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            dib.push(rgba[i + 2]);
+            dib.push(rgba[i + 1]);
+            dib.push(rgba[i]);
+            dib.push(rgba[i + 3]);
+        }
+    }
+    for y in (0..h).rev() {
+        let mut row = vec![0u8; and_row];
+        for x in 0..w {
+            if rgba[(y * w + x) * 4 + 3] < 20 {
+                row[x / 8] |= 1u8 << (7 - (x % 8));
+            }
+        }
+        dib.extend_from_slice(&row);
+    }
+
+    unsafe {
+        CreateIconFromResourceEx(
+            dib.as_ptr(),
+            dib.len() as u32,
+            1,
+            0x0003_0000,
+            size as i32,
+            size as i32,
+            LR_DEFAULTCOLOR,
+        )
+    }
+}
+
+#[cfg(windows)]
 fn apply_native_taskbar_icon(hwnd: isize) {
+    use std::sync::OnceLock;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GCLP_HICON, GCLP_HICONSM, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
@@ -1228,39 +1305,183 @@ fn apply_native_taskbar_icon(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
+    static FALLBACK_ICONS: OnceLock<(isize, isize)> = OnceLock::new();
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
         // Load embedded PE icon resource #1 (shared handles — never destroyed while running!)
         let icon_res_id = std::ptr::without_provenance::<u16>(1);
-        let big = LoadImageW(
+        let mut big = LoadImageW(
             hinst,
             icon_res_id,
             IMAGE_ICON,
             48,
             48,
             LR_DEFAULTCOLOR | LR_SHARED,
-        );
-        let small = LoadImageW(
+        ) as isize;
+        let mut small = LoadImageW(
             hinst,
             icon_res_id,
             IMAGE_ICON,
             16,
             16,
             LR_DEFAULTCOLOR | LR_SHARED,
-        );
-        if !big.is_null() {
-            SetClassLongPtrW(hwnd as _, GCLP_HICON, big as isize);
-            SendMessageW(hwnd as _, WM_SETICON, ICON_BIG as usize, big as isize);
+        ) as isize;
+
+        // Runtime fallback if ever launched from a build without embedded PE resources
+        if big == 0 || small == 0 {
+            let &(fb_big, fb_sm) = FALLBACK_ICONS.get_or_init(|| {
+                (
+                    create_hicon_from_rgba(48) as isize,
+                    create_hicon_from_rgba(16) as isize,
+                )
+            });
+            if big == 0 {
+                big = fb_big;
+            }
+            if small == 0 {
+                small = fb_sm;
+            }
         }
-        if !small.is_null() {
-            SetClassLongPtrW(hwnd as _, GCLP_HICONSM, small as isize);
-            SendMessageW(hwnd as _, WM_SETICON, ICON_SMALL as usize, small as isize);
+        if big != 0 {
+            SetClassLongPtrW(hwnd as _, GCLP_HICON, big);
+            SendMessageW(hwnd as _, WM_SETICON, ICON_BIG as usize, big);
+        }
+        if small != 0 {
+            SetClassLongPtrW(hwnd as _, GCLP_HICONSM, small);
+            SendMessageW(hwnd as _, WM_SETICON, ICON_SMALL as usize, small);
         }
     }
 }
 
 #[cfg(not(windows))]
 fn apply_native_taskbar_icon(_hwnd: isize) {}
+
+#[cfg(windows)]
+fn install_frameless_resize_subclass(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GWLP_WNDPROC, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_MINIMIZEBOX, WS_THICKFRAME,
+    };
+    if hwnd == 0 || ORIG_MAIN_WNDPROC.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd as _, GWL_STYLE);
+        let next_style = style | (WS_THICKFRAME | WS_MINIMIZEBOX) as isize;
+        SetWindowLongPtrW(hwnd as _, GWL_STYLE, next_style);
+        let prev = SetWindowLongPtrW(
+            hwnd as _,
+            GWLP_WNDPROC,
+            frameless_main_wndproc as *const () as isize,
+        );
+        if prev != 0 {
+            ORIG_MAIN_WNDPROC.store(prev, Ordering::Release);
+        }
+        SetWindowPos(
+            hwnd as _,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn frameless_main_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, GWL_STYLE, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
+        HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, MINMAXINFO,
+        STYLESTRUCT, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCHITTEST, WM_SETTINGCHANGE,
+        WM_STYLECHANGING, WNDPROC, WS_MINIMIZEBOX, WS_THICKFRAME,
+    };
+
+    match msg {
+        WM_STYLECHANGING if wparam == GWL_STYLE as usize => {
+            // Keep WS_THICKFRAME | WS_MINIMIZEBOX intact even when winit reapplies
+            // undecorated styles on show/min_size updates, enabling native 8-edge resize!
+            let ss = lparam as *mut STYLESTRUCT;
+            if !ss.is_null() {
+                unsafe {
+                    (*ss).styleNew |= WS_THICKFRAME | WS_MINIMIZEBOX;
+                }
+            }
+        }
+        WM_NCCALCSIZE if wparam != 0 => {
+            // Suppress Windows non-client frame completely while keeping WS_THICKFRAME resizing
+            // and Windows 11 native DWM rounded corners + shadow!
+            return 0;
+        }
+        WM_GETMINMAXINFO => {
+            let mmi = lparam as *mut MINMAXINFO;
+            if !mmi.is_null() {
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+                let scale = dpi / 96.0;
+                unsafe {
+                    (*mmi).ptMinTrackSize.x = (760.0 * scale).round() as i32;
+                    (*mmi).ptMinTrackSize.y = (520.0 * scale).round() as i32;
+                    (*mmi).ptMaxTrackSize.x = (1680.0 * scale).round() as i32;
+                    (*mmi).ptMaxTrackSize.y = (1140.0 * scale).round() as i32;
+                }
+                return 0;
+            }
+        }
+        WM_NCHITTEST if unsafe { IsZoomed(hwnd) } == 0 => {
+            let mut wr: RECT = unsafe { std::mem::zeroed() };
+            if unsafe { GetWindowRect(hwnd, &mut wr) } != 0 {
+                let x = ((lparam as i32) << 16) >> 16;
+                let y = (lparam as i32) >> 16;
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+                let b = ((7 * dpi) / 96).max(6);
+                let left = x >= wr.left && x < wr.left + b;
+                let right = x <= wr.right && x > wr.right - b;
+                let top = y >= wr.top && y < wr.top + b;
+                let bottom = y <= wr.bottom && y > wr.bottom - b;
+                let hit = match (left, right, top, bottom) {
+                    (true, _, true, _) => Some(HTTOPLEFT),
+                    (_, true, true, _) => Some(HTTOPRIGHT),
+                    (true, _, _, true) => Some(HTBOTTOMLEFT),
+                    (_, true, _, true) => Some(HTBOTTOMRIGHT),
+                    (true, _, _, _) => Some(HTLEFT),
+                    (_, true, _, _) => Some(HTRIGHT),
+                    (_, _, true, _) => Some(HTTOP),
+                    (_, _, _, true) => Some(HTBOTTOM),
+                    _ => None,
+                };
+                if let Some(h) = hit {
+                    return h as isize;
+                }
+            }
+        }
+        WM_SETTINGCHANGE => {
+            SYSTEM_THEME_DIRTY.store(true, Ordering::Release);
+            if let Some(ref w) = *GLOBAL_UI_WAKER.lock() {
+                w.wake();
+            }
+        }
+        _ => {}
+    }
+
+    let orig = ORIG_MAIN_WNDPROC.load(Ordering::Acquire);
+    if orig != 0 {
+        let proc: WNDPROC = unsafe { std::mem::transmute(orig) };
+        unsafe { CallWindowProcW(proc, hwnd, msg, wparam, lparam) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
+#[cfg(not(windows))]
+fn install_frameless_resize_subclass(_hwnd: isize) {}
 
 #[cfg(windows)]
 fn apply_frameless_dwm_style(hwnd: isize, dark: bool, color_theme: ColorTheme) {
@@ -1420,6 +1641,8 @@ pub struct MurmurApp {
     pub allow_exit: Arc<AtomicBool>,
     pub main_hwnd: isize,
     last_dwm_palette: Option<(bool, ColorTheme)>,
+    cached_system_dark: bool,
+    last_sys_theme_poll: f64,
 
     // Subtle crisp page & Settings-pane transition springs
     page_reveal: Spring,
@@ -1436,10 +1659,11 @@ pub struct MurmurApp {
     mic_devices_loaded: bool,
 
     // Vocabulary, Settings & Models UI state
-    pub settings_tab: usize, // 0 = Dictation, 1 = Glass & Sound, 2 = Privacy, 3 = System
+    pub settings_tab: usize, // 0 = Dictation, 1 = Appearance, 2 = Privacy, 3 = System
     pub vocab_tab: usize,    // 0 = Replacements, 1 = Hotwords, 2 = Vocab Packs
     pub vocab_search: String,
     pub vocab_creating_pack: bool,
+    pub vocab_inspect_builtin: Option<&'static str>,
     pub selected_pack_idx: usize,
     pub new_pack_name: String,
     pub pack_new_term: String,
@@ -1453,6 +1677,14 @@ pub struct MurmurApp {
     pub custom_models_expanded: Option<bool>,
     pub custom_model_path_input: String,
     pub picked_model_path: Arc<Mutex<Option<PathBuf>>>,
+    pub api_expanded: Option<bool>,
+    pub api_name_input: String,
+    pub api_url_input: String,
+    pub api_key_input: String,
+    pub api_model_input: String,
+    pub api_lang_input: String,
+    pub api_test_status: Arc<Mutex<Option<(String, bool)>>>,
+    pub api_testing: Arc<AtomicBool>,
     debounced_save_at: Option<f64>,
 
     pub last_seen_notice: Option<String>,
@@ -1507,6 +1739,8 @@ impl MurmurApp {
                 allow_exit: Arc::new(AtomicBool::new(false)),
                 main_hwnd: 0,
                 last_dwm_palette: None,
+                cached_system_dark: crate::settings::detect_system_dark_mode(),
+                last_sys_theme_poll: 0.0,
                 page_reveal: Spring::new(1.0),
                 settings_pane_reveal: Spring::new(1.0),
                 last_settings_tab: 0,
@@ -1521,6 +1755,7 @@ impl MurmurApp {
                 vocab_tab: 0,
                 vocab_search: String::new(),
                 vocab_creating_pack: false,
+                vocab_inspect_builtin: None,
                 selected_pack_idx: 0,
                 new_pack_name: String::new(),
                 pack_new_term: String::new(),
@@ -1534,6 +1769,14 @@ impl MurmurApp {
                 custom_models_expanded: None,
                 custom_model_path_input: String::new(),
                 picked_model_path: Arc::new(Mutex::new(None)),
+                api_expanded: None,
+                api_name_input: String::new(),
+                api_url_input: "http://127.0.0.1:8000/v1".into(),
+                api_key_input: String::new(),
+                api_model_input: "whisper-1".into(),
+                api_lang_input: "auto".into(),
+                api_test_status: Arc::new(Mutex::new(None)),
+                api_testing: Arc::new(AtomicBool::new(false)),
                 debounced_save_at: None,
                 last_seen_notice: None,
                 waker_slot,
@@ -1550,6 +1793,11 @@ impl MurmurApp {
     pub fn sync_tray_menu_state(&self) {
         if let Some(ref t) = *self.tray.lock() {
             let s = self.core.settings.lock();
+            let dark_now = match s.theme_mode {
+                ThemeMode::System => self.cached_system_dark,
+                ThemeMode::Dark => true,
+                ThemeMode::Light => false,
+            };
             let stage = self.core.ui_snapshot().stage;
             let status = match stage {
                 CoordinatorStage::Recording => TrayStatus::Recording,
@@ -1559,7 +1807,7 @@ impl MurmurApp {
                 CoordinatorStage::Idle => TrayStatus::Idle,
             };
             t.sync_menu_state(TrayMenuState {
-                dark_mode: s.dark_mode,
+                dark_mode: dark_now,
                 color_theme: s.color_theme,
                 auto_lid_enabled: s.auto_bilingual_en_ar,
                 status,
@@ -1614,14 +1862,29 @@ impl MurmurApp {
         } else {
             Quality::Full
         };
-        let (dark_mode, color_theme, glass_tint, liq) = {
+        let (theme_mode, color_theme, glass_tint, liq) = {
             let s = self.core.settings.lock();
             (
-                s.dark_mode,
+                s.theme_mode,
                 s.color_theme,
                 s.glass_tint.clamp(0.0, 1.0),
                 s.liquidity.clamp(0.0, 1.0),
             )
+        };
+        if theme_mode == ThemeMode::System {
+            #[cfg(windows)]
+            let dirty_flag = SYSTEM_THEME_DIRTY.swap(false, Ordering::AcqRel);
+            #[cfg(not(windows))]
+            let dirty_flag = false;
+            if dirty_flag || (ctx.time - self.last_sys_theme_poll) > 2.5 {
+                self.cached_system_dark = crate::settings::detect_system_dark_mode();
+                self.last_sys_theme_poll = ctx.time;
+            }
+        }
+        let dark_mode = match theme_mode {
+            ThemeMode::System => self.cached_system_dark,
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
         };
         let pal = palette(color_theme, dark_mode);
         ACTIVE_COLOR_THEME.store(color_theme.index() as u8, Ordering::Relaxed);
@@ -1651,9 +1914,12 @@ impl MurmurApp {
             ..Material::BLOB
         };
 
-        if self.main_hwnd != 0 && self.last_dwm_palette != Some((dark_mode, color_theme)) {
+        if self.last_dwm_palette != Some((dark_mode, color_theme)) {
             self.last_dwm_palette = Some((dark_mode, color_theme));
-            apply_frameless_dwm_style(self.main_hwnd, dark_mode, color_theme);
+            if self.main_hwnd != 0 {
+                apply_frameless_dwm_style(self.main_hwnd, dark_mode, color_theme);
+            }
+            self.sync_tray_menu_state();
         }
     }
 
@@ -1750,10 +2016,8 @@ impl MurmurApp {
     /// - Right: whisper-quiet theme switch + native frameless `–` (minimize) & `×` (hide to tray)
     /// - Empty bar background: native 120 FPS OS drag (`WM_NCLBUTTONDOWN / HTCAPTION`)!
     fn draw_top_bar(&mut self, ctx: &mut Context, bar_rect: Rect, snap: &UiSnapshot) {
-        let (mut dark_mode, close_to_tray) = {
-            let s = self.core.settings.lock();
-            (s.dark_mode, s.close_to_tray)
-        };
+        let close_to_tray = self.core.settings.lock().close_to_tray;
+        let mut dark_mode = ctx.theme.dark;
         let mut theme_toggled = false;
         let mut want_toggle_rec = false;
         let mut want_minimize = false;
@@ -1835,12 +2099,13 @@ impl MurmurApp {
                 p.text_centered(wm_rect, &wm_layout, wm_col, 1.0);
             });
 
-            // 3. CENTER: Gliding Horizontal Liquid Glass Nav Capsule!
-            let nav_w = 88.0 * Page::LABELS.len() as f32 + 8.0;
+            // 3. CENTER: Gliding Horizontal Liquid Glass Nav Capsule (scales smoothly down to 760px!)
+            let nav_item_w = if bar_rect.width() < 840.0 { 78.0 } else { 88.0 };
+            let nav_w = nav_item_w * Page::LABELS.len() as f32 + 8.0;
             let nav_rect = Rect::from_center_size(vec2(bar_rect.center().x, cy), vec2(nav_w, 38.0));
             ui.in_rect("top-nav-center", nav_rect, |ui| {
                 let mut idx = self.page as usize;
-                if top_glass_nav(ui, &mut idx, Page::LABELS) {
+                if top_glass_nav(ui, &mut idx, Page::LABELS, nav_item_w) {
                     next_page = Page::ALL[idx];
                 }
             });
@@ -1961,7 +2226,15 @@ impl MurmurApp {
             self.switch_page(next_page);
         }
         if theme_toggled {
-            self.core.settings.lock().dark_mode = dark_mode;
+            {
+                let mut s = self.core.settings.lock();
+                s.dark_mode = dark_mode;
+                s.theme_mode = if dark_mode {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                };
+            }
             self.core.save_settings();
             self.sync_tray_menu_state();
         }
@@ -1986,8 +2259,9 @@ impl MurmurApp {
 impl App for MurmurApp {
     fn window_created(&mut self, window: &rust_glass::winit::window::Window) {
         // Strip generic OS titlebar so our frameless native Windows 11 rounded Liquid Glass
-        // top bar owns the entire chrome!
+        // top bar owns the entire chrome, while keeping native 8-edge window resizing enabled!
         window.set_decorations(false);
+        window.set_resizable(true);
 
         #[cfg(windows)]
         {
@@ -2007,25 +2281,31 @@ impl App for MurmurApp {
             }
 
             if let Ok(handle) = window.window_handle()
-                && let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                    let hwnd = win32.hwnd.get();
-                    self.main_hwnd = hwnd;
-                    self.core.main_hwnd.store(hwnd, Ordering::Release);
-                    let (dark, color_theme) = {
-                        let s = self.core.settings.lock();
-                        (s.dark_mode, s.color_theme)
-                    };
-                    self.last_dwm_palette = Some((dark, color_theme));
-                    apply_frameless_dwm_style(hwnd, dark, color_theme);
-                    apply_native_taskbar_icon(hwnd);
-                }
+                && let RawWindowHandle::Win32(win32) = handle.as_raw()
+            {
+                let hwnd = win32.hwnd.get();
+                self.main_hwnd = hwnd;
+                self.core.main_hwnd.store(hwnd, Ordering::Release);
+                let (dark, color_theme) = {
+                    let s = self.core.settings.lock();
+                    (s.effective_dark_mode(), s.color_theme)
+                };
+                self.last_dwm_palette = Some((dark, color_theme));
+                install_frameless_resize_subclass(hwnd);
+                apply_frameless_dwm_style(hwnd, dark, color_theme);
+                apply_native_taskbar_icon(hwnd);
+            }
         }
     }
 
     fn setup(&mut self, ctx: &mut Context) {
         self.sync_theme(ctx);
         if let Some(w) = ctx.waker() {
-            *self.waker_slot.lock() = Some(w);
+            *self.waker_slot.lock() = Some(w.clone());
+            #[cfg(windows)]
+            {
+                *GLOBAL_UI_WAKER.lock() = Some(w);
+            }
         }
 
         if self.enable_tray && self.tray.lock().is_none() {
@@ -2039,7 +2319,7 @@ impl App for MurmurApp {
             let initial_menu_state = {
                 let s = self.core.settings.lock();
                 TrayMenuState {
-                    dark_mode: s.dark_mode,
+                    dark_mode: s.effective_dark_mode(),
                     color_theme: s.color_theme,
                     auto_lid_enabled: s.auto_bilingual_en_ar,
                     status: TrayStatus::Idle,
@@ -2074,7 +2354,7 @@ impl App for MurmurApp {
                             let mut s = core.settings.lock();
                             s.auto_bilingual_en_ar = !s.auto_bilingual_en_ar;
                             let ms = TrayMenuState {
-                                dark_mode: s.dark_mode,
+                                dark_mode: s.effective_dark_mode(),
                                 color_theme: s.color_theme,
                                 auto_lid_enabled: s.auto_bilingual_en_ar,
                                 status: st,
@@ -2197,9 +2477,16 @@ impl App for MurmurApp {
             }
         }
 
-        // ZERO idle polling & zero per-frame HashMap clones!
+        // ZERO idle polling & zero per-frame HashMap clones! Animate smoothly while recording,
+        // downloading, or viewing the live Appearance optical preview.
         let downloading_any = self.core.downloads.has_active_downloads();
-        if self.window_visible && (snap.stage != CoordinatorStage::Idle || downloading_any) {
+        let live_appearance_preview =
+            self.page == Page::Settings && self.settings_tab == 1;
+        if self.window_visible
+            && (snap.stage != CoordinatorStage::Idle
+                || downloading_any
+                || live_appearance_preview)
+        {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 

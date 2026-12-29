@@ -179,6 +179,65 @@ impl AutoUpdateMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeMode {
+    /// Automatically follow Windows Light / Dark theme (`AppsUseLightTheme`).
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub fn index(self) -> usize {
+        match self {
+            Self::System => 0,
+            Self::Dark => 1,
+            Self::Light => 2,
+        }
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        match i {
+            0 => Self::System,
+            2 => Self::Light,
+            _ => Self::Dark,
+        }
+    }
+}
+
+/// Read Windows's current `AppsUseLightTheme` registry preference (`0` = Dark, `1` = Light).
+#[cfg(windows)]
+pub fn detect_system_dark_mode() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        .encode_utf16()
+        .collect();
+    let val_name: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+    let mut val: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            val_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut val as *mut u32 as *mut _,
+            &mut size,
+        )
+    };
+    if status == 0 {
+        val == 0
+    } else {
+        true
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_system_dark_mode() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ColorTheme {
     /// Warm Obsidian (Dark) / Warm Alabaster (Light) with amber & seafoam accents.
     StudioAmber,
@@ -243,24 +302,122 @@ impl CustomModelEntry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OverlayPosition {
+    TopLeft,
     TopCenter,
+    TopRight,
+    BottomLeft,
     BottomCenter,
+    BottomRight,
 }
 
 impl OverlayPosition {
+    pub const ALL: &'static [Self] = &[
+        Self::TopLeft,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomCenter,
+        Self::BottomRight,
+    ];
+
     pub fn index(self) -> usize {
         match self {
-            Self::TopCenter => 0,
-            Self::BottomCenter => 1,
+            Self::TopLeft => 0,
+            Self::TopCenter => 1,
+            Self::TopRight => 2,
+            Self::BottomLeft => 3,
+            Self::BottomCenter => 4,
+            Self::BottomRight => 5,
         }
     }
+
+    #[allow(dead_code)]
     pub fn from_index(i: usize) -> Self {
-        if i == 1 {
-            Self::BottomCenter
-        } else {
-            Self::TopCenter
+        Self::ALL.get(i).copied().unwrap_or(Self::TopCenter)
+    }
+
+    pub fn is_top(self) -> bool {
+        matches!(self, Self::TopLeft | Self::TopCenter | Self::TopRight)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Top Left",
+            Self::TopCenter => "Top Center",
+            Self::TopRight => "Top Right",
+            Self::BottomLeft => "Bottom Left",
+            Self::BottomCenter => "Bottom Center",
+            Self::BottomRight => "Bottom Right",
         }
     }
+}
+
+/// Visual form factor for the floating live dictation status indicator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum OverlayStyle {
+    /// Compact rounded floating refractive glass capsule (default).
+    #[default]
+    Pill,
+    /// Ultra-slim luminous spectrum bar that stays out of the way of tabs/titlebars.
+    EdgeBar,
+    /// Compact top/bottom edge hardware notch anchored flush against the screen bezel.
+    Notch,
+    /// Tiny draggable floating glass orb that expands on hover for Stop/Discard.
+    CompactOrb,
+}
+
+impl OverlayStyle {
+    pub const ALL: &'static [Self] = &[Self::Pill, Self::EdgeBar, Self::Notch, Self::CompactOrb];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Pill => 0,
+            Self::EdgeBar => 1,
+            Self::Notch => 2,
+            Self::CompactOrb => 3,
+        }
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or(Self::Pill)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pill => "Capsule",
+            Self::EdgeBar => "Mini Bar",
+            Self::Notch => "Notch",
+            Self::CompactOrb => "Orb",
+        }
+    }
+}
+
+fn default_api_timeout() -> u64 {
+    30
+}
+
+/// OpenAI-compatible transcription API endpoint (supports local/LAN servers like
+/// `whisper.cpp`, `speaches`, LocalAI, self-hosted Parakeet/TinyASR gateways, as well
+/// as OpenAI and Groq `/v1/audio/transcriptions` APIs).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiEndpointConfig {
+    /// Unique identifier prefixed with `"api:"` so it never collides with local catalog IDs.
+    pub id: String,
+    /// Friendly display name shown in Models and History badges.
+    pub name: String,
+    /// Base URL (e.g. `http://127.0.0.1:8000/v1`, `https://api.openai.com/v1`).
+    pub base_url: String,
+    /// Optional Bearer API key (leave empty for authless local/LAN endpoints).
+    #[serde(default)]
+    pub api_key: String,
+    /// Model identifier sent in the multipart `model` field (e.g. `whisper-1`, `parakeet`).
+    pub model: String,
+    /// Optional ISO language code (`"auto"` = let server auto-detect).
+    #[serde(default = "default_auto_lang")]
+    pub language: String,
+    /// HTTP timeout in seconds.
+    #[serde(default = "default_api_timeout")]
+    pub timeout_secs: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -349,9 +506,11 @@ pub struct AppSettings {
     pub close_to_tray: bool,
     /// Start hidden in the system tray (for silent background startup).
     pub start_in_tray: bool,
-    /// Appearance mode: legacy compatibility field (`dark_mode` drives Dark/Light cleanly).
+    /// Appearance mode: legacy compatibility field (`theme_mode` drives System/Dark/Light cleanly).
     pub appearance_mode: usize,
-    /// Dark Liquid Glass canvas (`true`) vs Light Liquid Glass canvas (`false`).
+    /// Theme preference: follow Windows system theme, or force Dark / Light mode.
+    pub theme_mode: ThemeMode,
+    /// Dark Liquid Glass canvas (`true`) vs Light Liquid Glass canvas (`false`) when forced.
     pub dark_mode: bool,
     /// Curated Liquid Glass color palette (each provides its own Dark and Light modes).
     pub color_theme: ColorTheme,
@@ -363,16 +522,24 @@ pub struct AppSettings {
     pub refraction_strength: f32,
     /// Always defaulted to calm reduced motion (kept in JSON only for backwards compatibility).
     pub reduce_motion: bool,
-    /// Show the floating Liquid Glass overlay during dictation.
+    /// Show the floating live status indicator during dictation.
     pub show_overlay: bool,
-    /// Floating overlay anchor position.
+    /// Visual style for the floating live status indicator (`Pill`, `EdgeBar`, `Notch`, `CompactOrb`).
+    pub overlay_style: OverlayStyle,
+    /// Floating indicator home anchor (`TopCenter`, `TopLeft`, `TopRight`, `BottomCenter`, etc.).
+    /// Dragging during a dictation moves it temporarily for that transcript only; the next
+    /// dictation always appears cleanly at this chosen position.
     pub overlay_position: OverlayPosition,
+    /// Permanently hide the floating indicator from screenshots, Snipping Tool & screen shares (`WDA_EXCLUDEFROMCAPTURE`).
+    pub hide_overlay_from_screenshots: bool,
     /// Domain terminology / hotword specialization & replacement rules.
     pub vocab: VocabConfig,
     /// Per-engine runtime options for GGUF speech families (Canary, Cohere, Parakeet, Nemotron, Whisper).
     pub gguf: GgufEngineOptions,
     /// User-registered local `.gguf` / `.tzf` models ("Bring Your Own Model").
     pub custom_models: Vec<CustomModelEntry>,
+    /// User-configured OpenAI-compatible transcription API endpoints (local LAN or cloud).
+    pub api_endpoints: Vec<ApiEndpointConfig>,
 }
 
 impl Default for AppSettings {
@@ -407,7 +574,8 @@ impl Default for AppSettings {
             auto_update_mode: AutoUpdateMode::Notify,
             close_to_tray: true,
             start_in_tray: false,
-            appearance_mode: 2,
+            appearance_mode: 0,
+            theme_mode: ThemeMode::System,
             dark_mode: true,
             color_theme: ColorTheme::Monochrome,
             glass_tint: 0.30,
@@ -415,15 +583,27 @@ impl Default for AppSettings {
             refraction_strength: 1.0,
             reduce_motion: true,
             show_overlay: true,
+            overlay_style: OverlayStyle::Pill,
             overlay_position: OverlayPosition::TopCenter,
+            hide_overlay_from_screenshots: false,
             vocab: VocabConfig::default(),
             gguf: GgufEngineOptions::default(),
             custom_models: Vec::new(),
+            api_endpoints: Vec::new(),
         }
     }
 }
 
 impl AppSettings {
+    /// Resolve whether Dark Mode is currently active (honoring `ThemeMode::System`).
+    pub fn effective_dark_mode(&self) -> bool {
+        match self.theme_mode {
+            ThemeMode::System => detect_system_dark_mode(),
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+        }
+    }
+
     pub fn load(path: &Path) -> Self {
         match fs::read_to_string(path) {
             Ok(raw) => {
@@ -431,14 +611,24 @@ impl AppSettings {
                     log::warn!("Settings JSON invalid ({e}); falling back to defaults");
                     Self::default()
                 });
-                if s.config_version < 3 {
-                    if s.glass_tint > 0.70 || s.glass_tint < 0.05 {
-                        s.glass_tint = 0.30;
+                if s.config_version < 4 {
+                    if s.config_version < 3 {
+                        if s.glass_tint > 0.70 || s.glass_tint < 0.05 {
+                            s.glass_tint = 0.30;
+                        }
+                        s.liquidity = 0.72;
+                        s.live_stream_to_textbox = true;
+                        s.live_streaming_preview = true;
                     }
-                    s.liquidity = 0.72;
-                    s.live_stream_to_textbox = true;
-                    s.live_streaming_preview = true;
-                    s.config_version = 3;
+                    // Preserve prior explicit Dark/Light setting on migration to v4
+                    if !raw.contains("\"theme_mode\"") {
+                        s.theme_mode = if s.dark_mode {
+                            ThemeMode::Dark
+                        } else {
+                            ThemeMode::Light
+                        };
+                    }
+                    s.config_version = 4;
                     let _ = s.save(path);
                 }
                 s
