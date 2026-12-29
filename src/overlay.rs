@@ -4,7 +4,7 @@
 //! - **4 Selectable Styles (`OverlayStyle`):**
 //!   - `Pill`: Compact floating refractive crystal capsule (`188 × 56`)
 //!   - `EdgeBar`: Ultra-slim floating spectrum bar (`148 × 14`, opens cleanly on hover for Stop/Discard)
-//!   - `Notch`: Compact bezel-welded edge notch (`136 × 32`)
+//!   - `Notch`: Compact bezel-welded edge notch (`148 × 32`, expands to `172 × 40` on hover)
 //!   - `CompactOrb`: Minimal draggable glass orb (`42 × 42`, opens smoothly on hover for Stop/Discard)
 //! - **Draggable Out of the Way:** Grab and drag anywhere on screen (`>= 5 px` threshold so clicks
 //!   never trigger accidental drags and drags never accidentally stop recording!); custom offset
@@ -79,6 +79,10 @@ pub const SETTLED_CY_TOP: f32 = 44.0;
 /// Initial compact budding droplet dimensions as it emerges from the bezel.
 pub const BUD_START_W: f32 = 44.0;
 pub const BUD_START_H: f32 = 34.0;
+/// Initial compact budding width for a bezel-welded `OverlayStyle::Notch`.
+const NOTCH_BUD_START_W: f32 = 56.0;
+/// Full-weld `neck_k` reference value for `OverlayStyle::Notch` (matches headless captures).
+const NOTCH_WELD_FULL_K: f32 = 14.0;
 
 const TOAST_W: i32 = 344;
 const TOAST_H: i32 = 64;
@@ -330,9 +334,9 @@ pub fn style_target_metrics(
         }
         OverlayStyle::Notch => {
             if hovered {
-                (156.0, 38.0, 19.0)
+                (172.0, 40.0, 20.0)
             } else {
-                (134.0, 30.0, 15.0)
+                (148.0, 32.0, 16.0)
             }
         }
         OverlayStyle::CompactOrb => {
@@ -459,6 +463,246 @@ fn eval_pill_sdf(
     (d, dx / len, dy / len)
 }
 
+/// Normalize `neck_k` into `[0.0, 1.0]` bezel-weld strength for `OverlayStyle::Notch`.
+#[inline]
+fn notch_weld_factor(style: OverlayStyle, neck_k: f32) -> f32 {
+    if style == OverlayStyle::Notch && neck_k > 0.05 {
+        (neck_k / NOTCH_WELD_FULL_K).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Compute `(corner_r, ear_r)` for a bezel-welded hardware notch, keeping `ear_r + corner_r < body_h`
+/// smoothly across every budding, settled, hover, and retracting height.
+#[inline]
+fn notch_radii(half_w: f32, body_h: f32, notch_weld: f32) -> (f32, f32) {
+    let h = body_h.max(0.5);
+    let hw = half_w.max(2.0);
+    let cr = (h * 0.44)
+        .clamp(6.0, 14.0)
+        .min(h * 0.52)
+        .min(hw * 0.90)
+        .max(0.5);
+    let ear_r = 11.0f32.min((h - cr).max(0.0) * 0.95) * notch_weld.clamp(0.0, 1.0);
+    (cr, ear_r)
+}
+
+/// Effective vertical center for wave ribbons, hover controls, and hit-testing.
+/// When a `Notch` is welded to the screen edge, centers cleanly at `body_h * 0.5` from the bezel.
+#[inline]
+fn effective_center_y(
+    style: OverlayStyle,
+    center_y: f32,
+    body_h: f32,
+    notch_weld: f32,
+    from_top: bool,
+    canvas_h: f32,
+) -> f32 {
+    if style != OverlayStyle::Notch || notch_weld <= 0.001 {
+        return center_y;
+    }
+    let w = smoothstep(0.0, 1.0, notch_weld);
+    let h = body_h.max(0.5);
+    let welded_cy = if from_top { h * 0.5 } else { canvas_h - h * 0.5 };
+    center_y * (1.0 - w) + welded_cy * w
+}
+
+/// Exact Euclidean SDF + analytical outward unit normal `(d, nx, ny)` for a true hardware
+/// bezel-welded notch:
+/// - Flush flat bezel contact at `y = 0` (or `y = canvas_h` when `!from_top`) with zero gap
+///   and no bezel-edge seam highlight.
+/// - Smoothly rounded free-side corners (`corner_r`).
+/// - C¹-continuous concave outward-flaring shoulder fillets ("ears", `ear_r`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sd_bezel_notch(
+    x: f32,
+    y: f32,
+    cx: f32,
+    half_w: f32,
+    body_h: f32,
+    corner_r: f32,
+    ear_r: f32,
+    from_top: bool,
+    canvas_h: f32,
+) -> (f32, f32, f32) {
+    let dx_c = x - cx;
+    let sx = if dx_c >= 0.0 { 1.0 } else { -1.0 };
+    let sy_flip = if from_top { 1.0 } else { -1.0 };
+    let ax = dx_c.abs();
+    let ly = if from_top { y } else { canvas_h - y };
+
+    let h = body_h.max(0.5);
+    let hw = half_w.max(2.0);
+    let max_cr = (h * 0.55).min(hw * 0.92).max(0.5);
+    let cr = corner_r.clamp(0.5, max_cr);
+    let er = ear_r.clamp(0.0, (h - cr).max(0.0));
+
+    let bx = ax - (hw - cr);
+    let by = ly - (h - cr);
+    let ex = ax - (hw + er);
+    let ey = ly - er;
+
+    let inside = if ly > h {
+        false
+    } else if ly > h - cr {
+        if ax <= hw - cr {
+            true
+        } else if ax <= hw {
+            bx * bx + by * by <= cr * cr
+        } else {
+            false
+        }
+    } else if ly >= er {
+        ax <= hw
+    } else if ax <= hw {
+        true
+    } else if ax <= hw + er {
+        if ly < 0.0 {
+            true
+        } else {
+            ex * ex + ey * ey >= er * er
+        }
+    } else {
+        false
+    };
+
+    // 1. Flat free edge S_bot: x in [0, hw - cr], y = h
+    let bot_qx = ax.min(hw - cr);
+    let bot_dx = ax - bot_qx;
+    let bot_dy = ly - h;
+    let mut best_d2 = bot_dx * bot_dx + bot_dy * bot_dy;
+    let mut best_nx = 0.0f32;
+    let mut best_ny = 1.0f32;
+    if best_d2 > 1e-8 {
+        let inv = best_d2.sqrt().recip();
+        let sgn = if inside { -1.0 } else { 1.0 };
+        best_nx = bot_dx * inv * sgn;
+        best_ny = bot_dy * inv * sgn;
+    }
+
+    // 2. Convex free-side corner arc A_bot: center (hw - cr, h - cr), radius cr
+    if bx > 0.0 && by > 0.0 {
+        let r_b = bx.hypot(by).max(1e-5);
+        let diff = r_b - cr;
+        let d2 = diff * diff;
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_nx = bx / r_b;
+            best_ny = by / r_b;
+        }
+    }
+
+    // 3. Vertical side wall S_side: x = hw, y in [er, h - cr]
+    let side_bot = (h - cr).max(er);
+    let side_qy = ly.clamp(er, side_bot);
+    let side_dx = ax - hw;
+    let side_dy = ly - side_qy;
+    let side_d2 = side_dx * side_dx + side_dy * side_dy;
+    if side_d2 < best_d2 {
+        best_d2 = side_d2;
+        if side_d2 > 1e-8 {
+            let inv = side_d2.sqrt().recip();
+            let sgn = if inside { -1.0 } else { 1.0 };
+            best_nx = side_dx * inv * sgn;
+            best_ny = side_dy * inv * sgn;
+        } else {
+            best_nx = 1.0;
+            best_ny = 0.0;
+        }
+    }
+
+    // 4. Concave outward-flaring shoulder fillet A_ear: center (hw + er, er), radius er
+    if er > 0.01 {
+        if ex <= 0.0 && ey <= 0.0 {
+            let r_e = ex.hypot(ey).max(1e-5);
+            let diff = er - r_e;
+            let d2 = diff * diff;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_nx = -ex / r_e;
+                best_ny = -ey / r_e;
+            }
+        } else {
+            // Outside Q3 relative to fillet center, closest point on A_ear is tip T = (hw + er, 0)
+            // (the other endpoint (hw, er) is already included on S_side).
+            let tip_d2 = ex * ex + ly * ly;
+            if tip_d2 < best_d2 {
+                best_d2 = tip_d2;
+                if tip_d2 > 1e-8 {
+                    let inv = tip_d2.sqrt().recip();
+                    let sgn = if inside { -1.0 } else { 1.0 };
+                    best_nx = ex * inv * sgn;
+                    best_ny = ly * inv * sgn;
+                } else {
+                    best_nx = 0.0;
+                    best_ny = 1.0;
+                }
+            }
+        }
+    }
+
+    // Keep SDF continuous even if queried behind the bezel (ly < 0).
+    if ly < 0.0 && ax <= hw + er {
+        let neck_dx = (hw + er) - ax;
+        let neck_d2 = neck_dx * neck_dx;
+        if neck_d2 < best_d2 {
+            best_d2 = neck_d2;
+            best_nx = 1.0;
+            best_ny = 0.0;
+        }
+    }
+
+    let dist = best_d2.sqrt();
+    let signed_d = if inside { -dist } else { dist };
+    (signed_d, sx * best_nx, sy_flip * best_ny)
+}
+
+/// Unified indicator SDF + outward unit normal `(d, nx, ny)` shared by rendering and hit-testing.
+/// For `OverlayStyle::Notch`, smoothly morphs between a bezel-welded hardware notch (`neck_k > 0`)
+/// and a detached floating rounded pill (`neck_k == 0`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_indicator_sdf(
+    x: f32,
+    y: f32,
+    cx: f32,
+    cy: f32,
+    half_w: f32,
+    body_h: f32,
+    style: OverlayStyle,
+    neck_k: f32,
+    from_top: bool,
+    canvas_h: f32,
+) -> (f32, f32, f32) {
+    if style == OverlayStyle::Notch {
+        let weld = notch_weld_factor(style, neck_k);
+        if weld <= 0.001 {
+            let hh = (body_h * 0.5).max(6.0);
+            return sd_capsule(x - cx, y - cy, half_w, hh, hh.min(half_w));
+        }
+        let w = smoothstep(0.0, 1.0, weld);
+        let notch_h = body_h.max(0.5);
+        let (cr, ear_r) = notch_radii(half_w, notch_h, weld);
+        let (dn, nnx, nny) =
+            sd_bezel_notch(x, y, cx, half_w, notch_h, cr, ear_r, from_top, canvas_h);
+        if w >= 0.999 {
+            return (dn, nnx, nny);
+        }
+        let hh = (body_h * 0.5).max(0.5);
+        let (dc, cnx, cny) = sd_capsule(x - cx, y - cy, half_w, hh, hh.min(half_w));
+        let d = dc * (1.0 - w) + dn * w;
+        let gx = cnx * (1.0 - w) + nnx * w;
+        let gy = cny * (1.0 - w) + nny * w;
+        let gl = gx.hypot(gy).max(1e-5);
+        return (d, gx / gl, gy / gl);
+    }
+    let hh = (body_h * 0.5).max(6.0);
+    let corner_r = hh.min(half_w);
+    eval_pill_sdf(x, y, cx, cy, half_w, hh, corner_r, neck_k, from_top, canvas_h)
+}
+
 #[inline]
 fn bevel_profile(t: f32) -> f32 {
     let u = (1.0 - t).clamp(0.0, 1.0);
@@ -579,30 +823,66 @@ pub fn render_morphing_pill_bgra(p: &PillRenderParams<'_>, out_bgra: &mut [u8]) 
         return;
     }
 
-    let cx = w as f32 * 0.5;
-    let cy = p.center_y;
-    let half_w = (p.body_w * 0.5).max(12.0);
-    let half_h = (p.body_h * 0.5).max(6.0);
-    let corner_r = match p.style {
-        OverlayStyle::Notch => half_h.min(15.0).min(half_w),
-        _ => half_h.min(half_w),
-    };
     let canvas_h = h as f32;
+    let notch_weld = notch_weld_factor(p.style, p.neck_k);
+    let is_welded_notch = notch_weld > 0.001;
+    if is_welded_notch && p.body_h <= 0.4 {
+        out_bgra.fill(0);
+        return;
+    }
+
+    let cx = w as f32 * 0.5;
+    let cy = effective_center_y(p.style, p.center_y, p.body_h, notch_weld, p.from_top, canvas_h);
+    let half_w = (p.body_w * 0.5).max(12.0);
+    let half_h = if is_welded_notch {
+        (p.body_h * 0.5).max(0.5)
+    } else {
+        (p.body_h * 0.5).max(6.0)
+    };
+    let (notch_cr, ear_r) = if is_welded_notch {
+        notch_radii(half_w, p.body_h, notch_weld)
+    } else {
+        (0.0, 0.0)
+    };
+    let corner_r = if is_welded_notch {
+        notch_cr
+    } else {
+        half_h.min(half_w)
+    };
 
     let is_orb_style = p.style == OverlayStyle::CompactOrb;
     let pill_morph = if is_orb_style {
         ((p.body_w - 42.0) / 70.0).clamp(0.0, 1.0)
     } else if p.style == OverlayStyle::EdgeBar {
         1.0
+    } else if p.style == OverlayStyle::Notch {
+        ((p.body_w - NOTCH_BUD_START_W) / (132.0 - NOTCH_BUD_START_W)).clamp(0.0, 1.0)
     } else {
         ((p.body_w - BUD_START_W) / (PILL_BODY_W - BUD_START_W)).clamp(0.0, 1.0)
     };
     let orb_mix = 1.0 - pill_morph;
+    let wave_vis = if p.style == OverlayStyle::Notch {
+        smoothstep(4.5, 13.0, p.body_h)
+    } else {
+        1.0
+    };
 
     // Crisp crystal optics scaled gracefully to body thickness
-    let depth = (half_h * 0.44).clamp(5.0, 13.5);
-    let refract_px = (half_h * 0.17).clamp(2.2, 5.2);
-    let disp_px = (half_h * 0.07).clamp(0.9, 2.1);
+    let depth = if is_welded_notch {
+        (half_h * 0.44).clamp(2.0, 13.5)
+    } else {
+        (half_h * 0.44).clamp(5.0, 13.5)
+    };
+    let refract_px = if is_welded_notch {
+        (half_h * 0.17).clamp(0.8, 5.2)
+    } else {
+        (half_h * 0.17).clamp(2.2, 5.2)
+    };
+    let disp_px = if is_welded_notch {
+        (half_h * 0.07).clamp(0.3, 2.1)
+    } else {
+        (half_h * 0.07).clamp(0.9, 2.1)
+    };
     let magnify = 1.015f32;
 
     let bg_luma = p.backdrop.map(|c| c.mean_luma).unwrap_or(0.22);
@@ -627,12 +907,25 @@ pub fn render_morphing_pill_bgra(p: &PillRenderParams<'_>, out_bgra: &mut [u8]) 
     let wave_span = (wave_right - wave_left).max(16.0);
 
     let pad_shadow = 18.0f32;
-    let bbox_x0 = ((cx - half_w - pad_shadow).floor() as isize).clamp(0, w as isize) as usize;
-    let bbox_x1 = ((cx + half_w + pad_shadow).ceil() as isize).clamp(0, w as isize) as usize;
+    let horiz_reach = half_w + ear_r + pad_shadow;
+    let bbox_x0 = ((cx - horiz_reach).floor() as isize).clamp(0, w as isize) as usize;
+    let bbox_x1 = ((cx + horiz_reach).ceil() as isize).clamp(0, w as isize) as usize;
     let mut bbox_y0 = ((cy - half_h - pad_shadow).floor() as isize).clamp(0, h as isize) as usize;
     let mut bbox_y1 =
         ((cy + half_h + pad_shadow + 6.0).ceil() as isize).clamp(0, h as isize) as usize;
-    if p.neck_k > 0.05 {
+    if is_welded_notch {
+        let notch_h = p.body_h.max(0.5);
+        if p.from_top {
+            bbox_y0 = 0;
+            let ny1 = ((notch_h + pad_shadow + 6.0).ceil() as isize).clamp(0, h as isize) as usize;
+            bbox_y1 = bbox_y1.max(ny1);
+        } else {
+            let ny0 = ((canvas_h - notch_h - pad_shadow - 6.0).floor() as isize)
+                .clamp(0, h as isize) as usize;
+            bbox_y0 = bbox_y0.min(ny0);
+            bbox_y1 = h;
+        }
+    } else if p.neck_k > 0.05 {
         if p.from_top {
             bbox_y0 = 0;
         } else {
@@ -694,7 +987,7 @@ pub fn render_morphing_pill_bgra(p: &PillRenderParams<'_>, out_bgra: &mut [u8]) 
         }
     }
 
-    let inv_half_h = 1.0 / half_h;
+    let inv_half_h = 1.0 / half_h.max(2.0);
     let inv_half_w = 1.0 / half_w;
     let inv_magnify = 1.0 / magnify;
     let sh_peak = if is_dark_bg { 0.40 } else { 0.24 };
@@ -712,14 +1005,14 @@ pub fn render_morphing_pill_bgra(p: &PillRenderParams<'_>, out_bgra: &mut [u8]) 
         for px in bbox_x0..bbox_x1 {
             let fx = px as f32 + 0.5;
             let rel_x = fx - cx;
-            let (d, nx_v, ny_v) = eval_pill_sdf(
+            let (d, nx_v, ny_v) = eval_indicator_sdf(
                 fx,
                 fy,
                 cx,
                 cy,
                 half_w,
-                half_h,
-                corner_r,
+                p.body_h,
+                p.style,
                 p.neck_k,
                 p.from_top,
                 canvas_h,
@@ -729,18 +1022,41 @@ pub fn render_morphing_pill_bgra(p: &PillRenderParams<'_>, out_bgra: &mut [u8]) 
 
             let mut sh_a = 0.0f32;
             if cov < 0.999 {
-                let sd = sd_budding_scalar(
-                    fx,
-                    fy - 3.8,
-                    cx,
-                    cy,
-                    (half_w - 0.5).max(4.0),
-                    (half_h - 0.5).max(3.0),
-                    (corner_r - 0.5).max(1.0),
-                    p.neck_k * 0.7,
-                    p.from_top,
-                    canvas_h,
-                );
+                let sd = if is_welded_notch {
+                    let ly_cur = if p.from_top { fy } else { canvas_h - fy };
+                    let sh_dy = 3.2 * smoothstep(0.0, (ear_r + 2.0).max(4.0), ly_cur);
+                    let sh_y = if p.from_top {
+                        fy - sh_dy
+                    } else {
+                        fy + sh_dy * 0.7
+                    };
+                    let (d_sh, _, _) = eval_indicator_sdf(
+                        fx,
+                        sh_y,
+                        cx,
+                        cy,
+                        (half_w - 0.5).max(2.0),
+                        (p.body_h - 0.5).max(0.5),
+                        p.style,
+                        p.neck_k,
+                        p.from_top,
+                        canvas_h,
+                    );
+                    d_sh
+                } else {
+                    sd_budding_scalar(
+                        fx,
+                        fy - 3.8,
+                        cx,
+                        cy,
+                        (half_w - 0.5).max(4.0),
+                        (half_h - 0.5).max(3.0),
+                        (corner_r - 0.5).max(1.0),
+                        p.neck_k * 0.7,
+                        p.from_top,
+                        canvas_h,
+                    )
+                };
                 if sd < 15.0 {
                     let s = 1.0 - sd.max(0.0) / 15.0;
                     sh_a = s * s * s.sqrt() * sh_peak * p.opacity;
@@ -896,6 +1212,11 @@ pub fn render_morphing_pill_bgra(p: &PillRenderParams<'_>, out_bgra: &mut [u8]) 
                     }
                 }
 
+                sr *= wave_vis;
+                sg *= wave_vis;
+                sb *= wave_vis;
+                sa *= wave_vis;
+
                 if !is_dark_bg && sa > 0.04 {
                     let back = (sa * 0.42).clamp(0.0, 0.36);
                     let ib = 1.0 - back;
@@ -918,7 +1239,8 @@ pub fn render_morphing_pill_bgra(p: &PillRenderParams<'_>, out_bgra: &mut [u8]) 
             } else if p.is_transcribing {
                 let wx = (rel_x * inv_half_w).clamp(-1.0, 1.0);
                 let env_x = (1.0 - (wx * 0.94) * (wx * 0.94)).clamp(0.0, 1.0);
-                let orb = fast_exp_neg((wx - sweep) * (wx - sweep) * 8.0 + ny * ny * 5.8) * env_x;
+                let orb =
+                    fast_exp_neg((wx - sweep) * (wx - sweep) * 8.0 + ny * ny * 5.8) * env_x * wave_vis;
                 let (pr, pg, pb) = spectral_rainbow(wx * 2.5 - p.t * 3.5);
                 let sr = (orb * (0.65 + 0.35 * pr)).min(1.0);
                 let sg = (orb * (0.65 + 0.35 * pg)).min(1.0);
@@ -1047,7 +1369,11 @@ pub fn render_morphing_pill_bgra(p: &PillRenderParams<'_>, out_bgra: &mut [u8]) 
         && (p.hover_stop_hot || p.hover_discard_hot)
     {
         let tip_cx = cx + if p.hover_stop_hot { stop_bx } else { disc_bx };
-        let tip_cy = (cy + half_h + 15.0).min(h as f32 - 11.0);
+        let tip_cy = if p.from_top {
+            (cy + half_h + 15.0).min(h as f32 - 11.0)
+        } else {
+            (cy - half_h - 15.0).max(11.0)
+        };
         let label = if p.hover_stop_hot { "Stop" } else { "Discard" };
         let tip_hw = if p.hover_stop_hot { 23.0 } else { 31.0 };
         let tip_hh = 10.0f32;
@@ -1191,6 +1517,9 @@ mod win32_overlay {
     const WM_MOUSELEAVE: u32 = 0x02A3;
     const OVERSCAN_PX: i32 = 28;
     const DRAG_THRESHOLD_PX: i32 = 5;
+    const NOTCH_BUD_START_H: f32 = 4.0;
+    const NOTCH_CLOSE_TARGET_W: f32 = 48.0;
+    const NOTCH_WELD_EDGE_PX: i32 = 8;
 
     fn is_snipping_tool_active() -> bool {
         unsafe {
@@ -1304,6 +1633,9 @@ mod win32_overlay {
         body_h_vel: f32,
         center_y: f32,
         center_y_vel: f32,
+        notch_weld: f32,
+        cur_style: OverlayStyle,
+        cur_from_top: bool,
         opacity: f32,
         hovered: bool,
         hover_stop: bool,
@@ -1416,6 +1748,9 @@ mod win32_overlay {
                 body_h_vel: 0.0,
                 center_y: -14.0,
                 center_y_vel: 0.0,
+                notch_weld: 1.0,
+                cur_style: OverlayStyle::Pill,
+                cur_from_top: true,
                 opacity: 0.0,
                 hovered: false,
                 hover_stop: false,
@@ -1524,19 +1859,51 @@ mod win32_overlay {
 
                 let lx = (lparam & 0xFFFF) as i16 as f32;
                 let ly = ((lparam >> 16) & 0xFFFF) as i16 as f32;
-                let rel_x = lx - st.cur_w as f32 * 0.5;
-                let rel_y = ly - st.center_y;
-                let hw = st.body_w * 0.5;
-                let hh = st.body_h * 0.5;
-                let (d, _, _) = sd_capsule(rel_x, rel_y, hw, hh, hh.min(hw));
-                // Generous hit envelope for slim EdgeBar / CompactOrb so hovering feels effortless
+                let cx = st.cur_w as f32 * 0.5;
+                let canvas_h = st.cur_h as f32;
+                let hw = (st.body_w * 0.5).max(4.0);
+                let hh = (st.body_h * 0.5).max(2.0);
+                let notch_weld = if st.cur_style == OverlayStyle::Notch {
+                    st.notch_weld
+                } else {
+                    0.0
+                };
+                let eff_cy = effective_center_y(
+                    st.cur_style,
+                    st.center_y,
+                    st.body_h,
+                    notch_weld,
+                    st.cur_from_top,
+                    canvas_h,
+                );
+                let (d, _, _) = eval_indicator_sdf(
+                    lx,
+                    ly,
+                    cx,
+                    eff_cy,
+                    hw,
+                    st.body_h,
+                    st.cur_style,
+                    notch_weld * NOTCH_WELD_FULL_K,
+                    st.cur_from_top,
+                    canvas_h,
+                );
+                let rel_x = lx - cx;
+                let rel_y = ly - eff_cy;
+                // Generous hit envelope for slim EdgeBar / CompactOrb / Notch so hovering feels effortless
                 st.hovered = d <= 12.0;
                 let ctrl_inset = (hw * 0.27).clamp(18.0, 25.0);
                 let stop_bx = -hw + ctrl_inset;
                 let disc_bx = hw - ctrl_inset;
                 let hit_r = hh.clamp(12.0, 15.0);
-                st.hover_stop = st.hovered && st.body_w >= 88.0 && (rel_x - stop_bx).hypot(rel_y) <= hit_r;
-                st.hover_discard = st.hovered && st.body_w >= 88.0 && (rel_x - disc_bx).hypot(rel_y) <= hit_r;
+                st.hover_stop = st.hovered
+                    && st.body_w >= 88.0
+                    && st.body_h >= 24.0
+                    && (rel_x - stop_bx).hypot(rel_y) <= hit_r;
+                st.hover_discard = st.hovered
+                    && st.body_w >= 88.0
+                    && st.body_h >= 24.0
+                    && (rel_x - disc_bx).hypot(rel_y) <= hit_r;
                 if !st.tracking_mouse {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1738,36 +2105,81 @@ mod win32_overlay {
         }
 
         let dims_changed = (w, h) != (st.cur_w, st.cur_h) || (x, y) != (st.cur_x, st.cur_y);
+        let is_notch = !is_toast && style == OverlayStyle::Notch;
 
         let start_cy = if from_top { -14.0 } else { h as f32 + 14.0 };
         if !st.visible {
-            st.body_w = if is_toast { (TOAST_W - 24) as f32 } else { BUD_START_W };
+            if is_toast {
+                st.body_w = (TOAST_W - 24) as f32;
+                st.body_h = (TOAST_H - 18) as f32;
+                st.center_y = start_cy;
+                st.notch_weld = 0.0;
+            } else if is_notch {
+                st.body_w = NOTCH_BUD_START_W;
+                st.body_h = NOTCH_BUD_START_H;
+                st.notch_weld = if clamped_oy <= NOTCH_WELD_EDGE_PX { 1.0 } else { 0.0 };
+                st.center_y = if from_top {
+                    NOTCH_BUD_START_H * 0.5
+                } else {
+                    h as f32 - NOTCH_BUD_START_H * 0.5
+                };
+            } else {
+                st.body_w = BUD_START_W;
+                st.body_h = BUD_START_H;
+                st.center_y = start_cy;
+                st.notch_weld = 0.0;
+            }
             st.body_w_vel = 0.0;
-            st.body_h = if is_toast { (TOAST_H - 18) as f32 } else { BUD_START_H };
             st.body_h_vel = 0.0;
-            st.center_y = start_cy;
             st.center_y_vel = 0.0;
             st.opacity = 0.0;
             st.hover_alpha = 0.0;
             st.hovered = false;
             st.hover_stop = false;
             st.hover_discard = false;
+            st.cur_style = style;
+            st.cur_from_top = from_top;
             if let Some(crop) = st.capturer.poll_strip(x, y, w, h, OVERSCAN_PX, true) {
                 st.backdrop = Some(crop);
             }
-        } else if st.exclude_from_capture
-            && let Some(crop) = st.capturer.poll_strip(x, y, w, h, OVERSCAN_PX, dims_changed)
-        {
-            st.backdrop = Some(crop);
+        } else {
+            if from_top != st.cur_from_top {
+                st.center_y = h as f32 - st.center_y;
+                st.center_y_vel = -st.center_y_vel;
+            }
+            if is_notch && st.cur_style != OverlayStyle::Notch {
+                st.notch_weld = 0.0;
+            }
+            if st.exclude_from_capture
+                && let Some(crop) = st.capturer.poll_strip(x, y, w, h, OVERSCAN_PX, dims_changed)
+            {
+                st.backdrop = Some(crop);
+            }
         }
 
         st.cur_w = w;
         st.cur_h = h;
         st.cur_x = x;
         st.cur_y = y;
+        st.cur_style = if is_toast { OverlayStyle::Pill } else { style };
+        st.cur_from_top = from_top;
 
         if st.dib.as_ref().map(|d| (d.w, d.h)) != Some((w, h)) {
             st.dib = unsafe { PersistentDib::new(w, h) };
+        }
+
+        if is_notch {
+            let target_weld = if clamped_oy <= NOTCH_WELD_EDGE_PX {
+                1.0
+            } else {
+                1.0 - smoothstep(NOTCH_WELD_EDGE_PX as f32, 32.0, clamped_oy as f32)
+            };
+            st.notch_weld += (target_weld - st.notch_weld) * (dt * 14.0).min(1.0);
+            if (st.notch_weld - target_weld).abs() < 0.002 {
+                st.notch_weld = target_weld;
+            }
+        } else {
+            st.notch_weld = 0.0;
         }
 
         let (style_w, style_h, style_cy) =
@@ -1782,47 +2194,104 @@ mod win32_overlay {
                     settled_cy + 10.0
                 };
                 ((TOAST_W - 24) as f32, (TOAST_H - 18) as f32, exit_cy, 0.0)
+            } else if is_notch {
+                let close_cy = if st.notch_weld > 0.05 {
+                    if from_top { 0.0 } else { h as f32 }
+                } else {
+                    st.center_y
+                };
+                (NOTCH_CLOSE_TARGET_W, 0.0, close_cy, 0.0)
             } else {
                 (BUD_START_W * 0.85, BUD_START_H * 0.85, start_cy, 0.0)
             }
         } else if is_toast {
             ((TOAST_W - 24) as f32, (TOAST_H - 18) as f32, settled_cy, 1.0)
+        } else if is_notch {
+            let welded_cy = if from_top {
+                style_h * 0.5
+            } else {
+                h as f32 - style_h * 0.5
+            };
+            let detached_cy = if from_top {
+                style_h * 0.5 + 14.0
+            } else {
+                h as f32 - (style_h * 0.5 + 14.0)
+            };
+            let notch_cy = detached_cy + (welded_cy - detached_cy) * st.notch_weld;
+            (style_w, style_h, notch_cy, 1.0)
         } else {
             (style_w, style_h, settled_cy, 1.0)
         };
 
         let (cy_omega, cy_damp) = if st.closing { (19.0, 1.18) } else { (17.5, 0.82) };
-        let (w_omega, w_damp) = if st.closing { (19.0, 1.15) } else { (16.5, 0.82) };
-        let (h_omega, h_damp) = if st.closing { (19.0, 1.15) } else { (17.0, 0.84) };
+        let (w_omega, w_damp) = if st.closing { (19.5, 1.18) } else { (16.5, 0.82) };
+        let (h_omega, h_damp) = if st.closing { (20.0, 1.20) } else { (17.5, 0.84) };
 
-        spring_step(&mut st.center_y, &mut st.center_y_vel, target_cy, cy_omega, cy_damp, dt);
-        if st.closing {
-            if from_top {
-                st.center_y_vel = st.center_y_vel.min(0.0);
-                if st.center_y < target_cy {
-                    st.center_y = target_cy;
-                    st.center_y_vel = 0.0;
-                }
-            } else {
-                st.center_y_vel = st.center_y_vel.max(0.0);
-                if st.center_y > target_cy {
-                    st.center_y = target_cy;
-                    st.center_y_vel = 0.0;
+        if is_notch {
+            spring_step(&mut st.body_h, &mut st.body_h_vel, target_h, h_omega, h_damp, dt);
+            if st.closing {
+                // Strictly monotonic retraction straight back into the bezel — zero downward bounce!
+                st.body_h_vel = st.body_h_vel.min(0.0);
+                if st.body_h < 0.0 {
+                    st.body_h = 0.0;
+                    st.body_h_vel = 0.0;
                 }
             }
+            let notch_emerge = smoothstep(NOTCH_BUD_START_H, 22.0, st.body_h);
+            let eff_target_w = if st.closing {
+                target_w
+            } else {
+                NOTCH_BUD_START_W + (target_w - NOTCH_BUD_START_W) * notch_emerge
+            };
+            spring_step(&mut st.body_w, &mut st.body_w_vel, eff_target_w, w_omega, w_damp, dt);
+            if st.closing {
+                st.body_w_vel = st.body_w_vel.min(0.0);
+                if st.body_w < target_w {
+                    st.body_w = target_w;
+                    st.body_w_vel = 0.0;
+                }
+            }
+            let welded_cy_now = if from_top {
+                st.body_h.max(0.0) * 0.5
+            } else {
+                h as f32 - st.body_h.max(0.0) * 0.5
+            };
+            if st.notch_weld >= 0.995 && (st.center_y - welded_cy_now).abs() <= 4.0 {
+                st.center_y = welded_cy_now;
+                st.center_y_vel = 0.0;
+            } else {
+                spring_step(&mut st.center_y, &mut st.center_y_vel, target_cy, cy_omega, cy_damp, dt);
+            }
+        } else {
+            spring_step(&mut st.center_y, &mut st.center_y_vel, target_cy, cy_omega, cy_damp, dt);
+            if st.closing {
+                if from_top {
+                    st.center_y_vel = st.center_y_vel.min(0.0);
+                    if st.center_y < target_cy {
+                        st.center_y = target_cy;
+                        st.center_y_vel = 0.0;
+                    }
+                } else {
+                    st.center_y_vel = st.center_y_vel.max(0.0);
+                    if st.center_y > target_cy {
+                        st.center_y = target_cy;
+                        st.center_y_vel = 0.0;
+                    }
+                }
+            }
+            let emergence = if from_top {
+                smoothstep(4.0, 28.0, st.center_y)
+            } else {
+                smoothstep(4.0, 28.0, h as f32 - st.center_y)
+            };
+            let eff_target_w = if st.closing || is_toast {
+                target_w
+            } else {
+                BUD_START_W + (target_w - BUD_START_W) * emergence
+            };
+            spring_step(&mut st.body_w, &mut st.body_w_vel, eff_target_w, w_omega, w_damp, dt);
+            spring_step(&mut st.body_h, &mut st.body_h_vel, target_h, h_omega, h_damp, dt);
         }
-        let emergence = if from_top {
-            smoothstep(4.0, 28.0, st.center_y)
-        } else {
-            smoothstep(4.0, 28.0, h as f32 - st.center_y)
-        };
-        let eff_target_w = if st.closing || is_toast || style == OverlayStyle::Notch {
-            target_w
-        } else {
-            BUD_START_W + (target_w - BUD_START_W) * emergence
-        };
-        spring_step(&mut st.body_w, &mut st.body_w_vel, eff_target_w, w_omega, w_damp, dt);
-        spring_step(&mut st.body_h, &mut st.body_h_vel, target_h, h_omega, h_damp, dt);
 
         let op_speed = if st.closing { 13.0 } else { 12.0 };
         st.opacity += (target_op - st.opacity) * (dt * op_speed).min(1.0);
@@ -1834,16 +2303,19 @@ mod win32_overlay {
         };
         st.hover_alpha += (target_hover - st.hover_alpha) * (dt * 14.0).min(1.0);
 
-        // Edge-welding meniscus neck: active when near edge (`clamped_oy <= 10`) or in Notch style!
+        // Edge-welding meniscus neck: active when near edge (`clamped_oy <= 10`),
+        // or smooth `notch_weld` (`1.0` at bezel -> `0.0` when dragged away) for Notch!
         let dist_from_edge = if from_top {
             st.center_y
         } else {
             h as f32 - st.center_y
         };
-        let neck_k = if is_toast || clamped_oy > 10 {
+        let neck_k = if is_toast {
             0.0
-        } else if style == OverlayStyle::Notch {
-            16.0 * st.opacity.clamp(0.0, 1.0)
+        } else if is_notch {
+            NOTCH_WELD_FULL_K * st.notch_weld
+        } else if clamped_oy > 10 {
+            0.0
         } else {
             let base_k = (1.0 - smoothstep(12.0, 34.0, dist_from_edge)) * 22.0;
             if st.closing {
@@ -1855,6 +2327,8 @@ mod win32_overlay {
 
         let cleared_edge = if is_toast {
             false
+        } else if is_notch {
+            st.body_h <= 0.6
         } else if from_top {
             st.center_y + st.body_h * 0.5 <= -1.5
         } else {
@@ -1871,6 +2345,7 @@ mod win32_overlay {
             st.center_y_vel = 0.0;
             st.body_w_vel = 0.0;
             st.body_h_vel = 0.0;
+            st.notch_weld = 1.0;
             st.backdrop = None;
             st.capturer.release();
             return;
@@ -2092,5 +2567,291 @@ mod win32_overlay {
                 GetSystemMetrics(SM_CYSCREEN).max(240),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bezel_notch_top_flush_shoulders_and_outside() {
+        let cx = CANVAS_W as f32 * 0.5;
+        let canvas_h = CANVAS_H as f32;
+        let half_w = 74.0f32;
+        let body_h = 32.0f32;
+        let (cr, ear_r) = notch_radii(half_w, body_h, 1.0);
+        assert!((6.0..=14.0).contains(&cr), "unexpected corner_r={cr}");
+        assert!((10.0..=12.0).contains(&ear_r), "unexpected ear_r={ear_r}");
+
+        // Flush against top bezel at (cx, 0.5): strictly inside with zero gap and no top seam line.
+        let (d_top_center, nx_tc, ny_tc) =
+            sd_bezel_notch(cx, 0.5, cx, half_w, body_h, cr, ear_r, true, canvas_h);
+        assert!(d_top_center < -10.0, "expected strictly inside at (cx, 0.5), got {d_top_center}");
+        assert!((nx_tc.hypot(ny_tc) - 1.0).abs() < 1e-3);
+
+        // Concave outward-flaring shoulder pockets near y = 0 on both right and left sides.
+        let (d_right_ear, nx_re, ny_re) = sd_bezel_notch(
+            cx + half_w + 2.0,
+            0.5,
+            cx,
+            half_w,
+            body_h,
+            cr,
+            ear_r,
+            true,
+            canvas_h,
+        );
+        assert!(
+            d_right_ear < 0.0,
+            "expected strictly inside concave right shoulder, got {d_right_ear}"
+        );
+        assert!(
+            nx_re > 0.0 && ny_re > 0.0,
+            "expected outward-downward normal on right concave ear, got ({nx_re}, {ny_re})"
+        );
+        assert!((nx_re.hypot(ny_re) - 1.0).abs() < 1e-3);
+
+        let (d_left_ear, nx_le, ny_le) = sd_bezel_notch(
+            cx - half_w - 2.0,
+            0.5,
+            cx,
+            half_w,
+            body_h,
+            cr,
+            ear_r,
+            true,
+            canvas_h,
+        );
+        assert!((d_left_ear - d_right_ear).abs() < 1e-4);
+        assert!((nx_le + nx_re).abs() < 1e-4 && (ny_le - ny_re).abs() < 1e-4);
+
+        // Cleanly outside below the notch.
+        let (d_below, _, ny_below) =
+            sd_bezel_notch(cx, body_h + 3.0, cx, half_w, body_h, cr, ear_r, true, canvas_h);
+        assert!(d_below > 2.5, "expected outside below notch, got {d_below}");
+        assert!(ny_below > 0.99);
+
+        // Cleanly outside beyond the concave shoulders and side wall.
+        let (d_far_right, _, _) = sd_bezel_notch(
+            cx + half_w + ear_r + 3.0,
+            0.5,
+            cx,
+            half_w,
+            body_h,
+            cr,
+            ear_r,
+            true,
+            canvas_h,
+        );
+        assert!(d_far_right > 2.5, "expected outside beyond right shoulder, got {d_far_right}");
+
+        let (d_side_out, _, _) = sd_bezel_notch(
+            cx + half_w + 4.0,
+            body_h * 0.5,
+            cx,
+            half_w,
+            body_h,
+            cr,
+            ear_r,
+            true,
+            canvas_h,
+        );
+        assert!(d_side_out > 3.0, "expected outside past vertical side wall, got {d_side_out}");
+    }
+
+    #[test]
+    fn bezel_notch_bottom_mirrors_symmetrically() {
+        let cx = CANVAS_W as f32 * 0.5;
+        let canvas_h = CANVAS_H as f32;
+        let half_w = 74.0f32;
+        let body_h = 32.0f32;
+        let (cr, ear_r) = notch_radii(half_w, body_h, 1.0);
+
+        let probes = [
+            (0.0, 0.5),
+            (half_w + 2.0, 0.5),
+            (-half_w - 2.0, 0.5),
+            (half_w + ear_r + 3.0, 0.5),
+            (0.0, body_h + 3.0),
+            (half_w - 4.0, body_h - 4.0),
+            (half_w + 4.0, body_h * 0.5),
+        ];
+
+        for (dx, y_from_edge) in probes {
+            let (dt, nxt, nyt) = sd_bezel_notch(
+                cx + dx,
+                y_from_edge,
+                cx,
+                half_w,
+                body_h,
+                cr,
+                ear_r,
+                true,
+                canvas_h,
+            );
+            let (db, nxb, nyb) = sd_bezel_notch(
+                cx + dx,
+                canvas_h - y_from_edge,
+                cx,
+                half_w,
+                body_h,
+                cr,
+                ear_r,
+                false,
+                canvas_h,
+            );
+            assert!(
+                (dt - db).abs() < 1e-4,
+                "distance mirror mismatch at ({dx}, {y_from_edge}): top={dt}, bottom={db}"
+            );
+            assert!(
+                (nxt - nxb).abs() < 1e-4 && (nyt + nyb).abs() < 1e-4,
+                "normal mirror mismatch at ({dx}, {y_from_edge}): top=({nxt},{nyt}), bottom=({nxb},{nyb})"
+            );
+        }
+
+        // Explicitly confirm bottom bezel contact at y = canvas_h - 0.5 is strictly inside.
+        let (d_bot, _, _) = sd_bezel_notch(
+            cx,
+            canvas_h - 0.5,
+            cx,
+            half_w,
+            body_h,
+            cr,
+            ear_r,
+            false,
+            canvas_h,
+        );
+        assert!(d_bot < -10.0);
+    }
+
+    #[test]
+    fn render_top_and_bottom_welded_notch_flush_at_bezel() {
+        let w = CANVAS_W as usize;
+        let h = CANVAS_H as usize;
+        let levels = [0.45f32; 16];
+        let mut bgra = vec![0u8; w * h * 4];
+
+        let top_params = PillRenderParams {
+            win_x: 0,
+            win_y: 0,
+            w,
+            h,
+            t: 1.2,
+            style: OverlayStyle::Notch,
+            body_w: 148.0,
+            body_h: 32.0,
+            center_y: 16.0,
+            neck_k: NOTCH_WELD_FULL_K,
+            from_top: true,
+            opacity: 1.0,
+            hover_alpha: 0.0,
+            hover_stop_hot: false,
+            hover_discard_hot: false,
+            levels: &levels,
+            rms: 0.02,
+            is_recording: true,
+            is_transcribing: false,
+            is_error_toast: false,
+            backdrop: None,
+        };
+        render_morphing_pill_bgra(&top_params, &mut bgra);
+
+        let cx_px = w / 2;
+        let top_center_alpha = bgra[cx_px * 4 + 3];
+        assert!(
+            top_center_alpha >= 250,
+            "expected solid flush alpha on row y=0 at x=cx, got {top_center_alpha}"
+        );
+        let top_ear_alpha = bgra[(cx_px + 76) * 4 + 3];
+        assert!(
+            top_ear_alpha > 180,
+            "expected non-zero concave ear alpha on row y=0, got {top_ear_alpha}"
+        );
+        let far_edge_alpha = bgra[2 * 4 + 3];
+        assert_eq!(
+            far_edge_alpha, 0,
+            "expected zero alpha on row y=0 far outside notch ears"
+        );
+
+        // Bottom-welded mirror renders flush on the final row y = h - 1 at x = cx.
+        let bot_params = PillRenderParams {
+            center_y: h as f32 - 16.0,
+            from_top: false,
+            ..top_params
+        };
+        render_morphing_pill_bgra(&bot_params, &mut bgra);
+        let bot_center_alpha = bgra[((h - 1) * w + cx_px) * 4 + 3];
+        assert!(
+            bot_center_alpha >= 250,
+            "expected solid flush alpha on row y=h-1 at x=cx, got {bot_center_alpha}"
+        );
+        assert_eq!(bgra[((h - 1) * w + 2) * 4 + 3], 0);
+    }
+
+    #[test]
+    fn render_detached_notch_becomes_floating_pill() {
+        let w = CANVAS_W as usize;
+        let h = CANVAS_H as usize;
+        let levels = [0.35f32; 16];
+        let mut bgra = vec![0u8; w * h * 4];
+
+        let detached = PillRenderParams {
+            win_x: 0,
+            win_y: 40,
+            w,
+            h,
+            t: 0.9,
+            style: OverlayStyle::Notch,
+            body_w: 148.0,
+            body_h: 32.0,
+            center_y: 44.0,
+            neck_k: 0.0,
+            from_top: true,
+            opacity: 1.0,
+            hover_alpha: 0.0,
+            hover_stop_hot: false,
+            hover_discard_hot: false,
+            levels: &levels,
+            rms: 0.015,
+            is_recording: true,
+            is_transcribing: false,
+            is_error_toast: false,
+            backdrop: None,
+        };
+        render_morphing_pill_bgra(&detached, &mut bgra);
+
+        let cx_px = w / 2;
+        assert_eq!(
+            bgra[cx_px * 4 + 3],
+            0,
+            "detached notch should not touch row y=0"
+        );
+        assert!(
+            bgra[(44 * w + cx_px) * 4 + 3] >= 250,
+            "detached notch center should render solidly"
+        );
+    }
+
+    #[test]
+    fn style_target_metrics_notch_matches_spec() {
+        let ch = CANVAS_H as f32;
+        assert_eq!(
+            style_target_metrics(OverlayStyle::Notch, false, true, ch),
+            (148.0, 32.0, 16.0)
+        );
+        assert_eq!(
+            style_target_metrics(OverlayStyle::Notch, true, true, ch),
+            (172.0, 40.0, 20.0)
+        );
+        assert_eq!(
+            style_target_metrics(OverlayStyle::Notch, false, false, ch),
+            (148.0, 32.0, ch - 16.0)
+        );
+        assert_eq!(
+            style_target_metrics(OverlayStyle::Notch, true, false, ch),
+            (172.0, 40.0, ch - 20.0)
+        );
     }
 }

@@ -17,7 +17,8 @@ use crate::live_typer::{LiveTyper, combine_live_text};
 use crate::overlay::FloatingOverlay;
 use crate::paste;
 use crate::portable::PortablePaths;
-use crate::settings::{ActivationMode, AppSettings, AutoUpdateMode};
+use crate::quick_note::{QuickNoteCallbacks, QuickNoteWindow};
+use crate::settings::{ActivationMode, AppSettings, AudioStorageMode, AutoUpdateMode};
 use crate::storage_audio;
 use crate::tray::TrayStatus;
 use crate::updater::{AppUpdater, AvailableUpdate, UpdateCallbacks};
@@ -165,8 +166,17 @@ impl TriggerState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DictationTarget {
+    /// Stream directly into the currently focused external Windows textbox.
+    External,
+    /// Stream directly into Murmur's floating Liquid Glass Quick Note scratchpad.
+    QuickNote,
+}
+
 struct ActiveSession {
     session_id: u64,
+    target: DictationTarget,
     recording: ActiveRecording,
     live_tx: Option<Sender<Vec<f32>>>,
     live_stop: Arc<AtomicBool>,
@@ -182,6 +192,7 @@ enum ActiveState {
     /// as >550 ms push-to-talk holds!) and the Liquid Glass pill appears instantly.
     Starting {
         session_id: u64,
+        target: DictationTarget,
         live_stop: Arc<AtomicBool>,
         cancel: Arc<AtomicBool>,
         stop_requested: Arc<AtomicBool>,
@@ -196,6 +207,12 @@ impl ActiveState {
         match self {
             Self::Starting { session_id, .. } => *session_id,
             Self::Running(s) => s.session_id,
+        }
+    }
+    fn target(&self) -> DictationTarget {
+        match self {
+            Self::Starting { target, .. } => *target,
+            Self::Running(s) => s.target,
         }
     }
     fn started_at(&self) -> Instant {
@@ -223,6 +240,7 @@ pub struct AppCore {
     pub sound: Arc<SoundPlayer>,
     pub updater: Arc<AppUpdater>,
     pub overlay: FloatingOverlay,
+    pub quick_note: QuickNoteWindow,
     pub main_hwnd: Arc<AtomicIsize>,
     hotkeys: Mutex<Option<Arc<GlobalHotkeyService>>>,
     trigger: Mutex<TriggerState>,
@@ -268,6 +286,9 @@ impl AppCore {
         let core_weak: Arc<Mutex<Option<std::sync::Weak<AppCore>>>> = Arc::new(Mutex::new(None));
         let stop_weak = Arc::clone(&core_weak);
         let discard_weak = Arc::clone(&core_weak);
+        let qn_rec_weak = Arc::clone(&core_weak);
+        let qn_star_weak = Arc::clone(&core_weak);
+        let qn_edit_weak = Arc::clone(&core_weak);
         let overlay = if spawn_overlay {
             FloatingOverlay::spawn(
                 settings.show_overlay,
@@ -294,6 +315,75 @@ impl AppCore {
             FloatingOverlay::disabled()
         };
 
+        let quick_note = if spawn_overlay {
+            let dark_init = settings.effective_dark_mode();
+            let accent_init = crate::ui::palette_accent_rgb(settings.color_theme, dark_init);
+            QuickNoteWindow::spawn(
+                dark_init,
+                accent_init,
+                QuickNoteCallbacks {
+                    on_toggle_record: Arc::new(move || {
+                        if let Some(c) = qn_rec_weak.lock().as_ref().and_then(|w| w.upgrade()) {
+                            c.toggle_quick_note_recording();
+                        }
+                    }),
+                    on_toggle_star: Arc::new(move |hist_id, text| {
+                        if let Some(c) = qn_star_weak.lock().as_ref().and_then(|w| w.upgrade()) {
+                            if let Some(id) = hist_id {
+                                match c.history.toggle_star(id) {
+                                    Ok(now_starred) => {
+                                        c.quick_note.set_starred(Some(id), now_starred);
+                                        c.mark_history_dirty();
+                                    }
+                                    Err(e) => log::warn!("Quick Note toggle_star failed: {e}"),
+                                }
+                            } else {
+                                let trimmed = text.trim();
+                                if !trimmed.is_empty() {
+                                    let retention = c.settings.lock().retention;
+                                    match c.history.insert(
+                                        trimmed,
+                                        "quick-note",
+                                        "auto",
+                                        0,
+                                        0,
+                                        &[],
+                                        AudioStorageMode::TextOnly,
+                                        retention,
+                                    ) {
+                                        Ok(entry) => {
+                                            let _ = c.history.set_starred(entry.id, true);
+                                            c.quick_note.set_starred(Some(entry.id), true);
+                                            c.mark_history_dirty();
+                                        }
+                                        Err(e) => {
+                                            log::warn!("Quick Note star insert failed: {e}");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                    on_text_edited: Arc::new(move |hist_id, updated_text| {
+                        if let Some(c) = qn_edit_weak.lock().as_ref().and_then(|w| w.upgrade())
+                            && let Some(id) = hist_id
+                        {
+                            let trimmed = updated_text.trim();
+                            if !trimmed.is_empty() {
+                                if let Err(e) = c.history.update_user_text(id, trimmed) {
+                                    log::warn!("Quick Note edit sync failed: {e}");
+                                } else {
+                                    c.mark_history_dirty();
+                                }
+                            }
+                        }
+                    }),
+                },
+            )
+        } else {
+            QuickNoteWindow::disabled()
+        };
+
         let core = Arc::new(Self {
             paths,
             settings: Mutex::new(settings),
@@ -303,6 +393,7 @@ impl AppCore {
             sound,
             updater,
             overlay,
+            quick_note,
             main_hwnd: Arc::new(AtomicIsize::new(0)),
             hotkeys: Mutex::new(None),
             trigger: Mutex::new(TriggerState::default()),
@@ -507,7 +598,7 @@ impl AppCore {
         let dec = self.trigger.lock().on_press(mode, busy, at);
         log::info!("Hotkey press (mode={mode:?}, busy={busy}) -> {dec:?}");
         match dec {
-            TriggerDecision::StartRecording => self.start_recording(),
+            TriggerDecision::StartRecording => self.start_recording_targeted(DictationTarget::External),
             TriggerDecision::StopAndTranscribe => self.stop_and_transcribe(),
             TriggerDecision::Ignore => {}
         }
@@ -522,8 +613,36 @@ impl AppCore {
         }
     }
 
-    /// Manual toggle (used by dashboard Start/Stop button & System Tray menu).
-    pub fn toggle_manual_recording(self: &Arc<Self>) {
+    /// Global Quick Note shortcut press (`Ctrl+Alt+Space` default): opens the floating Liquid Glass
+    /// Quick Note scratchpad and dictates directly into it without injecting into external apps!
+    pub fn handle_note_hotkey_pressed(self: &Arc<Self>, at: Instant) {
+        let mode = self.settings.lock().activation_mode;
+        let busy = matches!(
+            self.ui_state.lock().stage,
+            CoordinatorStage::Transcribing | CoordinatorStage::Pasting
+        );
+        let dec = self.trigger.lock().on_press(mode, busy, at);
+        log::info!("Quick Note hotkey press (mode={mode:?}, busy={busy}) -> {dec:?}");
+        match dec {
+            TriggerDecision::StartRecording => {
+                self.start_recording_targeted(DictationTarget::QuickNote);
+            }
+            TriggerDecision::StopAndTranscribe => self.stop_and_transcribe(),
+            TriggerDecision::Ignore => {}
+        }
+    }
+
+    pub fn handle_note_hotkey_released(self: &Arc<Self>, at: Instant) {
+        let mode = self.settings.lock().activation_mode;
+        let dec = self.trigger.lock().on_release(mode, at);
+        log::info!("Quick Note hotkey release (mode={mode:?}) -> {dec:?}");
+        if dec == TriggerDecision::StopAndTranscribe {
+            self.stop_and_transcribe();
+        }
+    }
+
+    /// Manual toggle inside Quick Note's own `Rec / Stop` header button.
+    pub fn toggle_quick_note_recording(self: &Arc<Self>) {
         let stage = self.ui_state.lock().stage.clone();
         match stage {
             CoordinatorStage::Idle => {
@@ -533,7 +652,7 @@ impl AppCore {
                     tr.toggle_latched = true;
                     tr.pressed_at = Some(Instant::now());
                 }
-                self.start_recording();
+                self.start_recording_targeted(DictationTarget::QuickNote);
             }
             CoordinatorStage::Recording => {
                 self.trigger.lock().reset();
@@ -545,7 +664,35 @@ impl AppCore {
         }
     }
 
+    /// Manual toggle (used by dashboard Start/Stop button & System Tray menu).
+    pub fn toggle_manual_recording(self: &Arc<Self>) {
+        let stage = self.ui_state.lock().stage.clone();
+        match stage {
+            CoordinatorStage::Idle => {
+                {
+                    let mut tr = self.trigger.lock();
+                    tr.is_recording = true;
+                    tr.toggle_latched = true;
+                    tr.pressed_at = Some(Instant::now());
+                }
+                self.start_recording_targeted(DictationTarget::External);
+            }
+            CoordinatorStage::Recording => {
+                self.trigger.lock().reset();
+                self.stop_and_transcribe();
+            }
+            CoordinatorStage::Transcribing | CoordinatorStage::Pasting => {
+                self.cancel_active("Cancelled");
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn start_recording(self: &Arc<Self>) {
+        self.start_recording_targeted(DictationTarget::External);
+    }
+
+    pub fn start_recording_targeted(self: &Arc<Self>, target: DictationTarget) {
         if self.active.lock().is_some() {
             return;
         }
@@ -555,7 +702,10 @@ impl AppCore {
             self.trigger.lock().reset();
             let msg = "No model installed — open Models to download TinyASR (31 MB)";
             self.set_notice(msg, true);
-            if settings.show_overlay {
+            if target == DictationTarget::QuickNote {
+                self.quick_note.show();
+                self.quick_note.set_recording_state(false, false, msg);
+            } else if settings.show_overlay {
                 self.overlay.show_toast(msg, true, 3200);
             }
             return;
@@ -579,10 +729,18 @@ impl AppCore {
             self.engines.bilingual_auto_ready(&settings),
         );
 
-        // Lock onto whichever external textbox currently holds focus (<0.05 ms) BEFORE
-        // spawning background mic startup!
+        // For Quick Note target: open & focus the floating scratchpad and disable external
+        // Win32 SendInput typing so words stream exclusively into the Quick Note!
         let main_hwnd = self.main_hwnd.load(Ordering::Acquire);
-        let live_typer = Arc::new(LiveTyper::begin(settings.live_stream_to_textbox, main_hwnd));
+        let enable_external_typing =
+            target == DictationTarget::External && settings.live_stream_to_textbox;
+        let live_typer = Arc::new(LiveTyper::begin(enable_external_typing, main_hwnd));
+
+        if target == DictationTarget::QuickNote {
+            self.quick_note.open_for_dictation();
+            self.quick_note
+                .set_recording_state(true, false, &format!("Listening ({badge})..."));
+        }
 
         if let Some(hk) = self.hotkeys() {
             hk.set_overlay_hwnd(self.overlay.hwnd());
@@ -599,6 +757,7 @@ impl AppCore {
         *self.inflight_cancel.lock() = Some(Arc::clone(&cancel));
         *self.active.lock() = Some(ActiveState::Starting {
             session_id,
+            target,
             live_stop: Arc::clone(&live_stop),
             cancel: Arc::clone(&cancel),
             stop_requested: Arc::clone(&stop_requested),
@@ -628,7 +787,11 @@ impl AppCore {
                     Arc::clone(&cancel),
                     Arc::new(move |preview: LivePreview| {
                         let full_live = combine_live_text(&preview.committed, &preview.tentative);
-                        typer_stream.update_live(&full_live);
+                        if target == DictationTarget::QuickNote {
+                            live_core.quick_note.update_live_text(&full_live);
+                        } else {
+                            typer_stream.update_live(&full_live);
+                        }
                         {
                             let mut st = live_core.ui_state.lock();
                             if st.stage == CoordinatorStage::Recording {
@@ -674,6 +837,9 @@ impl AppCore {
                             *act = None;
                             drop(act);
                             let msg = format!("Mic error: {e}");
+                            if target == DictationTarget::QuickNote {
+                                core.quick_note.set_recording_state(false, false, &msg);
+                            }
                             core.finish_to_idle(Some((msg, true)), settings.show_overlay);
                         }
                         return;
@@ -709,12 +875,17 @@ impl AppCore {
                         let _ = j.join();
                     }
                     live_typer.undo_on_cancel();
+                    if target == DictationTarget::QuickNote {
+                        core.quick_note
+                            .set_recording_state(false, false, "Too short — tap ignored");
+                    }
                     core.finish_to_idle(Some(("Too short — tap ignored".into(), false)), false);
                     return;
                 }
 
                 *act = Some(ActiveState::Running(Box::new(ActiveSession {
                     session_id,
+                    target,
                     recording,
                     live_tx,
                     live_stop,
@@ -733,10 +904,12 @@ impl AppCore {
             match act.as_ref() {
                 None => return,
                 Some(ActiveState::Starting {
+                    target,
                     live_stop,
                     stop_requested,
                     ..
                 }) => {
+                    let tgt = *target;
                     // User released push-to-talk or clicked stop while WASAPI is still opening;
                     // flag `mic-starter` to wind down cleanly the instant the stream returns!
                     live_stop.store(true, Ordering::SeqCst);
@@ -746,6 +919,10 @@ impl AppCore {
                         self.sound.play_chime(false, settings.sound_volume);
                     }
                     self.ui_state.lock().stage = CoordinatorStage::Transcribing;
+                    if tgt == DictationTarget::QuickNote {
+                        self.quick_note
+                            .set_recording_state(false, true, "Finalizing...");
+                    }
                     if settings.show_overlay {
                         self.overlay.show_transcribing();
                     }
@@ -759,6 +936,7 @@ impl AppCore {
             }
         };
 
+        let target = session.target;
         let settings = self.settings.lock().clone();
         if settings.sound_chimes {
             self.sound.play_chime(false, settings.sound_volume);
@@ -774,6 +952,10 @@ impl AppCore {
             .unwrap_or_else(|| "ASR".into());
 
         self.ui_state.lock().stage = CoordinatorStage::Transcribing;
+        if target == DictationTarget::QuickNote {
+            self.quick_note
+                .set_recording_state(false, true, "Finalizing...");
+        }
         if settings.show_overlay {
             self.overlay.show_transcribing();
         }
@@ -803,6 +985,10 @@ impl AppCore {
                 // Edge-case guard 1: accidental micro-tap (< min_duration_ms)
                 if duration_ms < settings.min_duration_ms {
                     session.live_typer.undo_on_cancel();
+                    if target == DictationTarget::QuickNote {
+                        core.quick_note
+                            .set_recording_state(false, false, "Too short — tap ignored");
+                    }
                     core.finish_to_idle(Some(("Too short — tap ignored".into(), false)), false);
                     return;
                 }
@@ -810,6 +996,10 @@ impl AppCore {
                 // Edge-case guard 2: dead silence / muted microphone
                 if peak_rms < settings.silence_rms_threshold {
                     session.live_typer.undo_on_cancel();
+                    if target == DictationTarget::QuickNote {
+                        core.quick_note
+                            .set_recording_state(false, false, "No speech detected (check mic)");
+                    }
                     core.finish_to_idle(
                         Some(("No speech detected (check mic)".into(), true)),
                         settings.show_overlay,
@@ -828,6 +1018,10 @@ impl AppCore {
                 };
                 if cancel.load(Ordering::SeqCst) {
                     live_typer.undo_on_cancel();
+                    if target == DictationTarget::QuickNote {
+                        core.quick_note
+                            .set_recording_state(false, false, "Cancelled");
+                    }
                     core.finish_to_idle(Some(("Cancelled".into(), false)), false);
                     return;
                 }
@@ -836,14 +1030,18 @@ impl AppCore {
                     Ok(tr) => {
                         if tr.text.trim().is_empty() {
                             live_typer.undo_on_cancel();
+                            if target == DictationTarget::QuickNote {
+                                core.quick_note
+                                    .set_recording_state(false, false, "No speech recognized");
+                            }
                             core.finish_to_idle(Some(("No speech recognized".into(), false)), false);
                             return;
                         }
 
                         // Save to History FIRST (unless user turned off local history saving)
                         // so even if paste fails, zero words are ever lost!
-                        if settings.save_history {
-                            let saved = core.history.insert(
+                        let saved_entry_id = if settings.save_history {
+                            match core.history.insert(
                                 &tr.text,
                                 &tr.model_id,
                                 &tr.language,
@@ -852,12 +1050,42 @@ impl AppCore {
                                 &pcm,
                                 settings.audio_storage,
                                 settings.retention,
-                            );
-                            if let Err(e) = saved {
-                                log::error!("History insert failed: {e}");
-                            } else {
-                                core.mark_history_dirty();
+                            ) {
+                                Ok(entry) => {
+                                    core.mark_history_dirty();
+                                    Some(entry.id)
+                                }
+                                Err(e) => {
+                                    log::error!("History insert failed: {e}");
+                                    None
+                                }
                             }
+                        } else {
+                            None
+                        };
+
+                        // Quick Note target: commit directly into the floating scratchpad (never
+                        // inject into background apps or overwrite user's clipboard!).
+                        if target == DictationTarget::QuickNote {
+                            let status_msg = format!(
+                                "Saved · {} · {} ms",
+                                tr.language.to_uppercase(),
+                                tr.latency_ms
+                            );
+                            core.quick_note
+                                .commit_dictation(&tr.text, saved_entry_id, false, &status_msg);
+                            core.finish_to_idle(
+                                Some((
+                                    format!(
+                                        "Quick Note · {} · {} ms",
+                                        tr.language.to_uppercase(),
+                                        tr.latency_ms
+                                    ),
+                                    false,
+                                )),
+                                false,
+                            );
+                            return;
                         }
 
                         core.ui_state.lock().stage = CoordinatorStage::Pasting;
@@ -942,9 +1170,20 @@ impl AppCore {
                         let msg = e.to_string();
                         if msg.contains("cancelled") {
                             live_typer.undo_on_cancel();
+                            if target == DictationTarget::QuickNote {
+                                core.quick_note
+                                    .set_recording_state(false, false, "Cancelled");
+                            }
                             core.finish_to_idle(Some(("Cancelled".into(), false)), false);
                         } else {
                             log::error!("Transcription error: {msg}");
+                            if target == DictationTarget::QuickNote {
+                                core.quick_note.set_recording_state(
+                                    false,
+                                    false,
+                                    &format!("Error: {msg}"),
+                                );
+                            }
                             core.finish_to_idle(
                                 Some((format!("Transcription error: {msg}"), true)),
                                 settings.show_overlay,
@@ -961,7 +1200,9 @@ impl AppCore {
         if let Some(ref c) = *self.inflight_cancel.lock() {
             c.store(true, Ordering::SeqCst);
         }
+        let mut was_note = false;
         if let Some(state) = self.active.lock().take() {
+            was_note = state.target() == DictationTarget::QuickNote;
             match state {
                 ActiveState::Starting {
                     cancel, live_stop, ..
@@ -989,6 +1230,9 @@ impl AppCore {
                         .ok();
                 }
             }
+        }
+        if was_note {
+            self.quick_note.set_recording_state(false, false, reason);
         }
         self.finish_to_idle(Some((reason.to_string(), false)), false);
     }

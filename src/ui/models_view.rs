@@ -15,8 +15,8 @@ use crate::portable::format_bytes;
 use crate::settings::{ApiEndpointConfig, AppSettings, CustomModelEntry};
 use crate::ui::{
     MurmurApp, MurmurBtn, accent_secondary, active_palette, fixed_width_label, hairline,
-    micro_section_label, murmur_button, murmur_segment, murmur_slider, murmur_toggle, pref_row,
-    spawn_pick_local_model_dialog, subtle_surface_id,
+    micro_section_label, murmur_button, murmur_picker, murmur_segment, murmur_slider,
+    murmur_toggle, pref_row, spawn_pick_local_model_dialog, subtle_surface_id,
 };
 use rust_glass::context::{Cursor, Sense};
 use rust_glass::prelude::*;
@@ -275,17 +275,13 @@ fn draw_family_card(
                 ui.surface.text_color(),
             );
 
-            let header_sub = if expanded {
-                meta.tagline.to_string()
+            let count = all_in_family.len();
+            let noun = if family == ModelFamily::TinyAsr {
+                "languages"
             } else {
-                let count = all_in_family.len();
-                let noun = if family == ModelFamily::TinyAsr {
-                    "languages"
-                } else {
-                    "variants"
-                };
-                format!("{}  ·  {count} {noun} ({})", meta.tagline, meta.size_range)
+                "variants"
             };
+            let header_sub = format!("{}  ·  {count} {noun} ({})", meta.tagline, meta.size_range);
             ui.styled_text(
                 &header_sub,
                 TextStyle::new(11.3),
@@ -311,7 +307,7 @@ fn draw_family_card(
                 );
             }
 
-            let exp_lbl = if expanded { "Hide ▴" } else { "Options ▾" };
+            let exp_lbl = if expanded { "Options ▴" } else { "Options ▾" };
             if murmur_button(ui, exp_lbl, MurmurBtn::Quiet).clicked() {
                 toggle_expand = true;
             }
@@ -386,9 +382,7 @@ fn draw_family_card(
                 ui.horizontal_centered(|ui| {
                     ui.spacing = 8.0;
                     let picker_w = (ui.available_width() - 220.0).clamp(280.0, 440.0);
-                    ComboBox::new(&mut app.family_pickers[fam_idx], &refs)
-                        .width(picker_w)
-                        .show(ui);
+                    murmur_picker(ui, &mut app.family_pickers[fam_idx], &refs, picker_w);
                     let chosen = available[app.family_pickers[fam_idx]];
                     let busy = progress_map.contains_key(chosen.id);
                     let btn_label = format!("Download {} · {}", meta.variant_noun, chosen.size_badge);
@@ -473,7 +467,7 @@ fn draw_family_card(
                                         .iter()
                                         .position(|(code, _)| *code == settings.gguf.language)
                                         .unwrap_or(0);
-                                    if ComboBox::new(&mut sel, &labels).width(176.0).show(ui) {
+                                    if murmur_picker(ui, &mut sel, &labels, 176.0) {
                                         settings.gguf.language =
                                             meta.language_choices[sel].0.to_string();
                                         dirty = true;
@@ -818,7 +812,7 @@ fn draw_custom_models_card(
                     accent_secondary(ui.ctx),
                 );
             }
-            let exp_lbl = if expanded { "Hide ▴" } else { "Add Local ▾" };
+            let exp_lbl = if expanded { "Add Local ▴" } else { "Add Local ▾" };
             if murmur_button(ui, exp_lbl, MurmurBtn::Quiet).clicked() {
                 toggle_expand = true;
             }
@@ -1068,7 +1062,7 @@ fn draw_api_endpoints_card(
                     accent_secondary(ui.ctx),
                 );
             }
-            let exp_lbl = if expanded { "Hide ▴" } else { "Configure ▾" };
+            let exp_lbl = if expanded { "Configure ▴" } else { "Configure ▾" };
             if murmur_button(ui, exp_lbl, MurmurBtn::Quiet).clicked() {
                 toggle_expand = true;
             }

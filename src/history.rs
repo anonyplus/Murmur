@@ -45,7 +45,7 @@ impl HistoryStore {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
+            PRAGMA synchronous = FULL;
             CREATE TABLE IF NOT EXISTS transcriptions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 timestamp INTEGER NOT NULL,
@@ -112,7 +112,9 @@ impl HistoryStore {
                     latency_ms as i64
                 ],
             )?;
-            conn.last_insert_rowid()
+            let row_id = conn.last_insert_rowid();
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            row_id
         };
 
         let _ = self.apply_retention(retention);
@@ -197,7 +199,30 @@ impl HistoryStore {
             params![id],
             |r| r.get(0),
         )?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         Ok(val != 0)
+    }
+
+    pub fn set_starred(&self, id: i64, starred: bool) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE transcriptions SET starred = ?1 WHERE id = ?2",
+            params![if starred { 1i64 } else { 0i64 }, id],
+        )?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(())
+    }
+
+    /// Update only the transcript text (used by inline History editing & Quick Note edits)
+    /// while preserving original model, language, duration, audio, and starred flag!
+    pub fn update_user_text(&self, id: i64, new_text: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE transcriptions SET text = ?1 WHERE id = ?2",
+            params![new_text, id],
+        )?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(())
     }
 
     pub fn update_text(&self, id: i64, new_text: &str, model_id: &str, language: &str, latency_ms: u32) -> Result<()> {
@@ -206,7 +231,33 @@ impl HistoryStore {
             "UPDATE transcriptions SET text = ?1, model_id = ?2, language = ?3, latency_ms = ?4 WHERE id = ?5",
             params![new_text, model_id, language, latency_ms as i64, id],
         )?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         Ok(())
+    }
+
+    /// Count unstarred entries older than `days` (and their audio bytes) so the UI can show
+    /// accurate smart cleanup recommendations without ever touching starred notes!
+    pub fn count_unstarred_older_than_days(&self, days: u32) -> (usize, u64) {
+        let cutoff = (Utc::now() - Duration::days(days as i64)).timestamp();
+        let conn = self.conn.lock();
+        let res: rusqlite::Result<(i64, i64)> = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(audio_bytes), 0)
+             FROM transcriptions
+             WHERE starred = 0 AND timestamp < ?1",
+            params![cutoff],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        );
+        match res {
+            Ok((c, b)) => (c.max(0) as usize, b.max(0) as u64),
+            Err(_) => (0, 0),
+        }
+    }
+
+    /// Flush SQLite WAL straight into the primary database file before process exit so
+    /// starring, note edits, and history entries ALWAYS survive restarts!
+    pub fn checkpoint(&self) {
+        let conn = self.conn.lock();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
     pub fn delete(&self, id: i64) -> Result<()> {
@@ -221,6 +272,7 @@ impl HistoryStore {
                 .ok()
                 .flatten();
             conn.execute("DELETE FROM transcriptions WHERE id = ?1", params![id])?;
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
             a
         };
         if let Some(fname) = audio {
@@ -386,6 +438,80 @@ mod tests {
         // 1 starred + 2 unstarred = 3 entries total
         assert_eq!(all.len(), 3);
         assert!(all.iter().any(|e| e.id == e1.id && e.starred));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn star_and_text_edits_survive_db_restart_and_30d_cleanup_protects_starred() {
+        let tmp = std::env::temp_dir().join(format!("murmur_persist_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = PortablePaths::from_data_dir(tmp.clone(), tmp.join("Data")).unwrap();
+
+        let (starred_id, old_unstarred_id) = {
+            let store = HistoryStore::open(paths.clone()).unwrap();
+            let e_star = store
+                .insert(
+                    "original clinical note",
+                    "tinyasr-en",
+                    "en",
+                    2400,
+                    90,
+                    &[],
+                    AudioStorageMode::TextOnly,
+                    RetentionPolicy::KeepForever,
+                )
+                .unwrap();
+            let e_old = store
+                .insert(
+                    "old scratch entry",
+                    "tinyasr-en",
+                    "en",
+                    1100,
+                    40,
+                    &[],
+                    AudioStorageMode::TextOnly,
+                    RetentionPolicy::KeepForever,
+                )
+                .unwrap();
+            assert!(store.toggle_star(e_star.id).unwrap());
+            store
+                .update_user_text(e_star.id, "edited clinical note with Ctrl+Z")
+                .unwrap();
+
+            // Backdate BOTH entries by 45 days to test 30-day cleanup protection
+            let old_ts = (Utc::now() - Duration::days(45)).timestamp();
+            {
+                let conn = store.conn.lock();
+                conn.execute(
+                    "UPDATE transcriptions SET timestamp = ?1 WHERE id IN (?2, ?3)",
+                    params![old_ts, e_star.id, e_old.id],
+                )
+                .unwrap();
+            }
+            store.checkpoint();
+            (e_star.id, e_old.id)
+        };
+
+        // Reopen completely fresh SQLite connection (simulating full app restart!)
+        let reopened = HistoryStore::open(paths).unwrap();
+        let before = reopened.list("", false, 50);
+        let found_star = before.iter().find(|e| e.id == starred_id).unwrap();
+        assert!(found_star.starred, "star flag must survive restart");
+        assert_eq!(found_star.text, "edited clinical note with Ctrl+Z");
+
+        let (older_cnt, _) = reopened.count_unstarred_older_than_days(30);
+        assert_eq!(older_cnt, 1);
+
+        let pruned = reopened
+            .prune_and_vacuum(RetentionPolicy::KeepDays(30))
+            .unwrap();
+        assert_eq!(pruned, 1);
+
+        let after = reopened.list("", false, 50);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, starred_id);
+        assert!(after[0].starred);
+        assert!(!after.iter().any(|e| e.id == old_unstarred_id));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

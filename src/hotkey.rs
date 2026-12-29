@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 pub enum HotkeyAction {
     DictationPressed(Instant),
     DictationReleased(Instant),
+    NoteDictationPressed(Instant),
+    NoteDictationReleased(Instant),
     CancelPressed,
 }
 
@@ -44,6 +46,10 @@ enum Cmd {
         binding: String,
         reply: Sender<Result<()>>,
     },
+    SetNoteDictation {
+        binding: String,
+        reply: Sender<Result<()>>,
+    },
     SetEscapeArmed(bool),
     Shutdown,
 }
@@ -58,12 +64,14 @@ pub struct GlobalHotkeyService {
 impl GlobalHotkeyService {
     pub fn start(
         initial_binding: &str,
+        initial_note_binding: &str,
         on_action: Arc<dyn Fn(HotkeyAction) + Send + Sync>,
         on_passive: Arc<dyn Fn(PassiveInputEvent) + Send + Sync>,
     ) -> Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let init_str = initial_binding.to_string();
+        let init_note_str = initial_note_binding.to_string();
 
         thread::Builder::new()
             .name("global-hotkey".into())
@@ -77,6 +85,7 @@ impl GlobalHotkeyService {
                 };
 
                 let mut dictation_id: Option<HotkeyId> = None;
+                let mut note_dictation_id: Option<HotkeyId> = None;
                 let mut escape_id: Option<HotkeyId> = None;
 
                 if let Ok(hk) = init_str.parse::<Hotkey>() {
@@ -86,6 +95,22 @@ impl GlobalHotkeyService {
                             log::info!("Registered global hotkey: {init_str}");
                         }
                         Err(e) => log::warn!("Could not register initial hotkey '{init_str}': {e}"),
+                    }
+                }
+                if !init_note_str.trim().is_empty()
+                    && !init_note_str.eq_ignore_ascii_case(&init_str)
+                    && let Ok(hk) = init_note_str.parse::<Hotkey>()
+                {
+                    match manager.register(hk) {
+                        Ok(id) => {
+                            note_dictation_id = Some(id);
+                            log::info!("Registered Quick Note hotkey: {init_note_str}");
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "Could not register Quick Note hotkey '{init_note_str}': {e}"
+                            );
+                        }
                     }
                 }
                 let _ = ready_tx.send(Ok(()));
@@ -102,6 +127,17 @@ impl GlobalHotkeyService {
                                 HotkeyState::Released => {
                                     log::info!("Global hotkey released");
                                     on_action(HotkeyAction::DictationReleased(ev_at));
+                                }
+                            }
+                        } else if Some(ev.id) == note_dictation_id {
+                            match ev.state {
+                                HotkeyState::Pressed => {
+                                    log::info!("Quick Note global hotkey pressed");
+                                    on_action(HotkeyAction::NoteDictationPressed(ev_at));
+                                }
+                                HotkeyState::Released => {
+                                    log::info!("Quick Note global hotkey released");
+                                    on_action(HotkeyAction::NoteDictationReleased(ev_at));
                                 }
                             }
                         } else if Some(ev.id) == escape_id && ev.state == HotkeyState::Pressed {
@@ -129,6 +165,28 @@ impl GlobalHotkeyService {
                                 });
                             let _ = reply.send(res);
                         }
+                        Ok(Cmd::SetNoteDictation { binding, reply }) => {
+                            if let Some(old) = note_dictation_id.take() {
+                                let _ = manager.unregister(old);
+                            }
+                            let res = if binding.trim().is_empty() {
+                                Ok(())
+                            } else {
+                                binding
+                                    .parse::<Hotkey>()
+                                    .map_err(|e| anyhow!("Invalid Quick Note hotkey '{binding}': {e}"))
+                                    .and_then(|hk| {
+                                        manager.register(hk).map_err(|e| {
+                                            anyhow!("Register Quick Note hotkey '{binding}' failed: {e}")
+                                        })
+                                    })
+                                    .map(|id| {
+                                        note_dictation_id = Some(id);
+                                        log::info!("Updated Quick Note hotkey: {binding}");
+                                    })
+                            };
+                            let _ = reply.send(res);
+                        }
                         Ok(Cmd::SetEscapeArmed(arm)) => {
                             if arm && escape_id.is_none() {
                                 if let Ok(esc) = "Escape".parse::<Hotkey>()
@@ -146,6 +204,9 @@ impl GlobalHotkeyService {
                 }
 
                 if let Some(id) = dictation_id {
+                    let _ = manager.unregister(id);
+                }
+                if let Some(id) = note_dictation_id {
                     let _ = manager.unregister(id);
                 }
                 if let Some(id) = escape_id {
@@ -175,6 +236,20 @@ impl GlobalHotkeyService {
         self.tx
             .lock()
             .send(Cmd::SetDictation {
+                binding: binding.to_string(),
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("Hotkey service stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| anyhow!("No reply from hotkey service"))?
+    }
+
+    pub fn set_note_hotkey(&self, binding: &str) -> Result<()> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .lock()
+            .send(Cmd::SetNoteDictation {
                 binding: binding.to_string(),
                 reply: reply_tx,
             })
