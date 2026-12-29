@@ -170,7 +170,7 @@ impl TriggerState {
 pub enum DictationTarget {
     /// Stream directly into the currently focused external Windows textbox.
     External,
-    /// Stream directly into Murmur's floating Liquid Glass Quick Note scratchpad.
+    /// Stream directly into Murmur's floating Quick Note scratchpad.
     QuickNote,
 }
 
@@ -189,7 +189,7 @@ struct ActiveSession {
 enum ActiveState {
     /// Mic stream is being opened asynchronously on `mic-starter` so the global
     /// hotkey thread NEVER blocks (preventing quick taps from being misclassified
-    /// as >550 ms push-to-talk holds!) and the Liquid Glass pill appears instantly.
+    /// as >550 ms push-to-talk holds!) and the floating indicator appears instantly.
     Starting {
         session_id: u64,
         target: DictationTarget,
@@ -630,7 +630,7 @@ impl AppCore {
         }
     }
 
-    /// Global Quick Note shortcut press (`Ctrl+Alt+Space` default): opens the floating Liquid Glass
+    /// Global Quick Note shortcut press (`Ctrl+Alt+Space` default): opens the floating
     /// Quick Note scratchpad and dictates directly into it without injecting into external apps!
     pub fn handle_note_hotkey_pressed(self: &Arc<Self>, at: Instant) {
         let mode = self.settings.lock().activation_mode;
@@ -702,11 +702,6 @@ impl AppCore {
                 self.cancel_active("Cancelled");
             }
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn start_recording(self: &Arc<Self>) {
-        self.start_recording_targeted(DictationTarget::External);
     }
 
     pub fn start_recording_targeted(self: &Arc<Self>, target: DictationTarget) {
@@ -782,10 +777,11 @@ impl AppCore {
             started_at,
         });
 
-        // Show budding Liquid Glass pill IMMEDIATELY (<1 ms!) and return to the hotkey
-        // thread without blocking on Windows WASAPI endpoint initialization!
+        // Show budding indicator IMMEDIATELY (<1 ms!) preserving session drag position when
+        // resuming inside the same window, without blocking on WASAPI endpoint initialization!
         if settings.show_overlay {
-            self.overlay.show_recording();
+            self.overlay
+                .show_recording_for_target(live_typer.target_hwnd());
         }
         self.update_tray(TrayStatus::Recording, format!("Murmur — Listening ({badge})"));
         self.wake_ui();

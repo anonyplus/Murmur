@@ -1,5 +1,5 @@
 //! Resilient microphone capture (`cpal`), 16 kHz resampling, real-time 16-bin FFT
-//! voice spectrum, embedded iOS 27 Siri Liquid Glass chimes, and History playback.
+//! voice spectrum, harmonic start/stop chimes, and History playback.
 
 use crate::storage_audio;
 use anyhow::{Result, bail};
@@ -297,7 +297,7 @@ impl AudioIngest {
             }
         }
 
-        // Compute zero-allocation 512-point Hann-windowed FFT & RMS for the Siri pill.
+        // Compute zero-allocation 512-point Hann-windowed FFT & RMS for the floating indicator.
         self.fft_buf.extend_from_slice(&self.mono16_buf);
         while self.fft_buf.len() >= 512 {
             let mut sq_sum = 0.0f32;
@@ -344,7 +344,7 @@ impl AudioIngest {
     }
 }
 
-/// Manages sound effects (iOS 27 Siri chimes) and History recording playback.
+/// Manages harmonic start/stop chimes and History recording playback.
 pub struct SoundPlayer {
     playback_stop: Arc<AtomicBool>,
     playing_id: Arc<Mutex<Option<i64>>>,
@@ -367,7 +367,7 @@ impl SoundPlayer {
         *self.playing_id.lock() = None;
     }
 
-    /// Play embedded iOS 27 Liquid Glass start or stop chime asynchronously.
+    /// Play embedded harmonic start or stop chime asynchronously.
     pub fn play_chime(&self, start: bool, volume: f32) {
         let bytes = if start { CHIME_START } else { CHIME_STOP };
         let vol = volume.clamp(0.0, 1.0);
@@ -375,7 +375,7 @@ impl SoundPlayer {
             return;
         }
         std::thread::Builder::new()
-            .name("siri27-chime".into())
+            .name("murmur-chime".into())
             .spawn(move || {
                 let Ok(sink_handle): Result<MixerDeviceSink, _> =
                     DeviceSinkBuilder::open_default_sink()

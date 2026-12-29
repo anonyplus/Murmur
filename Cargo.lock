@@ -2338,7 +2338,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "murmur"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2356,6 +2356,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "studio-glass",
  "tinyasr",
  "transcribe-cpp",
  "tray-icon",
@@ -4026,6 +4027,14 @@ name = "strict-num"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
+
+[[package]]
+name = "studio-glass"
+version = "0.2.0"
+source = "git+https://github.com/anonyplus/studio-glass?tag=v0.2.0#12c017a47f7236f4cacd5ad404d1f7a40c7de26e"
+dependencies = [
+ "rust-glass",
+]
 
 [[package]]
 name = "subtle"

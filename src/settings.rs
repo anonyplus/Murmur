@@ -19,14 +19,6 @@ pub enum ActivationMode {
 
 impl ActivationMode {
     pub const ALL: &'static [Self] = &[Self::HoldOrToggle, Self::PushToTalk, Self::Toggle];
-    #[allow(dead_code)]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::HoldOrToggle => "Smart Hold / Tap",
-            Self::PushToTalk => "Push to Talk",
-            Self::Toggle => "Toggle",
-        }
-    }
     pub fn index(self) -> usize {
         match self {
             Self::HoldOrToggle => 0,
@@ -45,7 +37,7 @@ pub enum PasteMethod {
     CtrlV,
     /// Save clipboard -> write text -> Ctrl+Shift+V (terminals) -> restore.
     CtrlShiftV,
-    /// Direct Unicode typing via Enigo (no clipboard touched).
+    /// Direct Unicode typing via Win32 `SendInput` (no clipboard touched).
     DirectType,
     /// Copy to clipboard only (no synthetic keystroke).
     ClipboardOnly,
@@ -58,15 +50,6 @@ impl PasteMethod {
         Self::DirectType,
         Self::ClipboardOnly,
     ];
-    #[allow(dead_code)]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::CtrlV => "Ctrl+V (Recommended)",
-            Self::CtrlShiftV => "Ctrl+Shift+V (Terminals)",
-            Self::DirectType => "Direct Unicode Type",
-            Self::ClipboardOnly => "Clipboard Only",
-        }
-    }
     pub fn index(self) -> usize {
         match self {
             Self::CtrlV => 0,
@@ -249,28 +232,6 @@ pub enum ColorTheme {
     Monochrome,
 }
 
-impl ColorTheme {
-    pub const ALL: &'static [Self] = &[
-        Self::Monochrome,
-        Self::StudioAmber,
-        Self::MineralJade,
-        Self::Rosewood,
-    ];
-
-    pub fn index(self) -> usize {
-        match self {
-            Self::Monochrome => 0,
-            Self::StudioAmber => 1,
-            Self::MineralJade => 2,
-            Self::Rosewood => 3,
-        }
-    }
-
-    pub fn from_index(i: usize) -> Self {
-        Self::ALL.get(i).copied().unwrap_or(Self::Monochrome)
-    }
-}
-
 fn default_auto_lang() -> String {
     "auto".into()
 }
@@ -415,11 +376,6 @@ impl OverlayPosition {
             Self::BottomCenter => 4,
             Self::BottomRight => 5,
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn from_index(i: usize) -> Self {
-        Self::ALL.get(i).copied().unwrap_or(Self::TopCenter)
     }
 
     pub fn is_top(self) -> bool {
@@ -572,7 +528,7 @@ pub struct AppSettings {
     pub restore_clipboard: bool,
     /// Delay (ms) before restoring original clipboard after synthetic paste.
     pub clipboard_restore_delay_ms: u64,
-    /// Play iOS 27 Liquid Glass harmonic chimes on record start/stop.
+    /// Play harmonic chimes on record start/stop.
     pub sound_chimes: bool,
     /// Chime volume (0.0..=1.0).
     pub sound_volume: f32,
@@ -601,11 +557,11 @@ pub struct AppSettings {
     pub appearance_mode: usize,
     /// Theme preference: follow Windows system theme, or force Dark / Light mode.
     pub theme_mode: ThemeMode,
-    /// Dark Liquid Glass canvas (`true`) vs Light Liquid Glass canvas (`false`) when forced.
+    /// Dark canvas (`true`) vs Light canvas (`false`) when forced.
     pub dark_mode: bool,
-    /// Curated Liquid Glass color palette (each provides its own Dark and Light modes).
+    /// Curated studio color palette (each provides its own Dark and Light modes).
     pub color_theme: ColorTheme,
-    /// System-wide Liquid Glass transparency (`0.0` crystal clear .. `1.0` frosted/tinted).
+    /// System-wide glass transparency (`0.0` crystal clear .. `1.0` frosted/tinted).
     pub glass_tint: f32,
     /// How liquid and stretchy glass droplets/tabs feel (`0.0` rigid .. `1.0` fluid liquid).
     pub liquidity: f32,
@@ -769,9 +725,15 @@ mod tests {
     }
 
     #[test]
-    fn color_theme_index_roundtrip() {
-        for &t in ColorTheme::ALL {
-            assert_eq!(ColorTheme::from_index(t.index()), t);
+    fn color_theme_studio_palette_roundtrip() {
+        for t in [
+            ColorTheme::Monochrome,
+            ColorTheme::StudioAmber,
+            ColorTheme::MineralJade,
+            ColorTheme::Rosewood,
+        ] {
+            let sp = crate::ui::to_studio_palette(t);
+            assert_eq!(crate::ui::from_studio_palette(sp), t);
         }
     }
 

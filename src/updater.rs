@@ -18,6 +18,11 @@ pub const GITHUB_REPO: &str = "anonyplus/Murmur";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const BUILD_CHANNEL: &str = env!("MURMUR_BUILD_CHANNEL");
 pub const BUILD_SHA: &str = env!("MURMUR_BUILD_SHA");
+pub const BUILD_EPOCH_STR: &str = env!("MURMUR_BUILD_EPOCH");
+
+fn local_build_epoch() -> i64 {
+    BUILD_EPOCH_STR.trim().parse::<i64>().unwrap_or(0)
+}
 
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
@@ -384,7 +389,39 @@ fn fetch_update_for_channel(
         CURRENT_VERSION,
         BUILD_CHANNEL,
         BUILD_SHA,
+        local_build_epoch(),
     ))
+}
+
+/// Pure-Rust zero-dependency UTC RFC-3339 / ISO-8601 timestamp parser (`YYYY-MM-DDTHH:MM:SSZ`)
+/// returning Unix seconds since 1970-01-01T00:00:00Z.
+pub fn parse_iso8601_utc_epoch(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let min: i64 = s[14..16].parse().ok()?;
+    let sec: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse algorithm (exact across Gregorian leap years).
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + min * 60 + sec)
 }
 
 fn select_release(
@@ -394,57 +431,80 @@ fn select_release(
     local_ver: &str,
     local_channel: &str,
     local_sha: &str,
+    local_epoch: i64,
 ) -> Option<AvailableUpdate> {
     let non_draft: Vec<&GhRelease> = releases.iter().filter(|r| !r.draft).collect();
+    let latest_stable = non_draft
+        .iter()
+        .copied()
+        .filter(|r| !r.prerelease && parse_semver(&r.tag_name).is_some())
+        .max_by(|a, b| {
+            parse_semver(&a.tag_name)
+                .unwrap()
+                .cmp(&parse_semver(&b.tag_name).unwrap())
+        });
 
     let candidate = match channel {
         UpdateChannel::Stable => {
-            let latest_stable = non_draft
-                .iter()
-                .copied()
-                .filter(|r| !r.prerelease && parse_semver(&r.tag_name).is_some())
-                .max_by(|a, b| {
-                    parse_semver(&a.tag_name)
-                        .unwrap()
-                        .cmp(&parse_semver(&b.tag_name).unwrap())
-                })?;
-
+            let st = latest_stable?;
             let on_nightly = local_channel.eq_ignore_ascii_case("nightly");
-            if on_nightly || is_semver_newer(&latest_stable.tag_name, local_ver) {
-                Some(latest_stable)
+            if on_nightly || is_semver_newer(&st.tag_name, local_ver) {
+                Some(st)
             } else {
                 None
             }
         }
         UpdateChannel::Nightly => {
-            // Prefer the rolling `nightly` prerelease if it points to a different commit SHA,
-            // or fall back to a newer stable release if one outpaces nightly.
-            if let Some(nightly) = non_draft
+            let stable_epoch = latest_stable
+                .and_then(|r| r.published_at.as_deref())
+                .and_then(parse_iso8601_utc_epoch);
+            let nightly = non_draft
                 .iter()
                 .copied()
-                .find(|r| r.tag_name.eq_ignore_ascii_case("nightly") || r.prerelease)
-            {
-                let remote_sha = extract_nightly_sha(nightly);
-                let already_same_nightly = local_channel.eq_ignore_ascii_case("nightly")
-                    && remote_sha
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(local_sha));
-                if !already_same_nightly {
-                    Some(nightly)
-                } else {
-                    None
+                .find(|r| r.tag_name.eq_ignore_ascii_case("nightly") || r.prerelease);
+
+            // Only offer a Nightly prerelease if it is STRICTLY NEWER than BOTH:
+            // 1. the currently installed build (SHA + timestamp — never downgrade a newer build!)
+            // 2. the latest published Stable release (never downgrade to a stale pre-Stable nightly!)
+            let eligible_nightly = nightly.filter(|n| {
+                let remote_sha = extract_nightly_sha(n);
+                let same_sha = remote_sha
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(local_sha));
+                if same_sha {
+                    return false;
                 }
+                let nightly_epoch = n
+                    .published_at
+                    .as_deref()
+                    .and_then(parse_iso8601_utc_epoch);
+                if let (Some(ne), Some(se)) = (nightly_epoch, stable_epoch)
+                    && ne <= se + 60
+                {
+                    return false;
+                }
+                if local_epoch > 0
+                    && let Some(ne) = nightly_epoch
+                    && ne <= local_epoch + 120
+                {
+                    return false;
+                }
+                true
+            });
+
+            if let Some(n) = eligible_nightly {
+                Some(n)
             } else {
-                // No nightly published yet -> offer any newer stable release.
-                non_draft
-                    .iter()
-                    .copied()
-                    .filter(|r| !r.prerelease && is_semver_newer(&r.tag_name, local_ver))
-                    .max_by(|a, b| {
-                        parse_semver(&a.tag_name)
-                            .unwrap()
-                            .cmp(&parse_semver(&b.tag_name).unwrap())
-                    })
+                // Fall back to a newer Stable release if one outpaces our current build!
+                latest_stable.filter(|st| {
+                    if is_semver_newer(&st.tag_name, local_ver) {
+                        return true;
+                    }
+                    // If currently on an older nightly of the same semver, upgrade to the newer Stable.
+                    local_channel.eq_ignore_ascii_case("nightly")
+                        && local_epoch > 0
+                        && stable_epoch.is_some_and(|se| se > local_epoch + 120)
+                })
             }
         }
     }?;
@@ -713,17 +773,126 @@ mod tests {
             },
         ];
 
-        let st = select_release(&releases, UpdateChannel::Stable, false, "0.2.0", "stable", "aaa1111")
-            .expect("stable should see v0.3.0");
+        let t_old_local = parse_iso8601_utc_epoch("2026-12-28T00:00:00Z").unwrap();
+        let st = select_release(
+            &releases,
+            UpdateChannel::Stable,
+            false,
+            "0.2.0",
+            "stable",
+            "aaa1111",
+            t_old_local,
+        )
+        .expect("stable should see v0.3.0");
         assert_eq!(st.tag, "v0.3.0");
         assert_eq!(st.asset_name, "Murmur-v0.3.0-windows-x64-setup.exe");
 
-        let ni = select_release(&releases, UpdateChannel::Nightly, true, "0.2.0", "stable", "aaa1111")
-            .expect("nightly should see nightly zip");
+        // Nightly (2026-12-29T03:00Z) is newer than both local build AND v0.3.0 (2026-12-28T12:00Z)
+        let ni = select_release(
+            &releases,
+            UpdateChannel::Nightly,
+            true,
+            "0.2.0",
+            "stable",
+            "aaa1111",
+            t_old_local,
+        )
+        .expect("nightly should see newer nightly zip");
         assert_eq!(ni.tag, "nightly");
         assert_eq!(ni.display_label, "Nightly (1234abc)");
 
         // Same nightly commit already installed -> no duplicate prompt!
-        assert!(select_release(&releases, UpdateChannel::Nightly, true, "0.2.0", "nightly", "1234abc").is_none());
+        assert!(
+            select_release(
+                &releases,
+                UpdateChannel::Nightly,
+                true,
+                "0.3.0",
+                "nightly",
+                "1234abc",
+                parse_iso8601_utc_epoch("2026-12-29T03:00:00Z").unwrap(),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn nightly_channel_never_downgrades_newer_stable_or_newer_local_build() {
+        let releases = vec![
+            GhRelease {
+                tag_name: "nightly".into(),
+                name: Some("Murmur Nightly (commit: 1d90d76)".into()),
+                body: Some("commit: 1d90d76".into()),
+                draft: false,
+                prerelease: true,
+                html_url: "https://github.com/anonyplus/Murmur/releases/tag/nightly".into(),
+                published_at: Some("2026-12-29T11:59:34Z".into()),
+                target_commitish: Some("main".into()),
+                assets: vec![GhAsset {
+                    name: "Murmur-nightly-windows-x64-portable.zip".into(),
+                    browser_download_url: "https://example.invalid/nightly.zip".into(),
+                }],
+            },
+            GhRelease {
+                tag_name: "v0.3.1".into(),
+                name: Some("Murmur v0.3.1".into()),
+                body: None,
+                draft: false,
+                prerelease: false,
+                html_url: "https://github.com/anonyplus/Murmur/releases/tag/v0.3.1".into(),
+                published_at: Some("2026-12-29T18:49:59Z".into()),
+                target_commitish: None,
+                assets: vec![GhAsset {
+                    name: "Murmur-v0.3.1-windows-x64-portable.zip".into(),
+                    browser_download_url: "https://example.invalid/v0.3.1.zip".into(),
+                }],
+            },
+        ];
+
+        // Running v0.3.1 stable and switching to Nightly when last nightly was BEFORE v0.3.1 ->
+        // MUST report UpToDate (None), NEVER offer to downgrade to the stale 11:59Z nightly!
+        let v031_epoch = parse_iso8601_utc_epoch("2026-12-29T18:49:59Z").unwrap();
+        assert!(
+            select_release(
+                &releases,
+                UpdateChannel::Nightly,
+                true,
+                "0.3.1",
+                "stable",
+                "4543bdc",
+                v031_epoch,
+            )
+            .is_none(),
+            "Nightly channel must NOT downgrade v0.3.1 to an older nightly!"
+        );
+
+        // Running v0.3.0 when v0.3.1 is newer than the stale nightly -> offers v0.3.1 Stable!
+        let v030_epoch = parse_iso8601_utc_epoch("2026-12-29T10:00:00Z").unwrap();
+        let up = select_release(
+            &releases,
+            UpdateChannel::Nightly,
+            true,
+            "0.3.0",
+            "stable",
+            "ad36834",
+            v030_epoch,
+        )
+        .expect("Nightly channel should fall back to newer Stable v0.3.1 when nightly is stale");
+        assert_eq!(up.tag, "v0.3.1");
+
+        // Running a newer local build (e.g. 20:00Z) than both releases -> UpToDate (None)!
+        let local_newer = parse_iso8601_utc_epoch("2026-12-29T20:00:00Z").unwrap();
+        assert!(
+            select_release(
+                &releases,
+                UpdateChannel::Nightly,
+                true,
+                "0.3.1",
+                "stable",
+                "fffffff",
+                local_newer,
+            )
+            .is_none()
+        );
     }
 }

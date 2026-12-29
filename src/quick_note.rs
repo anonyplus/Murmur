@@ -186,8 +186,9 @@ impl QuickNoteWindow {
             let sh = Arc::clone(&shared);
             let hw = Arc::clone(&hwnd_atomic);
             let vis = Arc::clone(&visible_atomic);
-            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
-            if std::thread::Builder::new()
+            // Spawn completely non-blocking so startup never waits for a hidden Quick Note HWND;
+            // any early commands pushed to `shared.queue` are drained immediately once created!
+            let _ = std::thread::Builder::new()
                 .name("murmur-quick-note".into())
                 .spawn(move || {
                     win32_note::run_quick_note_thread(
@@ -199,13 +200,8 @@ impl QuickNoteWindow {
                         accent_rgb,
                         appearance,
                         callbacks,
-                        ready_tx,
                     );
-                })
-                .is_ok()
-            {
-                let _ = ready_rx.recv_timeout(Duration::from_millis(800));
-            }
+                });
         }
 
         Self {
@@ -2834,7 +2830,6 @@ mod win32_note {
         accent_rgb: (u8, u8, u8),
         appearance: QuickNoteAppearance,
         callbacks: QuickNoteCallbacks,
-        ready_tx: std::sync::mpsc::SyncSender<()>,
     ) {
         // Dedicated FIFO callback thread so slow audio/SQLite work never blocks UI message pumping.
         let (cb_tx, cb_rx) = mpsc::channel::<CallbackEvent>();
@@ -2895,7 +2890,6 @@ mod win32_note {
             );
             if hwnd.is_null() {
                 log::warn!("Failed to create Quick Note window");
-                let _ = ready_tx.send(());
                 return;
             }
 
@@ -3003,7 +2997,6 @@ mod win32_note {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_raw as isize);
 
             hwnd_atomic.store(hwnd as isize, Ordering::Release);
-            let _ = ready_tx.send(());
 
             // Drain any commands enqueued before the loop began.
             (*state_raw).drain_commands();

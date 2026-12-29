@@ -10,10 +10,12 @@ fn main() {
     embed_windows_app_icon();
 }
 
-/// Expose compile-time channel (`stable` | `nightly`) and short Git SHA for the in-app updater.
+/// Expose compile-time channel (`stable` | `nightly`), short Git SHA, and Unix commit/build
+/// epoch timestamp so the in-app updater never downgrades a newer Stable or local build!
 fn emit_build_metadata() {
     println!("cargo:rerun-if-env-changed=MURMUR_BUILD_CHANNEL");
     println!("cargo:rerun-if-env-changed=MURMUR_BUILD_SHA");
+    println!("cargo:rerun-if-env-changed=MURMUR_BUILD_EPOCH");
 
     let channel = std::env::var("MURMUR_BUILD_CHANNEL")
         .ok()
@@ -33,9 +35,29 @@ fn emit_build_metadata() {
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| "local".to_string());
+    let epoch = std::env::var("MURMUR_BUILD_EPOCH")
+        .ok()
+        .filter(|s| s.trim().parse::<i64>().is_ok())
+        .or_else(|| {
+            Command::new("git")
+                .args(["show", "-s", "--format=%ct", "HEAD"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| s.parse::<i64>().is_ok())
+        })
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs().to_string())
+                .unwrap_or_else(|_| "0".to_string())
+        });
 
     println!("cargo:rustc-env=MURMUR_BUILD_CHANNEL={channel}");
     println!("cargo:rustc-env=MURMUR_BUILD_SHA={sha}");
+    println!("cargo:rustc-env=MURMUR_BUILD_EPOCH={epoch}");
 }
 
 /// Generate a crisp multi-resolution Liquid Glass rainbow capsule `.ico` (`16`, `32`, `48`, `256`)

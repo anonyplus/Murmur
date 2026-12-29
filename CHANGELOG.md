@@ -5,6 +5,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-29
+
+### Added
+- **Standalone Open-Source Rust UI Component Library ([`anonyplus/studio-glass`](https://github.com/anonyplus/studio-glass) `v0.1.0`):** Extracted Murmur's reusable architectural desktop UI controls (`studio_button`, `studio_toggle`, `studio_slider`, `studio_segment`, `studio_picker`, `studio_search_input`, `studio_text_input`, `studio_password_input`, `studio_info_button`, `studio_badge`, `top_glass_nav`, `split_rail_item`, `studio_surface_id`, `centered_workspace`, `silent_scroll`, `studio_confirm_bar`, `draw_undo_toast_bar`, and 4 Dark/Light palettes) into an independent MIT/Apache-2.0 crate with high-DPI component preview renders, slashing over 2,600 lines of duplicated UI code from `src/ui/mod.rs`.
+- **Inline `Clear all` Confirmation (With 5-Second Undo Retained):** Clicking **Clear all** in History now shows a non-blocking inline confirmation bar stating exact unstarred and protected-starred counts before deleting, while preserving the 5-second lossless Undo popup afterward.
+- **Responsive Maximized Layouts & Progressive-Disclosure Vocabulary UI:**
+  - Centered workspaces (`1320 px` for Models & Vocabulary, `1380 px` for History) prevent cards from stretching across wide/maximized screens.
+  - **Vocabulary:** Replaced the permanent 3-column top guide and verbose caption blocks with a compact **`?` Info toggle** and hover tooltips, fixed the search bar to a pixel-aligned `30 px` chamfered `studio_search_input` with zero clipped placeholder text, and scaled the unified Pack grid across **2 → 3 → 4 columns** when maximized.
+  - **Models:** Arranged **Custom Local Models (BYOM)** + **OpenAI-Compatible API** side-by-side and all 6 **GGUF Engine Families** in a balanced **2-column grid** on wide/maximized screens.
+
+### Changed
+- **License Updated to `AGPL-3.0-or-later`:** Switched Murmur's license from `GPL-3.0-or-later` to **GNU Affero General Public License v3.0 or later** across `LICENSE`, `Cargo.toml`, `README.md`, `CONTRIBUTING.md`, and WinGet manifest metadata (compatible with `tinyasr` via GPLv3/AGPLv3 §13).
+
+### Fixed
+- **Nightly Updater Downgrade Protection:** `build.rs` now embeds compile-time `MURMUR_BUILD_EPOCH` and `src/updater.rs` parses RFC-3339 `published_at` timestamps — selecting **Nightly** will never offer or install a stale nightly prerelease built before the current build or before the latest Stable release.
+- **Faster Startup Time:** Made `QuickNoteWindow::spawn` non-blocking, deferred recursive `HistoryStore::stats()` & full history loading off the boot thread (rendering initial rows immediately), memoized MSAA icon rendering (`render_orb_rgba`), deferred secondary tray status icon rendering off startup, and removed per-frame `discover_dropped_custom_models` disk scanning in Models.
+- **Zero-Lag Typing & Window Switching:** Decoupled `WH_KEYBOARD_LL` / `WH_MOUSE_LL` `UserManualEdit` callbacks onto a non-blocking channel worker thread, released `LiveTyper`'s mutex before Win32 `SendInput`, and removed synchronous per-keystroke disk logging.
+- **Floating Indicator Z-Order & Same-Session Drag Retention:** Locked monitor bounds on open, enforced `HWND_TOPMOST` across `WM_WINDOWPOSCHANGING`, post-drag `WM_LBUTTONUP`, recording/transcribing transitions, and a 350 ms watchdog so the indicator never slips behind windows; preserved dragged positions across `Ctrl+Space` pause/resume cycles inside the same target window (up to 90 s idle) and faded smoothly in place when closing away from the screen edge.
+- **Toggle Switch Convention & App-Wide UI Consistency:** Removed the duplicate vertical grip bar on the toggle actuator so switches show a single unambiguous convention (`|` ON on track, `○` OFF on track, clean smooth bevelled crystal cap) and standardized all toolbar inputs, buttons, keycaps, segments, and pickers to `30 px` height / `6 px` chamfer.
+
 ## [0.3.1] - 2026-12-29
 
 ### Added

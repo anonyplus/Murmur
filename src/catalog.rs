@@ -1582,15 +1582,6 @@ impl DownloadManager {
             .collect()
     }
 
-    #[allow(dead_code)]
-    pub fn is_downloading(&self, model_id: &str) -> bool {
-        self.active
-            .lock()
-            .get(model_id)
-            .map(|a| !a.progress.finished)
-            .unwrap_or(false)
-    }
-
     pub fn cancel(&self, model_id: &str) {
         if let Some(a) = self.active.lock().get(model_id) {
             a.cancel.store(true, Ordering::SeqCst);

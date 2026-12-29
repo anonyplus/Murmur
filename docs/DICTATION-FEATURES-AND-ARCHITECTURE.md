@@ -60,7 +60,7 @@ The modern dictation market divides cleanly into three distinct architectural ti
 | **Speaker Diarization** | No (single clinician) | No | Multi-party encounter | Yes (Notetaker) | Yes (Local Meetings) | Yes (Local) | No | No | No | No | No | No | **Future Back-End (`pyannote-rs` / Sortformer)** |
 | **Local / BYOK LLM Polish** | Dragon Copilot add-on | CAPD nudges | Core generative engine | Cloud LLM | Yes (Local + BYOK) | External / Pro | Cloud LLM | No | Yes (BYOK) | User scripts | No | Apple Intelligence (OS) | **Future Back-End (OpenAI `/v1/chat/completions` + guardrails)** |
 | **Self-Learning Correction Loop** | Yes (Acoustic + vocab) | Yes | Clinician edit feedback | Yes (Auto-adds to dict) | Manual | Manual | Manual | No | Manual | Manual | Manual | Manual | **Roadmap (Diff-assisted suggestion from History inline edits)** |
-| **Platform & License** | Windows / Enterprise SaaS | Windows / Enterprise SaaS | Cloud / EHR SaaS | Win / macOS / iOS (Sub) | macOS / Win (Sub / Lifetime) | macOS (Paid) | macOS / Win (Sub) | Win / macOS / Linux (MIT) | Cross-platform (Freemium) | Cross-platform (Free / Sponsor) | Windows 11 (Built-in) | macOS / iOS (Built-in) | **Windows x64 (GPL-3.0-or-later, Linux/macOS ready)** |
+| **Platform & License** | Windows / Enterprise SaaS | Windows / Enterprise SaaS | Cloud / EHR SaaS | Win / macOS / iOS (Sub) | macOS / Win (Sub / Lifetime) | macOS (Paid) | macOS / Win (Sub) | Win / macOS / Linux (MIT) | Cross-platform (Freemium) | Cross-platform (Free / Sponsor) | Windows 11 (Built-in) | macOS / iOS (Built-in) | **Windows x64 (AGPL-3.0-or-later, Linux/macOS ready)** |
 
 ---
 

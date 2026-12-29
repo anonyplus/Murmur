@@ -12,9 +12,9 @@ use crate::paste;
 use crate::portable::format_bytes;
 use crate::settings::{HistoryLayout, RetentionPolicy};
 use crate::ui::{
-    MurmurApp, MurmurBtn, Page, accent_secondary, active_palette, anim_tuning, hairline,
-    murmur_button, murmur_button_min_w, murmur_segment, studio_row, subtle_surface,
-    subtle_surface_id,
+    ConfirmOutcome, MurmurApp, MurmurBtn, Page, accent_secondary, active_palette, anim_tuning,
+    centered_workspace, hairline, murmur_button, murmur_button_min_w, murmur_segment,
+    studio_confirm_bar, studio_row, studio_search_input, subtle_surface, subtle_surface_id,
 };
 use chrono::{Local, TimeZone};
 use rust_glass::context::{Cursor, Sense};
@@ -26,6 +26,10 @@ const GRID_PREVIEW_CHAR_LIMIT: usize = 210;
 const LIST_PREVIEW_CHAR_LIMIT: usize = 420;
 
 pub fn show(app: &mut MurmurApp, ui: &mut Ui, snap: &UiSnapshot) {
+    centered_workspace(ui, 1380.0, |ui| show_inner(app, ui, snap));
+}
+
+fn show_inner(app: &mut MurmurApp, ui: &mut Ui, snap: &UiSnapshot) {
     let (retention, save_history, storage_warning_mb, mut layout_mode) = {
         let s = app.core.settings.lock();
         (
@@ -173,21 +177,22 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui, snap: &UiSnapshot) {
 
     // 2. Borderless compact utility bar (Search + All/Starred + Inline Layout Switcher + Stats + Clean up + Clear all)
     let mut layout_changed = false;
-    let mut want_clear_all_unstarred = false;
+    let mut execute_clear_all = false;
+    let unstarred_count = app
+        .storage_stats
+        .total_entries
+        .saturating_sub(app.storage_stats.starred_entries);
+
     studio_row(ui, 32.0, |ui| {
         ui.spacing = 8.0;
         let narrow = ui.available_width() < 920.0;
         let layout_seg_w = if narrow { 150.0 } else { 180.0 };
         let filter_seg_w = 122.0;
-        let reserved = layout_seg_w + filter_seg_w + if narrow { 196.0 } else { 290.0 };
-        let search_w = (ui.available_width() - reserved).clamp(140.0, 340.0);
+        let reserved = layout_seg_w + filter_seg_w + if narrow { 200.0 } else { 300.0 };
+        let search_w = (ui.available_width() - reserved).clamp(160.0, 340.0);
 
-        let search_resp = ui.add(
-            TextEdit::new(&mut app.history_search)
-                .search()
-                .hint("Search transcripts...")
-                .width(search_w),
-        );
+        let search_resp =
+            studio_search_input(ui, &mut app.history_search, "Search transcripts...", search_w);
         let filter_changed =
             murmur_segment(ui, &mut app.history_filter, &["All", "Starred"], filter_seg_w);
         if search_resp.changed() || filter_changed {
@@ -260,11 +265,16 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui, snap: &UiSnapshot) {
             }
         }
 
-        let unstarred_count = app
-            .storage_stats
-            .total_entries
-            .saturating_sub(app.storage_stats.starred_entries);
-        let clear_resp = murmur_button_min_w(ui, "Clear all", MurmurBtn::Quiet, 76.0);
+        let clear_resp = murmur_button_min_w(
+            ui,
+            "Clear all",
+            if app.confirm_clear_all_history {
+                MurmurBtn::Danger
+            } else {
+                MurmurBtn::Quiet
+            },
+            76.0,
+        );
         if clear_resp.hovered {
             let tip = if unstarred_count == 0 {
                 if app.storage_stats.starred_entries > 0 {
@@ -274,17 +284,56 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui, snap: &UiSnapshot) {
                 }
             } else {
                 format!(
-                    "Delete all {unstarred_count} unstarred notes at once (starred notes stay protected · 5s Undo)"
+                    "Clear {unstarred_count} unstarred notes (asks confirmation first · starred stay protected · 5s Undo)"
                 )
             };
             tooltip(ui.ctx, clear_resp.id, clear_resp.rect, &tip);
         }
         if clear_resp.clicked() {
-            want_clear_all_unstarred = true;
+            if unstarred_count == 0 {
+                let msg = if app.storage_stats.starred_entries > 0 {
+                    "All notes are starred — nothing to clear"
+                } else {
+                    "History is already empty"
+                };
+                ui.ctx.toast(Some(Icon::Check), msg);
+                app.confirm_clear_all_history = false;
+            } else {
+                app.confirm_clear_all_history = !app.confirm_clear_all_history;
+                ui.ctx.request_relayout();
+            }
         }
     });
 
-    if want_clear_all_unstarred {
+    // Inline confirmation bar before executing Clear All (keeps 5-second lossless Undo afterward!)
+    if app.confirm_clear_all_history {
+        if unstarred_count == 0 {
+            app.confirm_clear_all_history = false;
+        } else {
+            let noun = if unstarred_count == 1 { "note" } else { "notes" };
+            let starred_part = if app.storage_stats.starred_entries > 0 {
+                format!(" ({} starred stay protected)", app.storage_stats.starred_entries)
+            } else {
+                String::new()
+            };
+            let msg = format!(
+                "Are you sure? This removes {unstarred_count} unstarred {noun}{starred_part}. 5s Undo remains available."
+            );
+            match studio_confirm_bar(ui, "hist-clear-all", &msg, "Clear Unstarred", "Cancel") {
+                ConfirmOutcome::Confirm => {
+                    app.confirm_clear_all_history = false;
+                    execute_clear_all = true;
+                }
+                ConfirmOutcome::Cancel => {
+                    app.confirm_clear_all_history = false;
+                    ui.ctx.request_relayout();
+                }
+                ConfirmOutcome::None => {}
+            }
+        }
+    }
+
+    if execute_clear_all {
         match app.core.history.delete_all_unstarred_reversible() {
             Ok(removed) if removed.is_empty() => {
                 let msg = if app.storage_stats.starred_entries > 0 {

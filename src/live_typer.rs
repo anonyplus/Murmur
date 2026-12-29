@@ -514,6 +514,10 @@ impl LiveTyper {
         }
     }
 
+    pub fn target_hwnd(&self) -> isize {
+        self.inner.lock().target_hwnd
+    }
+
     pub fn has_typed(&self) -> bool {
         self.inner.lock().any_typed
     }
@@ -549,7 +553,7 @@ impl LiveTyper {
         let needs_space = !ended_with_whitespace;
         g.seal_anchor_at_latest(needs_space);
         g.user_intervened = true;
-        log::info!(
+        log::debug!(
             "LiveTyper sealed anchor on manual user {} inside target HWND (needs_space={needs_space}, anchor_chars={})",
             if is_mouse_click { "click" } else { "typing" },
             g.anchor_spoken.chars().count()
@@ -599,83 +603,116 @@ impl LiveTyper {
         if desired.is_empty() {
             return;
         }
-        let mut g = self.inner.lock();
-        if !g.feature_enabled {
-            return;
-        }
-        g.latest_asr = desired.to_string();
+        let plan = {
+            let mut g = self.inner.lock();
+            if !g.feature_enabled {
+                return;
+            }
+            g.latest_asr = desired.to_string();
 
-        if !Self::resolve_target_locked(&mut g) {
-            // Buffer latest ASR while tabbed away so returning to `target_hwnd` continues
-            // cleanly without dropping words or typing into the wrong window!
-            g.pending = Some(desired.to_string());
-            return;
-        }
+            if !Self::resolve_target_locked(&mut g) {
+                g.pending = Some(desired.to_string());
+                return;
+            }
 
-        if are_command_modifiers_held() {
-            g.pending = Some(desired.to_string());
-            return;
-        }
+            if are_command_modifiers_held() {
+                g.pending = Some(desired.to_string());
+                return;
+            }
 
-        g.pending = None;
-        Self::apply_locked(&mut g, desired, MAX_LIVE_BACKSPACES);
+            g.pending = None;
+            let planned = g.plan_tail_update(desired, MAX_LIVE_BACKSPACES);
+            planned.map(|(bs, suffix, new_tail)| (g.target_hwnd, bs, suffix, new_tail))
+        };
+
+        // Release `self.inner` BEFORE calling Win32 `SendInput` so passive input hooks and
+        // window-switch events NEVER contend on this mutex!
+        if let Some((target_hwnd, bs, suffix, new_tail)) = plan
+            && (bs > 0 || !suffix.is_empty())
+            && foreground_hwnd() == target_hwnd
+            && inject_diff_win32(bs, &suffix)
+        {
+            let mut g = self.inner.lock();
+            if g.target_hwnd == target_hwnd && !g.awaiting_post_seal_speech {
+                g.record_emitted(desired, new_tail);
+            }
+        }
     }
 
     pub fn flush_if_modifiers_clear(&self) {
-        let mut g = self.inner.lock();
-        if !g.feature_enabled {
-            return;
-        }
         if are_command_modifiers_held() {
             return;
         }
-        if !Self::resolve_target_locked(&mut g) {
-            return;
-        }
-        if let Some(pending) = g.pending.take() {
-            Self::apply_locked(&mut g, &pending, MAX_LIVE_BACKSPACES);
+        let plan = {
+            let mut g = self.inner.lock();
+            if !g.feature_enabled {
+                return;
+            }
+            if !Self::resolve_target_locked(&mut g) {
+                return;
+            }
+            let Some(pending) = g.pending.take() else {
+                return;
+            };
+            g.plan_tail_update(&pending, MAX_LIVE_BACKSPACES)
+                .map(|(bs, suffix, new_tail)| (g.target_hwnd, pending, bs, suffix, new_tail))
+        };
+
+        if let Some((target_hwnd, pending, bs, suffix, new_tail)) = plan
+            && (bs > 0 || !suffix.is_empty())
+            && foreground_hwnd() == target_hwnd
+            && inject_diff_win32(bs, &suffix)
+        {
+            let mut g = self.inner.lock();
+            if g.target_hwnd == target_hwnd && !g.awaiting_post_seal_speech {
+                g.record_emitted(&pending, new_tail);
+            }
         }
     }
 
     pub fn finalize(&self, final_text_raw: &str) -> bool {
         let final_text = final_text_raw.trim();
-        let g = self.inner.lock();
-        if !g.feature_enabled || !g.any_typed || g.target_hwnd == 0 {
-            return false;
-        }
-        if foreground_hwnd() != g.target_hwnd {
-            return false;
-        }
-        // If we sealed on manual edit or after returning from Murmur and the user stopped
-        // without speaking any brand-new words into the textbox, touch ZERO characters!
-        if g.awaiting_post_seal_speech && g.emitted_tail.is_empty() {
-            return true;
-        }
-
-        let target = g.target_hwnd;
-        drop(g);
-        wait_command_modifiers_release(Duration::from_millis(380));
-
-        let mut g = self.inner.lock();
-        if foreground_hwnd() != target {
-            return false;
-        }
-        if g.awaiting_post_seal_speech && g.emitted_tail.is_empty() {
-            return true;
-        }
-
-        let max_bs = if g.user_intervened || !g.anchor_spoken.is_empty() {
-            MAX_FINAL_BACKSPACES
-        } else {
-            MAX_UNANCHORED_FINAL_BACKSPACES
+        let target = {
+            let g = self.inner.lock();
+            if !g.feature_enabled || !g.any_typed || g.target_hwnd == 0 {
+                return false;
+            }
+            if foreground_hwnd() != g.target_hwnd {
+                return false;
+            }
+            if g.awaiting_post_seal_speech && g.emitted_tail.is_empty() {
+                return true;
+            }
+            g.target_hwnd
         };
 
-        if let Some((bs, suffix, new_tail)) = g.plan_tail_update(final_text, max_bs) {
+        wait_command_modifiers_release(Duration::from_millis(380));
+
+        let plan = {
+            let mut g = self.inner.lock();
+            if foreground_hwnd() != target {
+                return false;
+            }
+            if g.awaiting_post_seal_speech && g.emitted_tail.is_empty() {
+                return true;
+            }
+            let max_bs = if g.user_intervened || !g.anchor_spoken.is_empty() {
+                MAX_FINAL_BACKSPACES
+            } else {
+                MAX_UNANCHORED_FINAL_BACKSPACES
+            };
+            g.plan_tail_update(final_text, max_bs)
+        };
+
+        if let Some((bs, suffix, new_tail)) = plan {
             if bs == 0 && suffix.is_empty() {
                 return true;
             }
-            if inject_diff_win32(bs, &suffix) {
-                g.record_emitted(final_text, new_tail);
+            if foreground_hwnd() == target && inject_diff_win32(bs, &suffix) {
+                let mut g = self.inner.lock();
+                if g.target_hwnd == target && !g.awaiting_post_seal_speech {
+                    g.record_emitted(final_text, new_tail);
+                }
                 return true;
             }
             return false;
@@ -684,43 +721,38 @@ impl LiveTyper {
     }
 
     pub fn undo_on_cancel(&self) {
-        let mut g = self.inner.lock();
-        if !g.feature_enabled || !g.any_typed || g.target_hwnd == 0 {
-            return;
-        }
-        if foreground_hwnd() != g.target_hwnd || are_command_modifiers_held() {
-            return;
-        }
-        let n = if g.user_intervened {
-            g.emitted_tail.chars().count()
-        } else {
-            
-            if g.anchor_spoken.is_empty() {
+        let plan = {
+            let g = self.inner.lock();
+            if !g.feature_enabled || !g.any_typed || g.target_hwnd == 0 {
+                return;
+            }
+            if foreground_hwnd() != g.target_hwnd || are_command_modifiers_held() {
+                return;
+            }
+            let n = if g.user_intervened || g.anchor_spoken.is_empty() {
                 g.emitted_tail.chars().count()
             } else {
                 combine_live_text(&g.anchor_spoken, &g.emitted_tail)
                     .chars()
                     .count()
+            };
+            if n > 0 && n <= MAX_FINAL_BACKSPACES {
+                Some((g.target_hwnd, n))
+            } else {
+                None
             }
         };
-        if n > 0 && n <= MAX_FINAL_BACKSPACES
-            && inject_diff_win32(n, "") {
-                g.emitted_tail.clear();
-                if !g.user_intervened {
-                    g.anchor_spoken.clear();
-                    g.typed_asr.clear();
-                    g.any_typed = false;
-                }
-            }
-    }
 
-    fn apply_locked(g: &mut TyperInner, desired: &str, max_backspaces: usize) {
-        if let Some((backspaces, suffix, new_tail)) = g.plan_tail_update(desired, max_backspaces) {
-            if backspaces == 0 && suffix.is_empty() {
-                return;
-            }
-            if inject_diff_win32(backspaces, &suffix) {
-                g.record_emitted(desired, new_tail);
+        if let Some((target_hwnd, n)) = plan
+            && foreground_hwnd() == target_hwnd
+            && inject_diff_win32(n, "")
+        {
+            let mut g = self.inner.lock();
+            g.emitted_tail.clear();
+            if !g.user_intervened {
+                g.anchor_spoken.clear();
+                g.typed_asr.clear();
+                g.any_typed = false;
             }
         }
     }
