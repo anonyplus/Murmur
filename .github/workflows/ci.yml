@@ -25,7 +25,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Visual Studio MSVC x64 developer environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -67,7 +67,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Visual Studio MSVC x64 developer environment
         uses: ilammy/msvc-dev-cmd@v1
