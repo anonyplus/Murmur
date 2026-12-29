@@ -1,0 +1,13 @@
+/target/
+/Data/
+/transcribe-libs/
+/dist/
+/captures/
+/_demo_data/
+*.log
+*.part
+*.tmp
+*.bmp
+*.zip
+*.exe
+*.dll

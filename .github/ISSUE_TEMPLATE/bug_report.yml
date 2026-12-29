@@ -1,0 +1,48 @@
+name: Bug Report
+description: Report a crash, live-typing glitch, UI issue, or audio/model problem in Murmur.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve Murmur! Please avoid sharing private audio recordings or sensitive transcripts.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the bug.
+      placeholder: Describe the issue and what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact steps to reproduce (target app/textbox, trigger mode, focus switch, etc.).
+      placeholder: |
+        1. Press Ctrl+Space inside ...
+        2. Speak ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Murmur version & install method
+      placeholder: e.g. v0.1.0 (WinGet / Setup EXE / Portable ZIP / built from source)
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS, GPU & active speech model
+      placeholder: e.g. Windows 11 24H2, Intel UHD 620 / RTX 4060, TinyASR English
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log snippet (optional)
+      description: Sanitized excerpt from `Data/logs/murmur.log` (remove any private text first).
+      render: text

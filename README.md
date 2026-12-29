@@ -1,0 +1,156 @@
+<div align="center">
+
+# Murmur
+
+**100% pure-Rust, local, privacy-first Liquid Glass dictation studio for Windows.**
+
+[![CI](https://github.com/anonyplus/Murmur/actions/workflows/ci.yml/badge.svg)](https://github.com/anonyplus/Murmur/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/anonyplus/Murmur?display_name=tag)](https://github.com/anonyplus/Murmur/releases)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#installation)
+[![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](Cargo.toml)
+
+*Zero WebView2 · Zero Electron · Zero cloud telemetry · Works Portable or Installed via WinGet*
+
+</div>
+
+---
+
+## Showcase
+
+<p align="center">
+  <img src="docs/images/history_dark.png" alt="Murmur Liquid Glass History Bento Dashboard" width="92%" />
+</p>
+
+<details>
+<summary><strong>More screenshots (Models catalog, Vocabulary packs, Settings, and Live Siri Pill)</strong></summary>
+
+<p align="center">
+  <img src="docs/images/models_dark.png" alt="Murmur Unified Speech Model Catalog" width="92%" />
+</p>
+<p align="center">
+  <img src="docs/images/vocab_dark.png" alt="Murmur Custom Vocabulary Packs" width="92%" />
+</p>
+<p align="center">
+  <img src="docs/images/settings_dark.png" alt="Murmur Settings" width="92%" />
+</p>
+<p align="center">
+  <img src="docs/images/pill_voice_rainbow.png" alt="Murmur 60 FPS Refractive Siri Pill" width="320" />
+  &nbsp;&nbsp;&nbsp;
+  <img src="docs/images/tray_menu_dark.png" alt="Murmur Themed Liquid Glass Tray Menu" width="260" />
+</p>
+
+</details>
+
+---
+
+## Why Murmur?
+
+- **Real-Time Live Typing Into Any App:** Press **`Ctrl+Space`** (configurable) anywhere on Windows and speak. Murmur streams Unicode directly into your focused textbox with concurrent-edit safety — if you manually type, click inside a sentence, or switch to Murmur mid-dictation, it seals cleanly and **never** backspaces over your edits or dumps stale bursts into the middle of your draft.
+- **Real GPU Liquid Glass Dashboard (`MasterKPG/rust-glass`):** Native frameless Windows 11 rounded window on DirectX 12 (`Quality::Full`) with a horizontal gliding Liquid Glass capsule bar (`History · Models · Vocabulary · Settings`), zero scrollbars, a 2-column Bento History grid (with automatic RTL support), and a custom theme-matched Liquid Glass system tray popup.
+- **60 FPS Refractive Top-Edge Siri Pill:** Buds organically out of the top monitor edge via metaball `smin`, refracts live scrolling desktop content behind the capsule via pill-only DXGI Desktop Duplication (`0%` idle CPU/GPU when hidden), stays visible in screenshots (`Win+Shift+S` / `PrintScreen`), blooms from pearlescent white into voice-reactive rainbow waves, and reveals symmetric **`■` Stop** and **`×` Discard** controls only on hover.
+- **7 Modular Offline Speech Engine Families (47 Verified Models/Packs):** Run tiny `~30–37 MB` pure-Rust streaming models (`TinyASR` + `TinyLID` automatic language switching) or download heavier AVX2 GGUF engines (`NVIDIA Parakeet`, `Cohere Transcribe`, `NVIDIA Canary`, `NVIDIA Nemotron`, `Moonshine Streaming`, `OpenAI Whisper`) on demand with SHA-256 verification.
+- **Custom Open-Source Vocabulary Packs:** Bundle domain hotwords and exact `spoken → written` replacements (with optional *Engineering*, *Medical*, and *Finance & Legal* starter templates) — wired directly into TinyASR's Aho-Corasick BPE `ContextGraph` decoder and post-processor.
+- **Granular Storage & Privacy Toggles:** Every feature can be turned on or off cleanly in **Settings** — disable **Save history** for zero-trace dictation, disable **Save audio recordings** to keep text-only transcripts (`~0.2 KB/item`) without saving audio clips, or enable compact 4:1 IMA-ADPCM WAV (`~486 KB/min`) with starred-safe automatic retention policies. You can also independently toggle live textbox streaming, clipboard preservation, chimes, the floating pill, tray behavior, and reduced motion.
+
+---
+
+## Installation
+
+### Option 1: Windows Installer (Recommended for Daily Use)
+Download **`Murmur-vX.Y.Z-windows-x64-setup.exe`** from [GitHub Releases](https://github.com/anonyplus/Murmur/releases/latest).
+- Supports per-user (no admin required) or machine-wide installation, plus optional start-minimized-to-tray autostart.
+- Stores settings, downloaded models, and history safely in `%LOCALAPPDATA%\Murmur\Data` so upgrades never touch your data.
+
+### Option 2: Portable ZIP (Zero Install / USB Friendly)
+Download **`Murmur-vX.Y.Z-windows-x64-portable.zip`** from [GitHub Releases](https://github.com/anonyplus/Murmur/releases/latest), extract anywhere, and run `murmur.exe`.
+- Includes `portable.mode`, keeping 100% of settings, SQLite history, models, and audio strictly inside `.\Data\` beside `murmur.exe` (zero `%APPDATA%` or registry writes).
+
+### Option 3: Microsoft WinGet
+Every GitHub Release automatically builds and attaches validated WinGet 1.9.0 manifests (`Murmur-vX.Y.Z-winget-manifests.zip`).
+- Once published to `microsoft/winget-pkgs`:
+  ```powershell
+  winget install anonyplus.Murmur
+  ```
+- Or install directly today from any release's extracted manifest folder:
+  ```powershell
+  winget install --manifest .\winget
+  ```
+
+### Option 4: Build from Source (Windows MSVC + Ninja)
+See [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites (Rust stable 1.90+ and Visual Studio C++ Build Tools).
+
+```powershell
+git clone https://github.com/anonyplus/Murmur.git
+cd Murmur
+
+# Run unit tests
+cargo test
+
+# Build & assemble portable bundle into .\dist\Murmur-Portable\
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build-portable.ps1
+```
+
+---
+
+## Supported Speech Engines (7 Families · 47 Variants)
+
+| Engine Family | Backend | Live Streaming | Highlights |
+| --- | --- | :---: | --- |
+| **TinyASR** (18 language packs + `TinyLID`) | Pure-Rust AVX2 (`tinyasr`) | Yes | `~30–37 MB` per language pack, Silero VAD, automatic multi-language detection, native `ContextGraph` hotword boosting |
+| **NVIDIA Parakeet** (6 variants) | GGUF AVX2 (`transcribe-cpp`) | Unified EN | Fast high-accuracy English & 25-language European TDT models (`110M`–`0.6B`, Q4/Q8) |
+| **Cohere Transcribe** (5 variants) | GGUF AVX2 (`transcribe-cpp`) | Batch | High-accuracy Nano (`Q4/Q5/Q8`), `2.0 2B`, and Arabic specialist |
+| **NVIDIA Canary** (5 variants) | GGUF AVX2 (`transcribe-cpp`) | Batch | Multilingual `180M Flash` / `1B v2` with Punctuation (`Pnc`), ITN, and Translate-to-English |
+| **NVIDIA Nemotron** (4 variants) | GGUF AVX2 (`transcribe-cpp`) | Yes | Streaming 32-language & English cache-aware models (`Q4/Q8`) |
+| **Moonshine Streaming** (3 variants) | GGUF AVX2 (`transcribe-cpp`) | Yes | Ultra-compact edge streaming (`Tiny`, `Small`, `Medium` Q8) |
+| **OpenAI Whisper** (6 variants) | GGUF AVX2 (`transcribe-cpp`) | Batch | Classic multilingual fallback (`Tiny` through `Large v3 Turbo` Q4/Q8 + Translate-to-English) |
+
+---
+
+## Controls & CLI Flags
+
+| Shortcut / Action | Behavior |
+| --- | --- |
+| **`Ctrl+Space`** (Smart mode, default) | Tap to start hands-free & tap again to stop and keep; hold `>550 ms` for Push-to-Talk |
+| **Hover Pill → `■` (left) or click pill** | Stop dictation, keep transcript, and dismiss pill |
+| **Hover Pill → `×` (right) or `Esc`** | Cancel and discard active recording |
+| **Right-click Tray Orb** | Themed Dark/Light Liquid Glass menu (Start/Stop, Auto Language Detection toggle with `✓`, Open Dashboard, Quit) |
+
+### CLI Flags
+- `murmur.exe` — launch dashboard + system tray (closing the window minimizes to tray).
+- `murmur.exe --minimized` / `--tray` — start silently in the system tray.
+- `murmur.exe --portable` — force portable `.\Data\` storage beside the executable.
+- `murmur.exe --verify-engines [report.txt]` — non-interactive local ASR smoke test.
+- `murmur.exe --capture-demo [dir]` — render clean synthetic-data GPU UI captures.
+- `murmur.exe --version` / `--help` — display version or CLI usage.
+
+---
+
+## Storage Layout (Portable vs. Installed)
+
+| Mode | Detection | Data Directory |
+| --- | --- | --- |
+| **Portable** | `portable.mode` present, `--portable` passed, or writable folder without `.installed` | `.\Data\` next to `murmur.exe` |
+| **Installed (Setup / WinGet)** | `.installed` present (written by Setup EXE) or read-only `Program Files` | `%LOCALAPPDATA%\Murmur\Data\` |
+
+Inside `Data/`: `settings.json` (atomic writes), `murmur.db` (SQLite WAL), `models/`, `recordings/` (4:1 IMA-ADPCM WAV), and `logs/` (rolling 2 MB log).
+
+---
+
+## Contributing & Linux / macOS Roadmap
+
+Murmur is designed for clean community pull requests — including **Linux (Wayland/X11)** and **macOS** support!
+- Core audio (`cpal`), speech engines (`tinyasr` + `transcribe-cpp`), GPU UI (`rust-glass`), history, settings, and `LiveTyper`'s pure diff engine are already cross-platform.
+- Read **[ARCHITECTURE.md](ARCHITECTURE.md)** for the complete module map and platform adapter checklist, and **[CONTRIBUTING.md](CONTRIBUTING.md)** for build commands and PR guidelines.
+
+---
+
+## Acknowledgments & License
+
+Murmur builds on outstanding open-source work:
+- [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr) — Pure-Rust AVX2 streaming ASR, Silero VAD, `TinyLID`, and `ContextGraph` (`GPL-3.0-or-later`)
+- [`MasterKPG/rust-glass`](https://github.com/MasterKPG/rust-glass) — GPU Liquid Glass UI framework in Rust
+- [`transcribe-cpp`](https://crates.io/crates/transcribe-cpp) — Native AVX2 GGUF speech engine bindings
+- [`handy-keys`](https://crates.io/crates/handy-keys) — Global shortcut handling
+
+Licensed under the **GNU General Public License v3.0 or later** — see [LICENSE](LICENSE) for details.

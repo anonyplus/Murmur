@@ -1,0 +1,600 @@
+//! Balanced 2-Column Bento Card Grid for Transcription History.
+//!
+//! Designed for effortless scannability and calm editorial craft:
+//! - Balanced 2-column masonry distribution (columns stay visually even)
+//! - Optimal reading measure (~400 px per card instead of monotonous full-width lines)
+//! - Clean language pill + model chip + relative timestamp header
+//! - Automatic RTL alignment for Arabic / Hebrew transcripts
+//! - Smooth click-to-expand preview for long monologues + hover-brightened Copy / Play / Re-run / Star / Delete
+
+use crate::catalog::short_model_name;
+use crate::coordinator::CoordinatorStage;
+use crate::history::HistoryEntry;
+use crate::paste;
+use crate::portable::format_bytes;
+use crate::ui::{MurmurApp, hairline, subtle_surface};
+use chrono::{Local, TimeZone};
+use rust_glass::context::{Cursor, Sense};
+use rust_glass::prelude::*;
+use std::sync::Arc;
+
+const PREVIEW_CHAR_LIMIT: usize = 210;
+
+pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
+    let snap = app.core.ui_snapshot();
+    let (retention, save_history) = {
+        let s = app.core.settings.lock();
+        (s.retention, s.save_history)
+    };
+
+    if !save_history {
+        subtle_surface(ui, vec2(14.0, 9.0), |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.caption(
+                    "History saving is turned off in Settings — new dictations are not stored locally.",
+                );
+                ui.spacer();
+                if ui.add(Button::new("Enable").clear().small()).clicked() {
+                    app.core.settings.lock().save_history = true;
+                    app.core.save_settings();
+                    ui.ctx.toast(Some(Icon::Check), "History saving enabled");
+                }
+            });
+        });
+    }
+
+    // 1. Live active dictation strip (appears organically ONLY while recording or transcribing!)
+    if snap.stage != CoordinatorStage::Idle {
+        subtle_surface(ui, vec2(14.0, 10.0), |ui| {
+            ui.spacing = 6.0;
+            ui.horizontal_centered(|ui| {
+                let (dot_col, state_label) = match snap.stage {
+                    CoordinatorStage::Recording => (
+                        Color::hex(0xFF5A5F),
+                        format!("Listening · {:.1}s", snap.elapsed_ms as f32 / 1000.0),
+                    ),
+                    CoordinatorStage::Transcribing => {
+                        (Color::hex(0xF59E0B), "Finalizing transcript...".to_string())
+                    }
+                    CoordinatorStage::Pasting => {
+                        (Color::hex(0x34D399), "Delivering...".to_string())
+                    }
+                    CoordinatorStage::Idle => unreachable!(),
+                };
+                let dr = ui.allocate_fixed(vec2(8.0, 8.0));
+                ui.painter().fill(dr, Corner::Capsule, dot_col);
+                ui.styled_text(
+                    &state_label,
+                    TextStyle::new(12.0).weight(Weight::Semibold),
+                    dot_col,
+                );
+                ui.spacer();
+                if snap.stage == CoordinatorStage::Recording {
+                    if ui
+                        .add(Button::new("Stop & Keep").prominent().small())
+                        .clicked()
+                    {
+                        app.core.toggle_manual_recording();
+                    }
+                    if ui.add(Button::new("Discard").clear().small()).clicked() {
+                        app.core.cancel_active("Discarded");
+                    }
+                }
+            });
+
+            let live = format!(
+                "{}{}",
+                snap.live_committed,
+                if snap.live_committed.is_empty() || snap.live_tentative.is_empty() {
+                    snap.live_tentative.clone()
+                } else {
+                    format!(" {}", snap.live_tentative)
+                }
+            );
+            if !live.trim().is_empty() {
+                ui.styled_text(live.trim(), TextStyle::new(13.5), ui.surface.text_color());
+            } else if snap.stage == CoordinatorStage::Recording {
+                ui.caption("Speak naturally — words stream live into your focused textbox.");
+            }
+        });
+    }
+
+    // 2. Borderless compact utility bar (Search + All/Starred + Quiet stats + Clean up)
+    ui.horizontal_centered(|ui| {
+        ui.spacing = 10.0;
+        let search_w = (ui.available_width() - 340.0).clamp(180.0, 420.0);
+        let search_resp = ui.add(
+            TextEdit::new(&mut app.history_search)
+                .search()
+                .hint("Search transcripts...")
+                .width(search_w),
+        );
+        let filter_resp = ui.add(
+            Segmented::new(&mut app.history_filter, &["All", "Starred"]).width(140.0),
+        );
+        if search_resp.changed() || filter_resp.changed() {
+            app.refresh_history();
+        }
+        ui.spacer();
+
+        let total_bytes = app.storage_stats.recordings_bytes + app.storage_stats.db_bytes;
+        ui.styled_text(
+            &format!(
+                "{} · {}",
+                app.storage_stats.total_entries,
+                format_bytes(total_bytes)
+            ),
+            TextStyle::new(11.5).weight(Weight::Medium),
+            ui.surface.secondary_color().fade(0.75),
+        );
+
+        let cleanup_resp = ui.add(Button::new("Clean up").clear().small());
+        if cleanup_resp.hovered {
+            tooltip(
+                ui.ctx,
+                cleanup_resp.id,
+                cleanup_resp.rect,
+                &format!(
+                    "Applies retention ({}) — removes expired unstarred items & compacts storage",
+                    retention.describe()
+                ),
+            );
+        }
+        if cleanup_resp.clicked() {
+            match app.core.history.prune_and_vacuum(retention) {
+                Ok(n) => {
+                    app.refresh_history();
+                    ui.ctx.toast(
+                        Some(Icon::Check),
+                        format!("Cleaned up ({n} expired unstarred removed)"),
+                    );
+                }
+                Err(e) => ui.ctx.toast(Some(Icon::Warning), format!("Clean up error: {e}")),
+            }
+        }
+    });
+
+    hairline(ui);
+
+    // 3. Quiet empty state
+    if app.history_items.is_empty() {
+        ui.space(36.0);
+        let hotkey = app.core.settings.lock().hotkey.clone();
+        ui.styled_text(
+            if app.history_search.trim().is_empty() {
+                "No recordings yet"
+            } else {
+                "No matching transcripts"
+            },
+            TextStyle::new(14.5).weight(Weight::Medium),
+            ui.surface.text_color().fade(0.78),
+        );
+        ui.caption(&format!(
+            "Press {hotkey} anywhere to dictate live — transcripts appear here as cards automatically."
+        ));
+        return;
+    }
+
+    // 4. Balanced 2-Column Masonry Bento Card Grid!
+    // Distribute entries dynamically by estimated card height so both columns stay visually balanced.
+    let playing_id = app.core.sound.playing_history_id();
+    let entries = app.history_items.clone();
+    let dark = ui.ctx.theme.dark;
+
+    let mut left_col: Vec<HistoryEntry> = Vec::new();
+    let mut right_col: Vec<HistoryEntry> = Vec::new();
+    let mut left_weight = 0usize;
+    let mut right_weight = 0usize;
+
+    for entry in entries {
+        let is_exp = app.expanded_history_ids.contains(&entry.id);
+        let chars = entry.text.chars().count();
+        let shown_chars = if is_exp {
+            chars
+        } else {
+            chars.min(PREVIEW_CHAR_LIMIT)
+        };
+        let weight = 85 + (shown_chars / 48) * 20;
+        if left_weight <= right_weight {
+            left_weight += weight;
+            left_col.push(entry);
+        } else {
+            right_weight += weight;
+            right_col.push(entry);
+        }
+    }
+
+    let mut need_refresh = false;
+    let mut toggle_expand_ids: Vec<i64> = Vec::new();
+
+    ui.grid(2, 12.0, |ui, col| {
+        ui.spacing = 12.0;
+        let list = if col == 0 { &left_col } else { &right_col };
+        for entry in list {
+            let is_expanded = app.expanded_history_ids.contains(&entry.id);
+            let outcome = draw_bento_card(app, ui, entry, playing_id, is_expanded, dark);
+            if outcome.refresh {
+                need_refresh = true;
+            }
+            if outcome.toggle_expand {
+                toggle_expand_ids.push(entry.id);
+            }
+        }
+    });
+
+    for id in toggle_expand_ids {
+        if !app.expanded_history_ids.remove(&id) {
+            app.expanded_history_ids.insert(id);
+        }
+    }
+
+    if need_refresh {
+        app.refresh_history();
+    }
+}
+
+struct CardOutcome {
+    refresh: bool,
+    toggle_expand: bool,
+}
+
+fn draw_bento_card(
+    app: &MurmurApp,
+    ui: &mut Ui,
+    entry: &HistoryEntry,
+    playing_id: Option<i64>,
+    is_expanded: bool,
+    dark: bool,
+) -> CardOutcome {
+    let mut outcome = CardOutcome {
+        refresh: false,
+        toggle_expand: false,
+    };
+
+    let card_id = ui.make_id(("hist-card", entry.id));
+    let w = ui.available_width();
+    let prev_h = ui
+        .ctx
+        .try_get::<f32>(card_id.with("h"))
+        .unwrap_or(112.0)
+        .max(76.0);
+    let card_rect = Rect::from_min_size(
+        vec2(
+            ui.cursor.x,
+            ui.cursor.y + if ui.used().height() > 0.0 { ui.spacing } else { 0.0 },
+        ),
+        vec2(w, prev_h),
+    );
+    let pointer_in = ui
+        .ctx
+        .input
+        .pointer
+        .map(|pt| card_rect.contains(pt))
+        .unwrap_or(false);
+    let is_playing = playing_id == Some(entry.id);
+    let hover_t = ui
+        .ctx
+        .animate_bool(card_id.with("hov"), pointer_in, Tuning::SNAP);
+    let accent = ui.ctx.theme.accent;
+
+    // Subtle elevated glass-tinted bento tile surface
+    {
+        let mut p = ui.painter();
+        let fill = if is_playing {
+            accent.alpha(if dark { 0.11 } else { 0.09 })
+        } else if dark {
+            Color::WHITE.alpha(0.036 + 0.024 * hover_t)
+        } else {
+            Color::BLACK.alpha(0.028 + 0.020 * hover_t)
+        };
+        let border = if is_playing {
+            accent.alpha(0.46)
+        } else if entry.starred {
+            Color::hex(0xFBBF24).alpha(0.24 + 0.16 * hover_t)
+        } else if dark {
+            Color::WHITE.alpha(0.075 + 0.065 * hover_t)
+        } else {
+            Color::BLACK.alpha(0.070 + 0.055 * hover_t)
+        };
+        p.fill(card_rect, 14.0, fill);
+        p.stroke(card_rect, 14.0, 1.0, border);
+    }
+
+    let (_, used_rect) = ui.scope_id(card_id.with("body"), |ui| {
+        ui.padded(vec2(14.0, 12.0), |ui| {
+            ui.spacing = 8.0;
+
+            // TOP ROW: Language pill + Short model badge + Timestamp
+            ui.horizontal_centered(|ui| {
+                ui.spacing = 7.0;
+                draw_lang_pill(ui, &entry.language, dark);
+                ui.styled_text(
+                    &short_model_name(&entry.model_id),
+                    TextStyle::new(11.0).weight(Weight::Medium),
+                    ui.surface.secondary_color().fade(0.74),
+                );
+                ui.spacer();
+                ui.styled_text(
+                    &format_compact_timestamp(entry.timestamp),
+                    TextStyle::new(10.8),
+                    ui.surface.secondary_color().fade(0.58),
+                );
+            });
+
+            // BODY: Readable ~400 px measure with automatic RTL alignment & clean excerpt expand!
+            let total_chars = entry.text.chars().count();
+            let is_long = total_chars > PREVIEW_CHAR_LIMIT + 24;
+            let shown_text: String = if is_long && !is_expanded {
+                let mut cut: String = entry.text.chars().take(PREVIEW_CHAR_LIMIT).collect();
+                if let Some(last_sp) = cut.rfind(char::is_whitespace)
+                    && last_sp > PREVIEW_CHAR_LIMIT / 2 {
+                        cut.truncate(last_sp);
+                    }
+                cut.push('…');
+                cut
+            } else {
+                entry.text.clone()
+            };
+
+            let rtl = is_rtl_text(&entry.language, &entry.text);
+            let text_w = ui.available_width().max(120.0);
+            let mut body_style = TextStyle::new(13.2)
+                .weight(Weight::Regular)
+                .wrap(text_w);
+            if rtl {
+                body_style = body_style.align(TextAlign::Right);
+            }
+            ui.styled_text(&shown_text, body_style, ui.surface.text_color().fade(0.95));
+
+            if is_long {
+                ui.horizontal_centered(|ui| {
+                    let toggle_lbl = if is_expanded {
+                        "Show less"
+                    } else {
+                        "Show full transcript"
+                    };
+                    if micro_action(
+                        ui,
+                        card_id.with("exp"),
+                        toggle_lbl,
+                        None,
+                        0.72 + 0.28 * hover_t,
+                        false,
+                    ) {
+                        outcome.toggle_expand = true;
+                    }
+                    ui.spacer();
+                });
+            }
+
+            hairline(ui);
+
+            // FOOTER: Compact duration/latency + tactile action buttons
+            ui.horizontal_centered(|ui| {
+                ui.spacing = 4.0;
+                let dur_s = entry.duration_ms as f32 / 1000.0;
+                let stats_txt = if entry.audio_bytes > 0 {
+                    format!("{dur_s:.1}s · {} ms", entry.latency_ms)
+                } else {
+                    format!("{dur_s:.1}s · text")
+                };
+                ui.styled_text(
+                    &stats_txt,
+                    TextStyle::new(10.8),
+                    ui.surface.secondary_color().fade(0.60),
+                );
+
+                ui.spacer();
+
+                let action_alpha = if is_playing {
+                    1.0
+                } else {
+                    0.46 + 0.54 * hover_t
+                };
+
+                if micro_action(ui, card_id.with("cp"), "Copy", None, action_alpha, false)
+                    && paste::copy_to_clipboard(&entry.text).is_ok() {
+                        ui.ctx.toast(Some(Icon::Check), "Copied");
+                    }
+
+                if let Some(ref fname) = entry.audio_file {
+                    let play_lbl = if is_playing { "Stop" } else { "Play" };
+                    let play_ico = if is_playing { Icon::Pause } else { Icon::Play };
+                    if micro_action(
+                        ui,
+                        card_id.with("pl"),
+                        play_lbl,
+                        Some(play_ico),
+                        if is_playing { 1.0 } else { action_alpha },
+                        is_playing,
+                    ) {
+                        if is_playing {
+                            app.core.sound.stop_playback();
+                        } else {
+                            let path = app.core.history.audio_path(fname);
+                            let core = Arc::clone(&app.core);
+                            app.core.sound.play_history_file(
+                                entry.id,
+                                &path,
+                                Arc::new(move || core.wake_ui()),
+                            );
+                        }
+                    }
+
+                    if micro_action(ui, card_id.with("re"), "Re-run", None, action_alpha, false) {
+                        app.core.retranscribe_entry(entry.clone());
+                    }
+                }
+
+                let star_alpha = if entry.starred { 1.0 } else { action_alpha };
+                if micro_icon_action(
+                    ui,
+                    card_id.with("st"),
+                    Icon::Star,
+                    star_alpha,
+                    if entry.starred {
+                        Some(Color::hex(0xFBBF24))
+                    } else {
+                        None
+                    },
+                )
+                    && app.core.history.toggle_star(entry.id).is_ok() {
+                        outcome.refresh = true;
+                    }
+
+                if micro_icon_action(
+                    ui,
+                    card_id.with("dl"),
+                    Icon::Trash,
+                    action_alpha * 0.85,
+                    None,
+                ) {
+                    if is_playing {
+                        app.core.sound.stop_playback();
+                    }
+                    if app.core.history.delete(entry.id).is_ok() {
+                        outcome.refresh = true;
+                        ui.ctx.toast(Some(Icon::Trash), "Deleted");
+                    }
+                }
+            });
+        });
+    });
+
+    if (used_rect.height() - prev_h).abs() > 0.5 {
+        ui.ctx.set(card_id.with("h"), used_rect.height());
+        ui.ctx.request_relayout();
+    }
+
+    outcome
+}
+
+fn draw_lang_pill(ui: &mut Ui, lang: &str, dark: bool) {
+    let code = lang.to_uppercase();
+    let style = TextStyle::new(10.0).weight(Weight::Semibold);
+    let layout = ui.layout_text(&code, &style);
+    let rect = ui.allocate_fixed(vec2((layout.size.x + 12.0).max(26.0), 18.0));
+    let tint = match lang {
+        "ar" | "fa" | "he" | "ur" => Color::hex(0x34D399),
+        "fr" | "de" | "es" | "it" | "pt" => Color::hex(0x818CF8),
+        "ja" | "zh" | "ko" => Color::hex(0xF472B6),
+        _ => ui.ctx.theme.accent,
+    };
+    let mut p = ui.painter();
+    p.fill(rect, Corner::Capsule, tint.alpha(if dark { 0.18 } else { 0.15 }));
+    p.stroke(rect, Corner::Capsule, 0.8, tint.alpha(0.32));
+    p.text_centered(rect, &layout, tint, 1.0);
+}
+
+fn is_rtl_text(lang: &str, text: &str) -> bool {
+    if matches!(lang, "ar" | "he" | "fa" | "ur") {
+        return true;
+    }
+    text.chars()
+        .find(|c| c.is_alphabetic())
+        .map(|c| matches!(c as u32, 0x0590..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF))
+        .unwrap_or(false)
+}
+
+fn micro_action(
+    ui: &mut Ui,
+    id: Id,
+    label: &str,
+    icon: Option<Icon>,
+    alpha: f32,
+    highlighted: bool,
+) -> bool {
+    let style = TextStyle::new(11.2).weight(Weight::Medium);
+    let layout = ui.layout_text(label, &style);
+    let extra_w = if icon.is_some() { 14.0 } else { 0.0 };
+    let rect = ui.allocate_fixed(vec2(layout.size.x + extra_w + 12.0, 22.0));
+    let r = ui.interact(id, rect, Sense::Click);
+    if r.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+    let hov = ui.ctx.animate_bool(id.with("h"), r.hovered, Tuning::SNAP);
+    let dark = ui.ctx.theme.dark;
+    let accent = ui.ctx.theme.accent;
+    let col = if highlighted {
+        accent
+    } else {
+        ui.surface
+            .secondary_color()
+            .lerp(ui.surface.text_color(), hov)
+            .fade(alpha.max(hov))
+    };
+    let mut p = ui.painter();
+    if hov > 0.01 || highlighted {
+        let fill = if highlighted {
+            accent.alpha(0.18)
+        } else if dark {
+            Color::WHITE.alpha(0.08 * hov)
+        } else {
+            Color::BLACK.alpha(0.06 * hov)
+        };
+        p.fill(rect, Corner::Capsule, fill);
+    }
+    let cy = rect.center().y;
+    let mut tx = rect.min.x + 6.0;
+    if let Some(ic) = icon {
+        p.icon(vec2(tx + 5.0, cy), 11.0, ic, col);
+        tx += 14.0;
+    }
+    p.text_centered(
+        Rect::from_min_size(vec2(tx, cy - layout.size.y * 0.5), layout.size),
+        &layout,
+        col,
+        1.0,
+    );
+    r.clicked
+}
+
+fn micro_icon_action(
+    ui: &mut Ui,
+    id: Id,
+    icon: Icon,
+    alpha: f32,
+    override_col: Option<Color>,
+) -> bool {
+    let rect = ui.allocate_fixed(vec2(22.0, 22.0));
+    let r = ui.interact(id, rect, Sense::Click);
+    if r.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+    let hov = ui.ctx.animate_bool(id.with("h"), r.hovered, Tuning::SNAP);
+    let dark = ui.ctx.theme.dark;
+    let col = override_col.unwrap_or_else(|| {
+        ui.surface
+            .secondary_color()
+            .lerp(ui.surface.text_color(), hov)
+            .fade(alpha.max(hov))
+    });
+    let mut p = ui.painter();
+    if hov > 0.01 {
+        p.fill(
+            rect,
+            Corner::Capsule,
+            if dark {
+                Color::WHITE.alpha(0.08 * hov)
+            } else {
+                Color::BLACK.alpha(0.06 * hov)
+            },
+        );
+    }
+    p.icon(rect.center(), 12.0, icon, col);
+    r.clicked
+}
+
+fn format_compact_timestamp(ts: i64) -> String {
+    let Some(dt) = Local.timestamp_opt(ts, 0).single() else {
+        return String::new();
+    };
+    let now = Local::now();
+    if dt.date_naive() == now.date_naive() {
+        dt.format("Today %H:%M").to_string()
+    } else if dt.date_naive() + chrono::Duration::days(1) == now.date_naive() {
+        dt.format("Yesterday %H:%M").to_string()
+    } else {
+        dt.format("%b %d · %H:%M").to_string()
+    }
+}

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Architecture & Linux/macOS Porting Guide
+    url: https://github.com/anonyplus/Murmur/blob/main/ARCHITECTURE.md
+    about: Read the module map and cross-platform porting blueprint before starting a large PR.
+  - name: Contributing Guide
+    url: https://github.com/anonyplus/Murmur/blob/main/CONTRIBUTING.md
+    about: Local build commands, test checklist, and good-first-issue ideas.

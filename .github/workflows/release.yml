@@ -1,0 +1,161 @@
+name: Release (Portable ZIP + Windows Installer + WinGet Manifests)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build Windows x64 Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart("v")
+          Write-Output "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Output "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Building Murmur release $tag (version $ver)"
+
+      - name: Set up Visual Studio MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Ninja is on PATH
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vs = (& $vswhere -latest -products * -property installationPath).Trim()
+            $ninjaDir = Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+            if (Test-Path $ninjaDir) {
+              Add-Content -Path $env:GITHUB_PATH -Value $ninjaDir
+            }
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "CMAKE_GENERATOR=Ninja"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests before packaging
+        run: cargo test --release
+
+      - name: Build Portable bundle and clean Portable ZIP
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\build-portable.ps1 `
+            -OutDir ".\dist\Murmur-Portable" `
+            -ZipPath ".\dist\Murmur-$tag-windows-x64-portable.zip"
+
+      - name: Build Inno Setup Windows installer (.exe)
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            foreach ($p in @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $p) { $iscc = $p; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=$ver" "/DBundleDir=..\dist\Murmur-Portable" "installer\Murmur.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Generate SHA-256 checksums and WinGet 1.9.0 manifests
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $zip = ".\dist\Murmur-$tag-windows-x64-portable.zip"
+          $exe = ".\dist\Murmur-$tag-windows-x64-setup.exe"
+
+          $zipSha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToUpperInvariant()
+          $exeSha = (Get-FileHash $exe -Algorithm SHA256).Hash.ToUpperInvariant()
+
+          $sums = @(
+            "$exeSha  Murmur-$tag-windows-x64-setup.exe",
+            "$zipSha  Murmur-$tag-windows-x64-portable.zip"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText((Resolve-Path ".\dist").Path + "\SHA256SUMS.txt", $sums + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\generate-winget-manifests.ps1 `
+            -Version $ver `
+            -Repo "${{ github.repository }}" `
+            -InstallerExeSha256 $exeSha `
+            -OutDir ".\dist\winget"
+
+          Compress-Archive -Path ".\dist\winget\*" -DestinationPath ".\dist\Murmur-$tag-winget-manifests.zip" -CompressionLevel Optimal
+
+          Write-Host "Release artifacts ready:"
+          Get-ChildItem ".\dist" -File | Select-Object Name, Length
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $notes = @(
+            "## Murmur $tag",
+            "",
+            "Pure-Rust, 100% local Windows Liquid Glass dictation studio with live textbox streaming, a real-time refractive Siri pill, and 7 modular offline speech engine families.",
+            "",
+            "### Downloads",
+            "- **Windows Installer (``Murmur-$tag-windows-x64-setup.exe``)** — Standard installer (user or machine scope). Stores your settings, models, and history safely in ``%LOCALAPPDATA%\Murmur\Data`` across upgrades.",
+            "- **Portable Bundle (``Murmur-$tag-windows-x64-portable.zip``)** — Zero-install archive with ``portable.mode``. Extract anywhere (including USB drives); all state stays inside ``.\Data\``.",
+            "- **WinGet Manifests (``Murmur-$tag-winget-manifests.zip``)** — Ready-to-install / ready-to-submit Microsoft WinGet 1.9.0 package manifests (``anonyplus.Murmur``).",
+            "- **Checksums (``SHA256SUMS.txt``)** — SHA-256 hashes for all release binaries.",
+            "",
+            "### Verify Integrity",
+            '```powershell',
+            "Get-FileHash .\Murmur-$tag-windows-x64-setup.exe -Algorithm SHA256",
+            "Get-FileHash .\Murmur-$tag-windows-x64-portable.zip -Algorithm SHA256",
+            '```'
+          ) -join "`n"
+          $notesFile = ".\dist\release-notes.md"
+          [System.IO.File]::WriteAllText($notesFile, $notes, (New-Object System.Text.UTF8Encoding($false)))
+
+          $assets = @(
+            ".\dist\Murmur-$tag-windows-x64-setup.exe",
+            ".\dist\Murmur-$tag-windows-x64-portable.zip",
+            ".\dist\Murmur-$tag-winget-manifests.zip",
+            ".\dist\SHA256SUMS.txt"
+          )
+
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit $tag --title "Murmur $tag" --notes-file $notesFile
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title "Murmur $tag" --notes-file $notesFile
+          }

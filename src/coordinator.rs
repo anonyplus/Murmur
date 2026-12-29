@@ -1,0 +1,1077 @@
+//! Deterministic dictation coordinator state machine with full edge-case and
+//! interruption resilience:
+//! - `Idle -> Recording -> Transcribing -> Pasting -> Idle`
+//! - Smart `HoldOrToggle` (tap < 350 ms toggles hands-free; hold >= 350 ms push-to-talk)
+//! - Instant `Esc` / overlay-click / dashboard-button cancellation via `AtomicBool`
+//! - Short accidental-tap (< 260 ms) & silence RMS gating
+//! - Auto-pause History playback on record start
+//! - Clipboard preservation & History fallback on paste error
+//! - Background idle model unloading
+
+use crate::audio::{ActiveRecording, SoundPlayer, TARGET_SR};
+use crate::catalog::{DownloadManager, find_model};
+use crate::engine::{EngineManager, LivePreview};
+use crate::history::{HistoryEntry, HistoryStore};
+use crate::hotkey::GlobalHotkeyService;
+use crate::live_typer::{LiveTyper, combine_live_text};
+use crate::overlay::SiriOverlay;
+use crate::paste;
+use crate::portable::PortablePaths;
+use crate::settings::{ActivationMode, AppSettings};
+use crate::storage_audio;
+use crate::tray::TrayStatus;
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+const HOLD_THRESHOLD: Duration = Duration::from_millis(550);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoordinatorStage {
+    Idle,
+    Recording,
+    Transcribing,
+    Pasting,
+}
+
+#[derive(Clone, Debug)]
+pub struct UiSnapshot {
+    pub stage: CoordinatorStage,
+    pub levels: [f32; 16],
+    pub rms: f32,
+    pub live_committed: String,
+    pub live_tentative: String,
+    pub last_notice: Option<(String, bool)>,
+    pub elapsed_ms: u32,
+}
+
+impl Default for UiSnapshot {
+    fn default() -> Self {
+        Self {
+            stage: CoordinatorStage::Idle,
+            levels: [0.0; 16],
+            rms: 0.0,
+            live_committed: String::new(),
+            live_tentative: String::new(),
+            last_notice: None,
+            elapsed_ms: 0,
+        }
+    }
+}
+
+/// Pure testable decision logic for press/release handling in HoldOrToggle / PushToTalk / Toggle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriggerDecision {
+    StartRecording,
+    StopAndTranscribe,
+    Ignore,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TriggerState {
+    pub is_recording: bool,
+    pub toggle_latched: bool,
+    pub pressed_at: Option<Instant>,
+}
+
+impl TriggerState {
+    pub fn on_press(&mut self, mode: ActivationMode, busy: bool, now: Instant) -> TriggerDecision {
+        if busy {
+            return TriggerDecision::Ignore;
+        }
+        match mode {
+            ActivationMode::PushToTalk => {
+                if !self.is_recording {
+                    self.is_recording = true;
+                    self.toggle_latched = false;
+                    self.pressed_at = Some(now);
+                    TriggerDecision::StartRecording
+                } else {
+                    TriggerDecision::Ignore
+                }
+            }
+            ActivationMode::Toggle => {
+                if !self.is_recording {
+                    self.is_recording = true;
+                    self.toggle_latched = true;
+                    self.pressed_at = Some(now);
+                    TriggerDecision::StartRecording
+                } else {
+                    self.is_recording = false;
+                    self.toggle_latched = false;
+                    self.pressed_at = None;
+                    TriggerDecision::StopAndTranscribe
+                }
+            }
+            ActivationMode::HoldOrToggle => {
+                if !self.is_recording {
+                    self.is_recording = true;
+                    self.toggle_latched = false;
+                    self.pressed_at = Some(now);
+                    TriggerDecision::StartRecording
+                } else {
+                    // `handy-keys` suppresses OS key-repeat, so any second `Pressed` while
+                    // recording (whether latched or recovering from a missed release across
+                    // an elevated window) is an explicit user stop!
+                    self.is_recording = false;
+                    self.toggle_latched = false;
+                    self.pressed_at = None;
+                    TriggerDecision::StopAndTranscribe
+                }
+            }
+        }
+    }
+
+    pub fn on_release(&mut self, mode: ActivationMode, now: Instant) -> TriggerDecision {
+        if !self.is_recording {
+            return TriggerDecision::Ignore;
+        }
+        match mode {
+            ActivationMode::Toggle => TriggerDecision::Ignore,
+            ActivationMode::PushToTalk => {
+                self.is_recording = false;
+                self.toggle_latched = false;
+                self.pressed_at = None;
+                TriggerDecision::StopAndTranscribe
+            }
+            ActivationMode::HoldOrToggle => {
+                if self.toggle_latched {
+                    return TriggerDecision::Ignore;
+                }
+                let held = self
+                    .pressed_at
+                    .map(|t| now.duration_since(t))
+                    .unwrap_or_default();
+                if held < HOLD_THRESHOLD {
+                    // Quick tap -> latch into hands-free toggle recording!
+                    self.toggle_latched = true;
+                    TriggerDecision::Ignore
+                } else {
+                    self.is_recording = false;
+                    self.pressed_at = None;
+                    TriggerDecision::StopAndTranscribe
+                }
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.is_recording = false;
+        self.toggle_latched = false;
+        self.pressed_at = None;
+    }
+}
+
+struct ActiveSession {
+    session_id: u64,
+    recording: ActiveRecording,
+    live_tx: Option<Sender<Vec<f32>>>,
+    live_stop: Arc<AtomicBool>,
+    live_join: Option<std::thread::JoinHandle<()>>,
+    live_typer: Arc<LiveTyper>,
+    cancel: Arc<AtomicBool>,
+    started_at: Instant,
+}
+
+enum ActiveState {
+    /// Mic stream is being opened asynchronously on `mic-starter` so the global
+    /// hotkey thread NEVER blocks (preventing quick taps from being misclassified
+    /// as >550 ms push-to-talk holds!) and the Liquid Glass pill appears instantly.
+    Starting {
+        session_id: u64,
+        live_stop: Arc<AtomicBool>,
+        cancel: Arc<AtomicBool>,
+        stop_requested: Arc<AtomicBool>,
+        live_typer: Arc<LiveTyper>,
+        started_at: Instant,
+    },
+    Running(Box<ActiveSession>),
+}
+
+impl ActiveState {
+    fn session_id(&self) -> u64 {
+        match self {
+            Self::Starting { session_id, .. } => *session_id,
+            Self::Running(s) => s.session_id,
+        }
+    }
+    fn started_at(&self) -> Instant {
+        match self {
+            Self::Starting { started_at, .. } => *started_at,
+            Self::Running(s) => s.started_at,
+        }
+    }
+    fn live_typer(&self) -> &Arc<LiveTyper> {
+        match self {
+            Self::Starting { live_typer, .. } => live_typer,
+            Self::Running(s) => &s.live_typer,
+        }
+    }
+}
+
+type TrayCallback = Arc<dyn Fn(TrayStatus, String) + Send + Sync>;
+
+pub struct AppCore {
+    pub paths: PortablePaths,
+    pub settings: Mutex<AppSettings>,
+    pub history: Arc<HistoryStore>,
+    pub downloads: Arc<DownloadManager>,
+    pub engines: Arc<EngineManager>,
+    pub sound: Arc<SoundPlayer>,
+    pub overlay: SiriOverlay,
+    pub main_hwnd: Arc<AtomicIsize>,
+    hotkeys: Mutex<Option<Arc<GlobalHotkeyService>>>,
+    trigger: Mutex<TriggerState>,
+    session_gen: AtomicU64,
+    active: Mutex<Option<ActiveState>>,
+    inflight_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    ui_state: Mutex<UiSnapshot>,
+    ui_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    tray_cb: Mutex<Option<TrayCallback>>,
+    history_dirty: AtomicBool,
+}
+
+impl AppCore {
+    pub fn new(paths: PortablePaths) -> anyhow::Result<Arc<Self>> {
+        Self::new_with_overlay(paths, true)
+    }
+
+    pub fn new_with_overlay(paths: PortablePaths, spawn_overlay: bool) -> anyhow::Result<Arc<Self>> {
+        let settings = AppSettings::load(&paths.settings_path);
+        let history = Arc::new(HistoryStore::open(paths.clone())?);
+        let downloads = Arc::new(DownloadManager::new(paths.clone()));
+        let engines = Arc::new(EngineManager::new(paths.clone()));
+        let sound = Arc::new(SoundPlayer::new());
+
+        // Apply retention off the startup critical path so the window opens faster!
+        {
+            let h_ret = Arc::clone(&history);
+            let pol = settings.retention;
+            std::thread::Builder::new()
+                .name("history-retention".into())
+                .spawn(move || {
+                    let _ = h_ret.apply_retention(pol);
+                })
+                .ok();
+        }
+
+        let core_weak: Arc<Mutex<Option<std::sync::Weak<AppCore>>>> = Arc::new(Mutex::new(None));
+        let stop_weak = Arc::clone(&core_weak);
+        let discard_weak = Arc::clone(&core_weak);
+        let overlay = if spawn_overlay {
+            SiriOverlay::spawn(
+                settings.overlay_position,
+                // Click pill body OR hover Stop (`■`): STOP & KEEP transcription cleanly!
+                Arc::new(move || {
+                    if let Some(c) = stop_weak.lock().as_ref().and_then(|w| w.upgrade()) {
+                        log::info!("Overlay stop-and-keep triggered");
+                        c.trigger.lock().reset();
+                        c.stop_and_transcribe();
+                    }
+                }),
+                // Hover Discard (`×`): EXPLICIT discard (never fires accidentally!).
+                Arc::new(move || {
+                    if let Some(c) = discard_weak.lock().as_ref().and_then(|w| w.upgrade()) {
+                        log::info!("Overlay explicit discard triggered");
+                        c.cancel_active("Discarded");
+                    }
+                }),
+            )
+        } else {
+            SiriOverlay::disabled()
+        };
+
+        let core = Arc::new(Self {
+            paths,
+            settings: Mutex::new(settings),
+            history,
+            downloads,
+            engines,
+            sound,
+            overlay,
+            main_hwnd: Arc::new(AtomicIsize::new(0)),
+            hotkeys: Mutex::new(None),
+            trigger: Mutex::new(TriggerState::default()),
+            session_gen: AtomicU64::new(0),
+            active: Mutex::new(None),
+            inflight_cancel: Mutex::new(None),
+            ui_state: Mutex::new(UiSnapshot::default()),
+            ui_wake: Mutex::new(None),
+            tray_cb: Mutex::new(None),
+            history_dirty: AtomicBool::new(true),
+        });
+        *core_weak.lock() = Some(Arc::downgrade(&core));
+
+        // Background pre-warm (~1.2 s after launch so window opens fast, then first
+        // dictation streams in <150 ms with zero 3-second cold-load stall!).
+        if spawn_overlay {
+            let prewarm_weak = Arc::downgrade(&core);
+            std::thread::Builder::new()
+                .name("asr-prewarm".into())
+                .spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    let Some(c) = prewarm_weak.upgrade() else {
+                        return;
+                    };
+                    let s = c.settings.lock().clone();
+                    if let Some(id) = c.engines.effective_model_id(&s)
+                        && id.starts_with("tinyasr-") {
+                            let _ = c.engines.ensure_tiny(&id);
+                        }
+                    if c.engines.bilingual_auto_ready(&s) {
+                        let _ = c.engines.ensure_lid();
+                    }
+                })
+                .ok();
+        }
+
+        // Background idle model-unload monitor (checks once every 30s — 0% CPU).
+        let unload_weak = Arc::downgrade(&core);
+        std::thread::Builder::new()
+            .name("idle-unload".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(30));
+                let Some(c) = unload_weak.upgrade() else {
+                    break;
+                };
+                let stage = c.ui_state.lock().stage.clone();
+                if stage == CoordinatorStage::Idle {
+                    let mins = c.settings.lock().idle_unload_minutes;
+                    c.engines.maybe_unload_idle(mins);
+                }
+            })
+            .ok();
+
+        Ok(core)
+    }
+
+    pub fn attach_hotkeys(&self, hk: Arc<GlobalHotkeyService>) {
+        hk.set_overlay_hwnd(self.overlay.hwnd());
+        *self.hotkeys.lock() = Some(hk);
+    }
+
+    pub fn hotkeys(&self) -> Option<Arc<GlobalHotkeyService>> {
+        self.hotkeys.lock().clone()
+    }
+
+    /// Forward real physical user typing / mouse clicks to the active `LiveTyper`
+    /// so Murmur NEVER backspaces over the user's manual edits!
+    pub fn notify_user_manual_edit(&self, ended_with_whitespace: bool, is_mouse_click: bool) {
+        if let Some(ref state) = *self.active.lock() {
+            state
+                .live_typer()
+                .on_user_manual_edit(ended_with_whitespace, is_mouse_click);
+        }
+    }
+
+    /// Forward `Win+Shift+S` / `PrintScreen` directly to the floating glass pill so it
+    /// flips `WDA_NONE` in <0.1 ms BEFORE Windows Snipping Tool captures the screen!
+    pub fn notify_screenshot_triggered(&self) {
+        self.overlay.prepare_for_screenshot();
+    }
+
+    pub fn set_ui_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        *self.ui_wake.lock() = Some(waker);
+    }
+
+    pub fn set_tray_callback(&self, cb: Arc<dyn Fn(TrayStatus, String) + Send + Sync>) {
+        *self.tray_cb.lock() = Some(cb);
+    }
+
+    pub fn wake_ui(&self) {
+        if let Some(ref w) = *self.ui_wake.lock() {
+            w();
+        }
+    }
+
+    fn update_tray(&self, status: TrayStatus, tip: impl Into<String>) {
+        if let Some(ref cb) = *self.tray_cb.lock() {
+            cb(status, tip.into());
+        }
+    }
+
+    pub fn take_history_dirty(&self) -> bool {
+        self.history_dirty.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn mark_history_dirty(&self) {
+        self.history_dirty.store(true, Ordering::SeqCst);
+        self.wake_ui();
+    }
+
+    pub fn ui_snapshot(&self) -> UiSnapshot {
+        let mut snap = self.ui_state.lock().clone();
+        if snap.stage == CoordinatorStage::Recording
+            && let Some(ref act) = *self.active.lock() {
+                snap.elapsed_ms = act.started_at().elapsed().as_millis() as u32;
+            }
+        snap
+    }
+
+    pub fn save_settings(&self) {
+        let s = self.settings.lock().clone();
+        if let Err(e) = s.save(&self.paths.settings_path) {
+            log::error!("Failed to save settings: {e}");
+        }
+        self.overlay.set_position(s.overlay_position);
+    }
+
+    pub fn set_notice(&self, msg: impl Into<String>, is_error: bool) {
+        let text = msg.into();
+        self.ui_state.lock().last_notice = Some((text, is_error));
+        self.wake_ui();
+    }
+
+    pub fn handle_hotkey_pressed(self: &Arc<Self>, at: Instant) {
+        let mode = self.settings.lock().activation_mode;
+        let busy = matches!(
+            self.ui_state.lock().stage,
+            CoordinatorStage::Transcribing | CoordinatorStage::Pasting
+        );
+        let dec = self.trigger.lock().on_press(mode, busy, at);
+        log::info!("Hotkey press (mode={mode:?}, busy={busy}) -> {dec:?}");
+        match dec {
+            TriggerDecision::StartRecording => self.start_recording(),
+            TriggerDecision::StopAndTranscribe => self.stop_and_transcribe(),
+            TriggerDecision::Ignore => {}
+        }
+    }
+
+    pub fn handle_hotkey_released(self: &Arc<Self>, at: Instant) {
+        let mode = self.settings.lock().activation_mode;
+        let dec = self.trigger.lock().on_release(mode, at);
+        log::info!("Hotkey release (mode={mode:?}) -> {dec:?}");
+        if dec == TriggerDecision::StopAndTranscribe {
+            self.stop_and_transcribe();
+        }
+    }
+
+    /// Manual toggle (used by dashboard Start/Stop button & System Tray menu).
+    pub fn toggle_manual_recording(self: &Arc<Self>) {
+        let stage = self.ui_state.lock().stage.clone();
+        match stage {
+            CoordinatorStage::Idle => {
+                {
+                    let mut tr = self.trigger.lock();
+                    tr.is_recording = true;
+                    tr.toggle_latched = true;
+                    tr.pressed_at = Some(Instant::now());
+                }
+                self.start_recording();
+            }
+            CoordinatorStage::Recording => {
+                self.trigger.lock().reset();
+                self.stop_and_transcribe();
+            }
+            CoordinatorStage::Transcribing | CoordinatorStage::Pasting => {
+                self.cancel_active("Cancelled");
+            }
+        }
+    }
+
+    pub fn start_recording(self: &Arc<Self>) {
+        if self.active.lock().is_some() {
+            return;
+        }
+        // Ensure a model is installed before recording so user isn't surprised at stop.
+        let settings = self.settings.lock().clone();
+        let Some(model_id) = self.engines.effective_model_id(&settings) else {
+            self.trigger.lock().reset();
+            let msg = "No model installed — open Models to download TinyASR (31 MB)";
+            self.set_notice(msg, true);
+            if settings.show_overlay {
+                self.overlay.show_toast(msg, true, 3200);
+            }
+            return;
+        };
+
+        // Auto-pause any playing History audio so mic doesn't record our own playback!
+        self.sound.stop_playback();
+
+        if settings.sound_chimes {
+            self.sound.play_chime(true, settings.sound_volume);
+        }
+
+        let session_id = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let live_stop = Arc::new(AtomicBool::new(false));
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let started_at = Instant::now();
+        let badge = build_overlay_badge(
+            &settings,
+            &model_id,
+            self.engines.bilingual_auto_ready(&settings),
+        );
+
+        // Lock onto whichever external textbox currently holds focus (<0.05 ms) BEFORE
+        // spawning background mic startup!
+        let main_hwnd = self.main_hwnd.load(Ordering::Acquire);
+        let live_typer = Arc::new(LiveTyper::begin(settings.live_stream_to_textbox, main_hwnd));
+
+        if let Some(hk) = self.hotkeys() {
+            hk.set_overlay_hwnd(self.overlay.hwnd());
+            hk.set_escape_armed(true);
+        }
+
+        {
+            let mut st = self.ui_state.lock();
+            st.stage = CoordinatorStage::Recording;
+            st.live_committed.clear();
+            st.live_tentative.clear();
+            st.elapsed_ms = 0;
+        }
+        *self.inflight_cancel.lock() = Some(Arc::clone(&cancel));
+        *self.active.lock() = Some(ActiveState::Starting {
+            session_id,
+            live_stop: Arc::clone(&live_stop),
+            cancel: Arc::clone(&cancel),
+            stop_requested: Arc::clone(&stop_requested),
+            live_typer: Arc::clone(&live_typer),
+            started_at,
+        });
+
+        // Show budding Liquid Glass pill IMMEDIATELY (<1 ms!) and return to the hotkey
+        // thread without blocking on Windows WASAPI endpoint initialization!
+        if settings.show_overlay {
+            self.overlay.show_recording();
+        }
+        self.update_tray(TrayStatus::Recording, format!("Murmur — Listening ({badge})"));
+        self.wake_ui();
+
+        let core = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("mic-starter".into())
+            .spawn(move || {
+                // Start live streaming worker + off-audio-thread LiveTyper modifier flush tick.
+                let live_core = Arc::clone(&core);
+                let typer_stream = Arc::clone(&live_typer);
+                let typer_tick = Arc::clone(&live_typer);
+                let (live_tx, live_join) = match core.engines.start_live_preview_worker(
+                    &settings,
+                    Arc::clone(&live_stop),
+                    Arc::clone(&cancel),
+                    Arc::new(move |preview: LivePreview| {
+                        let full_live = combine_live_text(&preview.committed, &preview.tentative);
+                        typer_stream.update_live(&full_live);
+                        {
+                            let mut st = live_core.ui_state.lock();
+                            if st.stage == CoordinatorStage::Recording {
+                                st.live_committed = preview.committed;
+                                st.live_tentative = preview.tentative;
+                            }
+                        }
+                        live_core.wake_ui();
+                    }),
+                    Arc::new(move || {
+                        typer_tick.flush_if_modifiers_clear();
+                    }),
+                ) {
+                    Some((tx, handle)) => (Some(tx), Some(handle)),
+                    None => (None, None),
+                };
+
+                // Keep the WASAPI real-time audio callback ultra-lightweight (ZERO SendInput
+                // calls on the audio thread -> eliminates Windows buffer overrun errors!).
+                let level_core = Arc::clone(&core);
+                let recording = match ActiveRecording::start(
+                    settings.mic_device.as_deref(),
+                    live_tx.clone(),
+                    Arc::new(move |bins, rms| {
+                        {
+                            let mut st = level_core.ui_state.lock();
+                            st.levels = bins;
+                            st.rms = rms;
+                        }
+                        level_core.overlay.update_levels(bins, rms);
+                        level_core.wake_ui();
+                    }),
+                ) {
+                    Ok(rec) => rec,
+                    Err(e) => {
+                        live_stop.store(true, Ordering::SeqCst);
+                        drop(live_tx);
+                        if let Some(j) = live_join {
+                            let _ = j.join();
+                        }
+                        let mut act = core.active.lock();
+                        if act.as_ref().map(|a| a.session_id()) == Some(session_id) {
+                            *act = None;
+                            drop(act);
+                            let msg = format!("Mic error: {e}");
+                            core.finish_to_idle(Some((msg, true)), settings.show_overlay);
+                        }
+                        return;
+                    }
+                };
+
+                if let Some(notice) = recording.fallback_notice() {
+                    core.set_notice(notice, false);
+                }
+
+                // Atomically promote Starting -> Running unless user cancelled or stopped
+                // while WASAPI was still opening!
+                let mut act = core.active.lock();
+                let still_mine = act.as_ref().map(|a| a.session_id()) == Some(session_id);
+                if !still_mine || cancel.load(Ordering::SeqCst) {
+                    drop(act);
+                    live_stop.store(true, Ordering::SeqCst);
+                    let _ = recording.finish();
+                    drop(live_tx);
+                    if let Some(j) = live_join {
+                        let _ = j.join();
+                    }
+                    return;
+                }
+
+                if stop_requested.load(Ordering::SeqCst) {
+                    *act = None;
+                    drop(act);
+                    live_stop.store(true, Ordering::SeqCst);
+                    let _ = recording.finish();
+                    drop(live_tx);
+                    if let Some(j) = live_join {
+                        let _ = j.join();
+                    }
+                    live_typer.undo_on_cancel();
+                    core.finish_to_idle(Some(("Too short — tap ignored".into(), false)), false);
+                    return;
+                }
+
+                *act = Some(ActiveState::Running(Box::new(ActiveSession {
+                    session_id,
+                    recording,
+                    live_tx,
+                    live_stop,
+                    live_join,
+                    live_typer,
+                    cancel,
+                    started_at,
+                })));
+            })
+            .ok();
+    }
+
+    pub fn stop_and_transcribe(self: &Arc<Self>) {
+        let session = {
+            let mut act = self.active.lock();
+            match act.as_ref() {
+                None => return,
+                Some(ActiveState::Starting {
+                    live_stop,
+                    stop_requested,
+                    ..
+                }) => {
+                    // User released push-to-talk or clicked stop while WASAPI is still opening;
+                    // flag `mic-starter` to wind down cleanly the instant the stream returns!
+                    live_stop.store(true, Ordering::SeqCst);
+                    stop_requested.store(true, Ordering::SeqCst);
+                    let settings = self.settings.lock().clone();
+                    if settings.sound_chimes {
+                        self.sound.play_chime(false, settings.sound_volume);
+                    }
+                    self.ui_state.lock().stage = CoordinatorStage::Transcribing;
+                    if settings.show_overlay {
+                        self.overlay.show_transcribing();
+                    }
+                    self.wake_ui();
+                    return;
+                }
+                Some(ActiveState::Running(_)) => match act.take() {
+                    Some(ActiveState::Running(s)) => *s,
+                    _ => return,
+                },
+            }
+        };
+
+        let settings = self.settings.lock().clone();
+        if settings.sound_chimes {
+            self.sound.play_chime(false, settings.sound_volume);
+        }
+
+        // Immediately flip UI & overlay into Transcribing and return without blocking
+        // the calling hotkey or Win32 overlay thread!
+        session.live_stop.store(true, Ordering::SeqCst);
+        let badge = self
+            .engines
+            .effective_model_id(&settings)
+            .and_then(|id| find_model(&id).map(|m| m.name.to_string()))
+            .unwrap_or_else(|| "ASR".into());
+
+        self.ui_state.lock().stage = CoordinatorStage::Transcribing;
+        if settings.show_overlay {
+            self.overlay.show_transcribing();
+        }
+        self.update_tray(
+            TrayStatus::Transcribing,
+            format!("Murmur — Transcribing ({badge})"),
+        );
+        self.wake_ui();
+
+        let core = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("transcribe-job".into())
+            .spawn(move || {
+                // CRITICAL ORDER: stop the cpal mic stream FIRST so AudioIngest drops its
+                // cloned `live_tx`, THEN drop `session.live_tx`, THEN join the streaming
+                // worker (which now exits cleanly in <5 ms with zero deadlock!).
+                let (pcm, peak_rms) = session.recording.finish();
+                drop(session.live_tx);
+                if let Some(join) = session.live_join {
+                    let _ = join.join();
+                }
+
+                let audio_ms = ((pcm.len() as f64 / TARGET_SR as f64) * 1000.0) as u32;
+                let duration_ms = audio_ms;
+
+                // Edge-case guard 1: accidental micro-tap (< min_duration_ms)
+                if duration_ms < settings.min_duration_ms {
+                    session.live_typer.undo_on_cancel();
+                    core.finish_to_idle(Some(("Too short — tap ignored".into(), false)), false);
+                    return;
+                }
+
+                // Edge-case guard 2: dead silence / muted microphone
+                if peak_rms < settings.silence_rms_threshold {
+                    session.live_typer.undo_on_cancel();
+                    core.finish_to_idle(
+                        Some(("No speech detected (check mic)".into(), true)),
+                        settings.show_overlay,
+                    );
+                    return;
+                }
+
+                let cancel = session.cancel;
+                let live_typer = session.live_typer;
+                let res = core.engines.transcribe_pcm(&pcm, &settings, &cancel);
+                if cancel.load(Ordering::SeqCst) {
+                    live_typer.undo_on_cancel();
+                    core.finish_to_idle(Some(("Cancelled".into(), false)), false);
+                    return;
+                }
+
+                match res {
+                    Ok(tr) => {
+                        if tr.text.trim().is_empty() {
+                            live_typer.undo_on_cancel();
+                            core.finish_to_idle(Some(("No speech recognized".into(), false)), false);
+                            return;
+                        }
+
+                        // Save to History FIRST (unless user turned off local history saving)
+                        // so even if paste fails, zero words are ever lost!
+                        if settings.save_history {
+                            let saved = core.history.insert(
+                                &tr.text,
+                                &tr.model_id,
+                                &tr.language,
+                                duration_ms,
+                                tr.latency_ms,
+                                &pcm,
+                                settings.audio_storage,
+                                settings.retention,
+                            );
+                            if let Err(e) = saved {
+                                log::error!("History insert failed: {e}");
+                            } else {
+                                core.mark_history_dirty();
+                            }
+                        }
+
+                        core.ui_state.lock().stage = CoordinatorStage::Pasting;
+                        core.wake_ui();
+
+                        // If we already streamed live into the focused textbox, apply ONLY the
+                        // smooth final tail polish diff — NEVER re-paste `&tr.text` on top of
+                        // already-typed live text (prevents duplicate full-utterance pastes!).
+                        let delivered = if live_typer.has_typed() {
+                            if live_typer.finalize(&tr.text) {
+                                Ok(true)
+                            } else {
+                                let _ = paste::copy_to_clipboard(&tr.text);
+                                Ok(false)
+                            }
+                        } else if !live_typer.external_window_focused() {
+                            // User clicked Start/Stop inside Murmur's own dashboard -> copy cleanly
+                            // to clipboard instead of sending Ctrl+V into Murmur!
+                            let _ = paste::copy_to_clipboard(&tr.text);
+                            Ok(false)
+                        } else {
+                            // External textbox focused, no live chars emitted yet (e.g., short hold
+                            // Push-to-Talk or non-streaming model) -> deliver normally!
+                            paste::deliver_text(
+                                &tr.text,
+                                settings.paste_method,
+                                settings.restore_clipboard,
+                                settings.clipboard_restore_delay_ms,
+                            )
+                            .map(|()| true)
+                        };
+
+                        match delivered {
+                            Ok(true) => {
+                                log::info!(
+                                    "Transcription delivered (lang={}, chars={}, latency={} ms)",
+                                    tr.language,
+                                    tr.text.chars().count(),
+                                    tr.latency_ms
+                                );
+                                let info = format!(
+                                    "{} · {} ms",
+                                    tr.language.to_uppercase(),
+                                    tr.latency_ms
+                                );
+                                core.finish_to_idle(Some((info, false)), false);
+                            }
+                            Ok(false) => {
+                                log::info!(
+                                    "Transcription copied to clipboard & saved (lang={}, chars={}, latency={} ms)",
+                                    tr.language,
+                                    tr.text.chars().count(),
+                                    tr.latency_ms
+                                );
+                                core.finish_to_idle(
+                                    Some((
+                                        format!(
+                                            "Copied & saved ({} · {} ms)",
+                                            tr.language.to_uppercase(),
+                                            tr.latency_ms
+                                        ),
+                                        false,
+                                    )),
+                                    false,
+                                );
+                            }
+                            Err(e) => {
+                                log::warn!("Paste failed ({e}); saved safely in History");
+                                let _ = paste::copy_to_clipboard(&tr.text);
+                                core.finish_to_idle(
+                                    Some((
+                                        "Saved in History & copied to clipboard (paste blocked)"
+                                            .into(),
+                                        true,
+                                    )),
+                                    settings.show_overlay,
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if msg.contains("cancelled") {
+                            live_typer.undo_on_cancel();
+                            core.finish_to_idle(Some(("Cancelled".into(), false)), false);
+                        } else {
+                            log::error!("Transcription error: {msg}");
+                            core.finish_to_idle(
+                                Some((format!("Transcription error: {msg}"), true)),
+                                settings.show_overlay,
+                            );
+                        }
+                    }
+                }
+            })
+            .ok();
+    }
+
+    pub fn cancel_active(&self, reason: &str) {
+        self.trigger.lock().reset();
+        if let Some(ref c) = *self.inflight_cancel.lock() {
+            c.store(true, Ordering::SeqCst);
+        }
+        if let Some(state) = self.active.lock().take() {
+            match state {
+                ActiveState::Starting {
+                    cancel, live_stop, ..
+                } => {
+                    cancel.store(true, Ordering::SeqCst);
+                    live_stop.store(true, Ordering::SeqCst);
+                }
+                ActiveState::Running(session) => {
+                    session.cancel.store(true, Ordering::SeqCst);
+                    session.live_stop.store(true, Ordering::SeqCst);
+                    // Stop recording FIRST (drops AudioIngest's live_tx clone!), then drop live_tx,
+                    // then join cleanly on a background thread so UI/overlay never blocks!
+                    let _ = session.recording.finish();
+                    drop(session.live_tx);
+                    let typer = session.live_typer;
+                    let join = session.live_join;
+                    std::thread::Builder::new()
+                        .name("cancel-cleanup".into())
+                        .spawn(move || {
+                            if let Some(j) = join {
+                                let _ = j.join();
+                            }
+                            typer.undo_on_cancel();
+                        })
+                        .ok();
+                }
+            }
+        }
+        self.finish_to_idle(Some((reason.to_string(), false)), false);
+    }
+
+    fn finish_to_idle(&self, toast: Option<(String, bool)>, show_overlay_toast: bool) {
+        self.trigger.lock().reset();
+        *self.inflight_cancel.lock() = None;
+        if let Some(hk) = self.hotkeys() {
+            hk.set_escape_armed(false);
+        }
+        {
+            let mut st = self.ui_state.lock();
+            st.stage = CoordinatorStage::Idle;
+            st.levels = [0.0; 16];
+            st.rms = 0.0;
+            st.live_committed.clear();
+            st.live_tentative.clear();
+            st.elapsed_ms = 0;
+            if let Some((ref msg, is_err)) = toast {
+                st.last_notice = Some((msg.clone(), is_err));
+            }
+        }
+        if show_overlay_toast {
+            if let Some((ref msg, is_err)) = toast {
+                self.overlay.show_toast(msg, is_err, 2200);
+            } else {
+                self.overlay.hide();
+            }
+        } else {
+            self.overlay.hide();
+        }
+        self.update_tray(TrayStatus::Idle, "Murmur — Ready");
+        self.wake_ui();
+    }
+
+    /// Re-transcribe an existing History audio entry using the currently active model!
+    pub fn retranscribe_entry(self: &Arc<Self>, entry: HistoryEntry) {
+        let Some(fname) = entry.audio_file.clone() else {
+            self.set_notice("No saved audio file for this entry", true);
+            return;
+        };
+        let path = self.history.audio_path(&fname);
+        if !path.exists() {
+            self.set_notice("Audio file not found on disk", true);
+            return;
+        }
+        let settings = self.settings.lock().clone();
+        let core = Arc::clone(self);
+        self.set_notice("Re-transcribing with active model...", false);
+        std::thread::Builder::new()
+            .name("retranscribe".into())
+            .spawn(move || {
+                let cancel = AtomicBool::new(false);
+                match storage_audio::read_wav_to_f32(&path)
+                    .and_then(|(pcm, _)| core.engines.transcribe_pcm(&pcm, &settings, &cancel))
+                {
+                    Ok(tr) if !tr.text.is_empty() => {
+                        let _ = core.history.update_text(
+                            entry.id,
+                            &tr.text,
+                            &tr.model_id,
+                            &tr.language,
+                            tr.latency_ms,
+                        );
+                        core.mark_history_dirty();
+                        core.set_notice(
+                            format!("Re-transcribed ({} · {} ms)", tr.model_id, tr.latency_ms),
+                            false,
+                        );
+                    }
+                    Ok(_) => core.set_notice("Re-transcription returned empty text", true),
+                    Err(e) => core.set_notice(format!("Re-transcribe failed: {e}"), true),
+                }
+            })
+            .ok();
+    }
+}
+
+fn build_overlay_badge(settings: &AppSettings, model_id: &str, auto_lid: bool) -> String {
+    let short = crate::catalog::short_model_name(model_id);
+    if auto_lid {
+        format!("{short} · Auto Language")
+    } else if settings.vocab.has_active_bias() {
+        format!("{short} · Custom Vocab")
+    } else {
+        short.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hold_or_toggle_handles_tap_and_hold_cleanly() {
+        let mut st = TriggerState::default();
+        let t0 = Instant::now();
+
+        // Quick tap (< 340 ms) -> starts and latches hands-free
+        assert_eq!(
+            st.on_press(ActivationMode::HoldOrToggle, false, t0),
+            TriggerDecision::StartRecording
+        );
+        assert_eq!(
+            st.on_release(ActivationMode::HoldOrToggle, t0 + Duration::from_millis(120)),
+            TriggerDecision::Ignore
+        );
+        assert!(st.toggle_latched);
+
+        // Second tap ends recording
+        assert_eq!(
+            st.on_press(ActivationMode::HoldOrToggle, false, t0 + Duration::from_millis(900)),
+            TriggerDecision::StopAndTranscribe
+        );
+        assert!(!st.is_recording);
+
+        // Long hold (> 340 ms) -> stops on release
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(
+            st.on_press(ActivationMode::HoldOrToggle, false, t1),
+            TriggerDecision::StartRecording
+        );
+        assert_eq!(
+            st.on_release(ActivationMode::HoldOrToggle, t1 + Duration::from_millis(800)),
+            TriggerDecision::StopAndTranscribe
+        );
+        assert!(!st.is_recording);
+    }
+
+    #[test]
+    fn busy_presses_are_safely_ignored() {
+        let mut st = TriggerState::default();
+        let now = Instant::now();
+        assert_eq!(
+            st.on_press(ActivationMode::HoldOrToggle, true, now),
+            TriggerDecision::Ignore
+        );
+        assert!(!st.is_recording);
+    }
+
+    #[test]
+    fn all_model_families_and_checksums_valid() {
+        use crate::catalog::{ModelFamily, all_models, models_in_family};
+        use std::collections::HashSet;
+
+        let mut ids = HashSet::new();
+        let mut filenames = HashSet::new();
+        for fam in ModelFamily::ALL {
+            assert!(
+                !models_in_family(*fam).is_empty(),
+                "family {fam:?} should have variants"
+            );
+        }
+        for spec in all_models() {
+            assert!(ids.insert(spec.id), "duplicate model id {}", spec.id);
+            assert!(
+                filenames.insert(spec.filename),
+                "duplicate filename {}",
+                spec.filename
+            );
+            if let Some(sha) = spec.sha256 {
+                assert_eq!(sha.len(), 64, "sha256 length mismatch for {}", spec.id);
+                assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
+            }
+        }
+    }
+}

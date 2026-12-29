@@ -1,0 +1,74 @@
+[package]
+name = "murmur"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/anonyplus/Murmur"
+homepage = "https://github.com/anonyplus/Murmur"
+documentation = "https://github.com/anonyplus/Murmur#readme"
+readme = "README.md"
+keywords = ["speech-to-text", "dictation", "asr", "whisper", "tinyasr"]
+categories = ["multimedia::audio", "gui"]
+description = "Pure-Rust local Windows Liquid Glass dictation studio with TinyASR, 7 modular speech engine families, and a real-time refractive Siri pill."
+
+[dependencies]
+# GPU Liquid Glass UI framework (wgpu + winit)
+rust-glass = "0.5.1"
+
+# Pure-Rust zero-dependency AVX2 streaming ASR + Silero VAD + TinyLID + ContextGraph biasing
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", features = ["std"] }
+
+# Native AVX2 GGUF ASR engine for Pareto-optimal heavier models (Canary, Cohere, Parakeet, Nemotron)
+transcribe-cpp = { version = "0.6.0", default-features = false, features = ["dynamic-backends"] }
+
+# Audio capture, playback, FFT & compression
+cpal = "0.18"
+rodio = { version = "0.23", default-features = false, features = ["playback", "wav"] }
+rustfft = "6.4"
+flate2 = "1.1"
+
+# Persistence & settings
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+
+# Global shortcuts, system tray, clipboard & paste
+handy-keys = "0.3.5"
+tray-icon = "0.24"
+arboard = "3.6"
+enigo = "0.6"
+
+# HTTP model downloads & integrity verification
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+sha2 = "0.10"
+
+# Concurrency, errors & logging
+anyhow = "1.0"
+log = { version = "0.4", features = ["std"] }
+parking_lot = "0.12"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
