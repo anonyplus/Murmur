@@ -102,16 +102,21 @@ impl LoadedTinyAsr {
         Ok(join_words(&words))
     }
 
-    /// Create a live streaming session (Zipformer2 transducer + periodic 0.32 s full-context
-    /// re-decode + native `ContextGraph` hotword biasing).
+    /// Create a live streaming session (Zipformer2 transducer + full-context sentence re-decodes
+    /// + native `ContextGraph` hotword biasing).
+    ///
+    /// Uses `low_cpu: true` with `beam: DEFAULT_BEAM` (4): mid-sentence live refreshes run greedy
+    /// (`beam = 1`, ~3–4× faster!) so long continuous paragraphs NEVER exceed TinyASR's `0.45` RTF
+    /// throttle (which would otherwise permanently kill `stream` and stall output for several
+    /// seconds), while every sentence commit and final stop still decode at full `beam = 4`!
     pub fn start_stream<'m>(
         &'m self,
         lang: &str,
         vocab: &VocabConfig,
     ) -> Result<TinyAsrLiveSession<'m>> {
-        // Keep full responsive 0.32 s refresh cadence so words stream immediately!
         let opts = Options {
-            low_cpu: false,
+            low_cpu: true,
+            beam: tinyasr::DEFAULT_BEAM,
             ..Default::default()
         };
         let mut session = Session::new(&self.models, lang, opts)

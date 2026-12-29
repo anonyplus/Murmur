@@ -38,21 +38,20 @@ fn emit_build_metadata() {
     println!("cargo:rustc-env=MURMUR_BUILD_SHA={sha}");
 }
 
-/// Generate a crisp multi-resolution Liquid Glass orb `.ico` (`16`, `32`, `48`, `256`)
-/// and embed it into `murmur.exe` as PE icon resource #1 so Windows Taskbar,
-/// File Explorer, and Alt+Tab always display the native Murmur icon cleanly!
+/// Generate a crisp multi-resolution Liquid Glass rainbow capsule `.ico` (`16`, `32`, `48`, `256`)
+/// and embed it into `murmur.exe` as PE icon resource #1 on BOTH Windows MSVC (`rc.exe`) and
+/// Windows GNU (`windres`) toolchains so Windows Taskbar, File Explorer, and Alt+Tab always
+/// display the native Murmur icon cleanly!
 fn embed_windows_app_icon() {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
-        || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
-    {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let Ok(out_dir) = std::env::var("OUT_DIR").map(PathBuf::from) else {
         return;
     };
     let ico_path = out_dir.join("murmur.ico");
     let rc_path = out_dir.join("murmur.rc");
-    let res_path = out_dir.join("murmur.res");
 
     let ico_bytes = build_multi_res_ico(&[16, 32, 48, 256]);
     if std::fs::write(&ico_path, ico_bytes).is_err() {
@@ -66,20 +65,59 @@ fn embed_windows_app_icon() {
         return;
     }
 
-    if let Some(rc_exe) = find_rc_exe() {
-        let status = Command::new(&rc_exe)
-            .args([
-                "/nologo",
-                "/fo",
-                &res_path.display().to_string(),
-                &rc_path.display().to_string(),
-            ])
-            .status();
-        if status.map(|s| s.success()).unwrap_or(false) && res_path.exists() {
-            println!("cargo:rustc-link-arg-bin=murmur={}", res_path.display());
-            println!("cargo:warning=Embedded native multi-res Windows icon into murmur.exe");
+    if target_env == "msvc" {
+        let res_path = out_dir.join("murmur.res");
+        if let Some(rc_exe) = find_rc_exe() {
+            let status = Command::new(&rc_exe)
+                .args([
+                    "/nologo",
+                    "/fo",
+                    &res_path.display().to_string(),
+                    &rc_path.display().to_string(),
+                ])
+                .status();
+            if status.map(|s| s.success()).unwrap_or(false) && res_path.exists() {
+                println!("cargo:rustc-link-arg-bin=murmur={}", res_path.display());
+                println!("cargo:warning=Embedded native multi-res Windows icon (MSVC rc.exe)");
+                return;
+            }
+        }
+    } else if target_env == "gnu" {
+        let obj_path = out_dir.join("murmur_icon.o");
+        if let Some(windres) = find_windres_exe() {
+            let status = Command::new(&windres)
+                .args([
+                    "-O",
+                    "coff",
+                    "-i",
+                    &rc_path.display().to_string(),
+                    "-o",
+                    &obj_path.display().to_string(),
+                ])
+                .status();
+            if status.map(|s| s.success()).unwrap_or(false) && obj_path.exists() {
+                println!("cargo:rustc-link-arg-bin=murmur={}", obj_path.display());
+                println!("cargo:warning=Embedded native multi-res Windows icon (GNU windres)");
+                return;
+            }
         }
     }
+
+    println!("cargo:warning=Could not embed PE icon resource (no rc.exe/windres for {target_env})");
+}
+
+fn find_windres_exe() -> Option<PathBuf> {
+    for cand in [
+        "windres",
+        "x86_64-w64-mingw32-windres",
+        r"C:\msys64\mingw64\bin\windres.exe",
+        r"C:\msys64\ucrt64\bin\windres.exe",
+    ] {
+        if Command::new(cand).arg("--version").output().is_ok() {
+            return Some(PathBuf::from(cand));
+        }
+    }
+    None
 }
 
 fn find_rc_exe() -> Option<PathBuf> {

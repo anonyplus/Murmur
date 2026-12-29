@@ -197,16 +197,58 @@ pub fn locate_anchor_end(anchor_spoken: &str, desired: &str) -> Option<usize> {
         }
     }
 
-    // Single-word match allowed ONLY for short anchors (<= 2 words) or within tight ±3 words
-    // of expected position so common words ("the", "and") NEVER falsely match mid-sentence!
+    // Resilient back-off suffix anchor: if full-context re-decode or vocab rescue revised
+    // the exact 1..=4 words sitting at the end of `anchor_spoken` (e.g. "same ID as the app"
+    // -> "same idea as the application"), anchor on the preceding 3-word / 2-word n-gram and
+    // step forward `skip` words so live streaming NEVER freezes mid-paragraph!
+    for skip in 1..=4usize {
+        for k in [3usize, 2] {
+            if n < k + skip || d_words.len() < k {
+                continue;
+            }
+            let target_start = n - k - skip;
+            let radius = if k >= 3 { d_words.len() } else { 32 };
+            let lo = target_start.saturating_sub(radius);
+            let hi = (target_start + radius).min(d_words.len() - k);
+            let mut best: Option<(usize, usize)> = None;
+            for i in lo..=hi {
+                let mut matched = true;
+                for j in 0..k {
+                    if d_words[i + j].norm != a_words[target_start + j].norm {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    let dist = i.abs_diff(target_start);
+                    let stepped_end = (i + k - 1 + skip).min(d_words.len() - 1);
+                    if best.map(|(bd, _)| dist < bd).unwrap_or(true) {
+                        best = Some((dist, stepped_end));
+                    }
+                }
+            }
+            if let Some((_, end_idx)) = best {
+                return Some(advance_punct(d_words[end_idx].end_byte));
+            }
+        }
+    }
+
+    // Single-word match (exact or shared >=3-char prefix for morphological revisions like
+    // "app" -> "application" or "transcribing" -> "transcribed") within tight ±3 words.
     let target_last = n - 1;
     let lo = target_last.saturating_sub(3);
     let hi = (target_last + 3).min(d_words.len() - 1);
     let last_norm = &a_words[target_last].norm;
     let mut best1: Option<(usize, usize)> = None;
     for (i, word) in d_words.iter().enumerate().take(hi + 1).skip(lo) {
-        if &word.norm == last_norm {
-            let dist = i.abs_diff(target_last);
+        let exact = &word.norm == last_norm;
+        let prefix_match = !exact
+            && last_norm.chars().count() >= 3
+            && word.norm.chars().count() >= 3
+            && (word.norm.starts_with(last_norm.as_str())
+                || last_norm.starts_with(word.norm.as_str()));
+        if exact || prefix_match {
+            let dist = i.abs_diff(target_last) + usize::from(!exact);
             if best1.map(|(bd, _)| dist < bd).unwrap_or(true) {
                 best1 = Some((dist, i));
             }
@@ -218,6 +260,34 @@ pub fn locate_anchor_end(anchor_spoken: &str, desired: &str) -> Option<usize> {
 
     // No high-confidence alignment -> refuse to guess an arbitrary mid-sentence byte offset!
     None
+}
+
+/// Proportional boundary fallback used ONLY by the self-healing watchdog when ASR rewrites
+/// an entire 5+ word clause across the freeze boundary while speech keeps growing.
+fn proportional_anchor_recovery(anchor_spoken: &str, desired: &str) -> Option<usize> {
+    let a_words = tokenize_words(anchor_spoken);
+    let d_words = tokenize_words(desired);
+    if a_words.len() < 3 || d_words.len() <= a_words.len() + 1 {
+        return None;
+    }
+    // Verify the utterance actually shares at least 2 words with our anchor (never fire on unrelated text!)
+    let shared = a_words
+        .iter()
+        .filter(|aw| d_words.iter().any(|dw| dw.norm == aw.norm))
+        .count();
+    if shared < 2 {
+        return None;
+    }
+    let idx = (a_words.len() - 1).min(d_words.len() - 1);
+    let mut end_b = d_words[idx].end_byte;
+    while let Some(ch) = desired[end_b..].chars().next() {
+        if matches!(ch, '.' | ',' | '?' | '!' | ';' | ':' | '؟' | '،') {
+            end_b += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some(end_b)
 }
 
 fn format_tail_slice(raw_slice: &str, prepend_space_when_word: bool) -> String {
@@ -290,6 +360,7 @@ struct TyperInner {
     awaiting_post_seal_speech: bool,
     user_intervened: bool,
     any_typed: bool,
+    anchor_miss_streak: u32,
 }
 
 impl TyperInner {
@@ -333,11 +404,24 @@ impl TyperInner {
         self.latest_asr = desired.to_string();
 
         let desired_tail = if self.anchor_spoken.is_empty() {
+            self.anchor_miss_streak = 0;
             desired.to_string()
-        } else {
-            let split_byte = locate_anchor_end(&self.anchor_spoken, desired)?;
+        } else if let Some(split_byte) = locate_anchor_end(&self.anchor_spoken, desired) {
+            self.anchor_miss_streak = 0;
             let raw_after = &desired[split_byte..];
             format_tail_slice(raw_after, self.anchor_needs_space)
+        } else {
+            self.anchor_miss_streak = self.anchor_miss_streak.saturating_add(1);
+            if self.anchor_miss_streak >= 2
+                && let Some(rec_byte) = proportional_anchor_recovery(&self.anchor_spoken, desired)
+            {
+                self.anchor_miss_streak = 0;
+                log::info!("LiveTyper anchor self-healed after boundary revision");
+                let raw_after = &desired[rec_byte..];
+                format_tail_slice(raw_after, self.anchor_needs_space)
+            } else {
+                return None;
+            }
         };
 
         if self.emitted_tail == desired_tail {
@@ -425,6 +509,7 @@ impl LiveTyper {
                 awaiting_post_seal_speech: false,
                 user_intervened: false,
                 any_typed: false,
+                anchor_miss_streak: 0,
             }),
         }
     }
@@ -849,6 +934,7 @@ mod tests {
             awaiting_post_seal_speech: false,
             user_intervened: false,
             any_typed: false,
+            anchor_miss_streak: 0,
         }
     }
 
@@ -1022,5 +1108,26 @@ mod tests {
         let pos = locate_anchor_end(anchor, desired).expect("Arabic anchor must match");
         let tail = format_tail_slice(&desired[pos..], false);
         assert_eq!(tail, "كيف حالك اليوم");
+    }
+
+    #[test]
+    fn long_paragraph_boundary_revision_never_stalls_live_typing() {
+        let mut inner = test_inner();
+        let mut box_text = String::new();
+
+        // Speak enough text to trigger auto-freeze into `anchor_spoken` (>68 chars).
+        let p1 = "This is going to be a self hosted service with the same ID as the app and people can save all their transcripts";
+        sim_update(&mut inner, &mut box_text, p1);
+        assert_eq!(box_text, p1);
+        assert!(!inner.anchor_spoken.is_empty());
+
+        // Simulate TinyASR full-context re-decode revising the exact words right at the
+        // freeze boundary ("ID as the app" -> "idea as the application") while speaking continues!
+        let p2 = "This is going to be a self hosted service with the same idea as the application and people can save all their transcripts plus apply medical vocabularies live";
+        sim_update(&mut inner, &mut box_text, p2);
+        assert!(
+            box_text.ends_with("plus apply medical vocabularies live"),
+            "Boundary revision must NOT freeze live streaming! Got: {box_text:?}"
+        );
     }
 }

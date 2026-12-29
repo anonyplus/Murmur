@@ -1243,7 +1243,60 @@ fn top_glass_nav(ui: &mut Ui, selected: &mut usize, labels: &[&str], item_w: f32
 // ---------- Native Frameless Window Helpers (Windows 11 DWM Rounded Corners + Drag) ----------
 
 #[cfg(windows)]
+fn create_hicon_from_rgba(size: u32) -> *mut core::ffi::c_void {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, LR_DEFAULTCOLOR};
+    let rgba = crate::tray::render_orb_rgba(size, crate::tray::TrayStatus::Idle);
+    let w = size as usize;
+    let h = size as usize;
+    let xor_bytes = w * h * 4;
+    let and_row = w.div_ceil(32) * 4;
+    let and_bytes = and_row * h;
+
+    let mut dib = Vec::with_capacity(40 + xor_bytes + and_bytes);
+    dib.extend_from_slice(&40u32.to_le_bytes());
+    dib.extend_from_slice(&(size as i32).to_le_bytes());
+    dib.extend_from_slice(&((size * 2) as i32).to_le_bytes());
+    dib.extend_from_slice(&1u16.to_le_bytes());
+    dib.extend_from_slice(&32u16.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+    dib.extend_from_slice(&((xor_bytes + and_bytes) as u32).to_le_bytes());
+    dib.extend_from_slice(&[0u8; 16]);
+
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            dib.push(rgba[i + 2]);
+            dib.push(rgba[i + 1]);
+            dib.push(rgba[i]);
+            dib.push(rgba[i + 3]);
+        }
+    }
+    for y in (0..h).rev() {
+        let mut row = vec![0u8; and_row];
+        for x in 0..w {
+            if rgba[(y * w + x) * 4 + 3] < 20 {
+                row[x / 8] |= 1u8 << (7 - (x % 8));
+            }
+        }
+        dib.extend_from_slice(&row);
+    }
+
+    unsafe {
+        CreateIconFromResourceEx(
+            dib.as_ptr(),
+            dib.len() as u32,
+            1,
+            0x0003_0000,
+            size as i32,
+            size as i32,
+            LR_DEFAULTCOLOR,
+        )
+    }
+}
+
+#[cfg(windows)]
 fn apply_native_taskbar_icon(hwnd: isize) {
+    use std::sync::OnceLock;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GCLP_HICON, GCLP_HICONSM, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
@@ -1252,33 +1305,50 @@ fn apply_native_taskbar_icon(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
+    static FALLBACK_ICONS: OnceLock<(isize, isize)> = OnceLock::new();
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
         // Load embedded PE icon resource #1 (shared handles — never destroyed while running!)
         let icon_res_id = std::ptr::without_provenance::<u16>(1);
-        let big = LoadImageW(
+        let mut big = LoadImageW(
             hinst,
             icon_res_id,
             IMAGE_ICON,
             48,
             48,
             LR_DEFAULTCOLOR | LR_SHARED,
-        );
-        let small = LoadImageW(
+        ) as isize;
+        let mut small = LoadImageW(
             hinst,
             icon_res_id,
             IMAGE_ICON,
             16,
             16,
             LR_DEFAULTCOLOR | LR_SHARED,
-        );
-        if !big.is_null() {
-            SetClassLongPtrW(hwnd as _, GCLP_HICON, big as isize);
-            SendMessageW(hwnd as _, WM_SETICON, ICON_BIG as usize, big as isize);
+        ) as isize;
+
+        // Runtime fallback if ever launched from a build without embedded PE resources
+        if big == 0 || small == 0 {
+            let &(fb_big, fb_sm) = FALLBACK_ICONS.get_or_init(|| {
+                (
+                    create_hicon_from_rgba(48) as isize,
+                    create_hicon_from_rgba(16) as isize,
+                )
+            });
+            if big == 0 {
+                big = fb_big;
+            }
+            if small == 0 {
+                small = fb_sm;
+            }
         }
-        if !small.is_null() {
-            SetClassLongPtrW(hwnd as _, GCLP_HICONSM, small as isize);
-            SendMessageW(hwnd as _, WM_SETICON, ICON_SMALL as usize, small as isize);
+        if big != 0 {
+            SetClassLongPtrW(hwnd as _, GCLP_HICON, big);
+            SendMessageW(hwnd as _, WM_SETICON, ICON_BIG as usize, big);
+        }
+        if small != 0 {
+            SetClassLongPtrW(hwnd as _, GCLP_HICONSM, small);
+            SendMessageW(hwnd as _, WM_SETICON, ICON_SMALL as usize, small);
         }
     }
 }
