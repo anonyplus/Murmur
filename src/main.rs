@@ -226,7 +226,7 @@ fn main() {
             rgba: icon_rgba,
         }),
         title_bar_follows_theme: true,
-        title_bar_colors: Some([Color::hex(0xF4F0E9), Color::hex(0x0B0A0C)]),
+        title_bar_colors: Some([Color::hex(0xF5F6F8), Color::hex(0x08090B)]),
     };
 
     if let Err(e) = rust_glass::run(options, app) {
@@ -409,10 +409,11 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
     let mut headless = rust_glass::headless::Headless::new(pw, ph, 1.5)
         .map_err(|e| anyhow::anyhow!("Headless GPU init failed: {e}"))?;
 
-    // Dark Mode — all 4 views
+    // Default Monochrome Dark Mode — all 4 views
     {
         let mut s = app.core.settings.lock();
         s.dark_mode = true;
+        s.color_theme = settings::ColorTheme::Monochrome;
         s.glass_tint = 0.28;
         s.liquidity = 0.78;
     }
@@ -447,18 +448,18 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
     headless.settle(&mut app, 0.7);
     write_rgba_as_bmp(&out_dir.join("models_expanded_dark.bmp"), pw, ph, &headless.pixels())?;
 
-    // Light Mode — History Bento Grid (Studio Amber · Warm Alabaster)
+    // Default Monochrome Light Mode — History Bento Grid
     {
         let mut s = app.core.settings.lock();
         s.dark_mode = false;
-        s.color_theme = settings::ColorTheme::StudioAmber;
+        s.color_theme = settings::ColorTheme::Monochrome;
         s.glass_tint = 0.28;
     }
     app.page = Page::History;
     headless.settle(&mut app, 0.7);
     write_rgba_as_bmp(&out_dir.join("history_light.bmp"), pw, ph, &headless.pixels())?;
 
-    // Second Studio Palette: Mineral Jade (Dark Carbon Slate + Light Porcelain Mist + Appearance pane)
+    // Alternate Palette captures (Dark + Light + Appearance pane)
     {
         let mut s = app.core.settings.lock();
         s.dark_mode = true;
@@ -488,11 +489,11 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
     headless.settle(&mut app, 0.7);
     write_rgba_as_bmp(&out_dir.join("history_jade_light.bmp"), pw, ph, &headless.pixels())?;
 
-    // Models page showcasing Bring Your Own Model (Custom Local Models expanded!)
+    // Models page showcasing Bring Your Own Model (Custom Local Models expanded in default Monochrome!)
     {
         let mut s = app.core.settings.lock();
         s.dark_mode = true;
-        s.color_theme = settings::ColorTheme::StudioAmber;
+        s.color_theme = settings::ColorTheme::Monochrome;
         if demo_mode {
             let demo_custom_dir = app.core.paths.models_dir.join("custom");
             let _ = std::fs::create_dir_all(&demo_custom_dir);
@@ -513,24 +514,23 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
     headless.settle(&mut app, 0.7);
     write_rgba_as_bmp(&out_dir.join("models_custom_dark.bmp"), pw, ph, &headless.pixels())?;
 
-    // Render themed Liquid Glass Tray Context Menu (Dark with checkmark ON + Light with checkmark OFF)
-    // composited onto clean dark/light backdrops so we can visually inspect typography & checkmarks!
+    // Render themed Liquid Glass Tray Context Menu (Default Monochrome Dark + Light + Alternate)
     for (fname, dark_m, theme_p, lid_on, hov, bg) in [
         (
             "tray_menu_dark.bmp",
             true,
-            settings::ColorTheme::StudioAmber,
+            settings::ColorTheme::Monochrome,
             true,
             Some(2usize),
-            (18u8, 22u8, 34u8),
+            (18u8, 22u8, 30u8),
         ),
         (
             "tray_menu_light.bmp",
             false,
-            settings::ColorTheme::StudioAmber,
+            settings::ColorTheme::Monochrome,
             false,
             Some(3usize),
-            (226u8, 232u8, 242u8),
+            (228u8, 232u8, 238u8),
         ),
         (
             "tray_menu_jade_dark.bmp",

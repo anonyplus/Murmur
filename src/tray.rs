@@ -52,7 +52,7 @@ impl Default for TrayMenuState {
     fn default() -> Self {
         Self {
             dark_mode: true,
-            color_theme: ColorTheme::StudioAmber,
+            color_theme: ColorTheme::Monochrome,
             auto_lid_enabled: true,
             status: TrayStatus::Idle,
             hotkey: "Ctrl+Space".into(),

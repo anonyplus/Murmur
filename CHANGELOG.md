@@ -6,7 +6,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ## [Unreleased]
 
 ### Added
-- **Visual Color Palette Swatch Picker (Dark & Light Modes):** Pick from 4 handcrafted color palettes — each with tailored Dark and Light modes — directly via visual color swatches in **Settings → 02 Appearance**, synced across the GPU canvas, controls, DWM border, and Liquid Glass tray menu.
+- **Visual Color Palette Swatch Picker (Monochrome Black & White Default + 3 Accent Palettes):** Defaults to a crisp monochrome black-and-white studio glass palette (with dedicated Dark & Light modes), plus 3 additional color palettes selectable via visual swatches in **Settings → 02 Appearance** — synced across the GPU canvas, controls, DWM border, and Liquid Glass tray menu.
 - **Bring Your Own Model (Local `.gguf` & TinyASR `.tzf`):** Browse with a native Windows file picker, paste a local file path, or drop files into `Data/models/custom/` right from the **Models** tab. Murmur auto-detects `transcribe-cpp` GGUF architectures/streaming capabilities and TinyASR `.tzf` languages without duplicating weight files on disk.
 
 ### Changed

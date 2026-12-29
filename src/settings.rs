@@ -192,23 +192,23 @@ pub enum ColorTheme {
 
 impl ColorTheme {
     pub const ALL: &'static [Self] = &[
+        Self::Monochrome,
         Self::StudioAmber,
         Self::MineralJade,
         Self::Rosewood,
-        Self::Monochrome,
     ];
 
     pub fn index(self) -> usize {
         match self {
-            Self::StudioAmber => 0,
-            Self::MineralJade => 1,
-            Self::Rosewood => 2,
-            Self::Monochrome => 3,
+            Self::Monochrome => 0,
+            Self::StudioAmber => 1,
+            Self::MineralJade => 2,
+            Self::Rosewood => 3,
         }
     }
 
     pub fn from_index(i: usize) -> Self {
-        Self::ALL.get(i).copied().unwrap_or(Self::StudioAmber)
+        Self::ALL.get(i).copied().unwrap_or(Self::Monochrome)
     }
 }
 
@@ -409,7 +409,7 @@ impl Default for AppSettings {
             start_in_tray: false,
             appearance_mode: 2,
             dark_mode: true,
-            color_theme: ColorTheme::StudioAmber,
+            color_theme: ColorTheme::Monochrome,
             glass_tint: 0.30,
             liquidity: 0.72,
             refraction_strength: 1.0,
@@ -458,10 +458,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_use_reduced_motion_and_studio_amber() {
+    fn defaults_use_reduced_motion_and_monochrome() {
         let s = AppSettings::default();
         assert!(s.reduce_motion);
-        assert_eq!(s.color_theme, ColorTheme::StudioAmber);
+        assert_eq!(s.color_theme, ColorTheme::Monochrome);
         assert!(s.custom_models.is_empty());
     }
 
