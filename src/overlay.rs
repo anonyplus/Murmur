@@ -39,6 +39,31 @@ pub enum OverlayMode {
     },
 }
 
+/// How long a dragged indicator position is retained across `Ctrl+Space` pause/resume cycles
+/// inside the same target window before snapping back to the configured home anchor.
+const SESSION_DRAG_RETENTION: Duration = Duration::from_secs(90);
+
+/// Decide whether a newly started recording belongs to the same dictation session and should
+/// preserve the user's dragged `(temp_offset_x, temp_offset_y)` instead of snapping back.
+pub fn should_preserve_drag_offset(
+    prev_target: isize,
+    new_target: isize,
+    prev_ended_at: Option<Instant>,
+    now: Instant,
+    was_active_or_closing: bool,
+) -> bool {
+    let within_window = was_active_or_closing
+        || prev_ended_at.is_some_and(|ended| now.saturating_duration_since(ended) <= SESSION_DRAG_RETENTION);
+    if !within_window {
+        return false;
+    }
+    if new_target != 0 && prev_target != 0 {
+        prev_target == new_target
+    } else {
+        true
+    }
+}
+
 struct OverlayShared {
     enabled: bool,
     mode: OverlayMode,
@@ -47,9 +72,14 @@ struct OverlayShared {
     anim_speed: f32,
     position: OverlayPosition,
     hide_from_screenshots: bool,
-    /// Temporary per-transcript drag offset (automatically resets to `(0, 0)` on every new recording!).
+    /// Temporary session drag offset (retained across quick pause/resume cycles in the same
+    /// window; resets cleanly on a new window, after 90 s idle, or when changing Home Position!).
     temp_offset_x: i32,
     temp_offset_y: i32,
+    session_target_hwnd: isize,
+    session_ended_at: Option<Instant>,
+    /// Forces an explicit `SetWindowPos(HWND_TOPMOST, ...)` on the next paint pass.
+    force_topmost: bool,
     levels: [f32; 16],
     rms: f32,
     toast_until: Option<Instant>,
@@ -102,6 +132,9 @@ impl FloatingOverlay {
                 hide_from_screenshots: false,
                 temp_offset_x: 0,
                 temp_offset_y: 0,
+                session_target_hwnd: 0,
+                session_ended_at: None,
+                force_topmost: false,
                 levels: [0.0; 16],
                 rms: 0.0,
                 toast_until: None,
@@ -137,6 +170,9 @@ impl FloatingOverlay {
             hide_from_screenshots,
             temp_offset_x: 0,
             temp_offset_y: 0,
+            session_target_hwnd: 0,
+            session_ended_at: None,
+            force_topmost: false,
             levels: [0.0; 16],
             rms: 0.0,
             toast_until: None,
@@ -205,6 +241,7 @@ impl FloatingOverlay {
             s.position = position;
             s.temp_offset_x = 0;
             s.temp_offset_y = 0;
+            s.session_ended_at = None;
         }
         s.hide_from_screenshots = hide_from_screenshots;
         if !enabled {
@@ -251,15 +288,33 @@ impl FloatingOverlay {
         }
     }
 
+    #[allow(dead_code)]
     pub fn show_recording(&self) {
+        self.show_recording_for_target(0);
+    }
+
+    pub fn show_recording_for_target(&self, target_hwnd: isize) {
         let mut s = self.shared.lock();
         if !s.enabled {
             return;
         }
-        // Reset temporary drag offset on each brand-new dictation so it always appears
-        // cleanly at the user's chosen Appearance anchor (dragging only dodges for that transcript!).
-        s.temp_offset_x = 0;
-        s.temp_offset_y = 0;
+        let now = Instant::now();
+        let was_active = !matches!(s.mode, OverlayMode::Hidden);
+        if !should_preserve_drag_offset(
+            s.session_target_hwnd,
+            target_hwnd,
+            s.session_ended_at,
+            now,
+            was_active,
+        ) {
+            s.temp_offset_x = 0;
+            s.temp_offset_y = 0;
+        }
+        if target_hwnd != 0 {
+            s.session_target_hwnd = target_hwnd;
+        }
+        s.session_ended_at = None;
+        s.force_topmost = true;
         s.mode = OverlayMode::Recording;
         s.toast_until = None;
         drop(s);
@@ -280,6 +335,7 @@ impl FloatingOverlay {
         if !s.enabled {
             return;
         }
+        s.force_topmost = true;
         s.mode = OverlayMode::Transcribing;
         s.toast_until = None;
         drop(s);
@@ -291,6 +347,7 @@ impl FloatingOverlay {
         if !s.enabled {
             return;
         }
+        s.force_topmost = true;
         s.mode = OverlayMode::Toast {
             message: message.to_string(),
             is_error,
@@ -302,6 +359,9 @@ impl FloatingOverlay {
 
     pub fn hide(&self) {
         let mut s = self.shared.lock();
+        if !matches!(s.mode, OverlayMode::Hidden) {
+            s.session_ended_at = Some(Instant::now());
+        }
         s.mode = OverlayMode::Hidden;
         s.levels = [0.0; 16];
         s.rms = 0.0;
@@ -1541,11 +1601,12 @@ mod win32_overlay {
         GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST,
         IDC_ARROW, IDC_HAND, IDC_SIZEALL, LoadCursorW, MA_NOACTIVATE, MSG,
         MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassExW,
-        SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-        SetCursor, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-        WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_QUIT,
-        WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetWindowDisplayAffinity,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
+        UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS, WM_CAPTURECHANGED,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_QUIT, WM_SETCURSOR,
+        WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_POPUP,
     };
 
@@ -1680,13 +1741,15 @@ mod win32_overlay {
         closing: bool,
         last_active_mode: OverlayMode,
 
-        // Drag-to-reposition state (moves indicator anywhere out of the way!)
+        // Drag-to-reposition state & locked monitor / topmost watchdog
         pointer_down: bool,
         drag_active: bool,
         pressed_on_button: bool,
         drag_start_screen: (i32, i32),
         drag_start_offset: (i32, i32),
         drag_from_top: bool,
+        locked_monitor: Option<(i32, i32, i32, i32)>,
+        last_topmost_assert: Instant,
     }
 
     pub fn run_overlay_thread(
@@ -1800,6 +1863,8 @@ mod win32_overlay {
                 drag_start_screen: (0, 0),
                 drag_start_offset: (0, 0),
                 drag_from_top: true,
+                locked_monitor: None,
+                last_topmost_assert: now,
             });
             let state_raw = Box::into_raw(state);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_raw as isize);
@@ -1853,6 +1918,19 @@ mod win32_overlay {
 
         match msg {
             WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+            WM_WINDOWPOSCHANGING => {
+                // Keep our floating indicator strictly HWND_TOPMOST whenever visible so focus
+                // changes, Ctrl+Space, or ReleaseCapture() can never bury it behind other windows!
+                if st.visible {
+                    let wp = lparam as *mut WINDOWPOS;
+                    if !wp.is_null() && unsafe { ((*wp).flags & SWP_NOZORDER) == 0 } {
+                        unsafe {
+                            (*wp).hwndInsertAfter = HWND_TOPMOST;
+                        }
+                    }
+                }
+                0
+            }
             WM_SETCURSOR => {
                 unsafe {
                     SetCursor(if st.drag_active {
@@ -1876,10 +1954,23 @@ mod win32_overlay {
                         unsafe { SetCapture(hwnd) };
                     }
                     if st.drag_active {
-                        let (_, _, mon_w, mon_h) = active_monitor_bounds();
-                        let max_ox = (mon_w - st.cur_w - 16).max(0);
+                        let (mon_l, _, mon_w, mon_h) = st
+                            .locked_monitor
+                            .unwrap_or_else(active_monitor_bounds);
+                        let pos = st.shared.lock().position;
+                        let base_x = match pos {
+                            OverlayPosition::TopLeft | OverlayPosition::BottomLeft => mon_l + 16,
+                            OverlayPosition::TopCenter | OverlayPosition::BottomCenter => {
+                                mon_l + (mon_w - st.cur_w) / 2
+                            }
+                            OverlayPosition::TopRight | OverlayPosition::BottomRight => {
+                                (mon_l + mon_w - st.cur_w - 16).max(mon_l)
+                            }
+                        };
+                        let min_ox = (mon_l + 6) - base_x;
+                        let max_ox = ((mon_l + mon_w - st.cur_w - 6).max(mon_l + 6)) - base_x;
                         let max_oy = (mon_h - st.cur_h - 16).max(0);
-                        let new_ox = (st.drag_start_offset.0 + dx).clamp(-max_ox, max_ox);
+                        let new_ox = (st.drag_start_offset.0 + dx).clamp(min_ox, max_ox);
                         let signed_dy = if st.drag_from_top { dy } else { -dy };
                         let new_oy = (st.drag_start_offset.1 + signed_dy).clamp(0, max_oy);
                         {
@@ -1984,7 +2075,22 @@ mod win32_overlay {
                 st.drag_active = false;
                 st.pressed_on_button = false;
                 if was_drag {
-                    unsafe { ReleaseCapture() };
+                    unsafe {
+                        ReleaseCapture();
+                        // Immediately re-assert HWND_TOPMOST after ending capture so the
+                        // indicator never slips behind the active window after dragging!
+                        SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                    }
+                    st.tracking_mouse = false;
+                    st.last_topmost_assert = Instant::now();
                     return 0;
                 }
                 if was_down && st.hovered {
@@ -2031,6 +2137,7 @@ mod win32_overlay {
             hide_from_ss,
             offset_x,
             offset_y,
+            force_topmost,
             levels,
             rms,
             freeze_until,
@@ -2040,6 +2147,8 @@ mod win32_overlay {
                 s.mode = OverlayMode::Hidden;
                 s.toast_until = None;
             }
+            let ft = s.force_topmost;
+            s.force_topmost = false;
             (
                 s.enabled,
                 s.mode.clone(),
@@ -2050,6 +2159,7 @@ mod win32_overlay {
                 s.hide_from_screenshots,
                 s.temp_offset_x,
                 s.temp_offset_y,
+                ft,
                 s.levels,
                 s.rms,
                 s.screenshot_freeze_until,
@@ -2102,7 +2212,14 @@ mod win32_overlay {
         };
         let from_top = pos.is_top();
 
-        let (mon_l, mon_t, mon_w, mon_h) = active_monitor_bounds();
+        // Lock the active monitor once when opening from hidden (unless resuming a dragged
+        // session on the same monitor) so switching windows / Alt+Tab never yanks or hides it!
+        if !st.visible && (st.locked_monitor.is_none() || (offset_x == 0 && offset_y == 0)) {
+            st.locked_monitor = Some(active_monitor_bounds());
+        }
+        let (mon_l, mon_t, mon_w, mon_h) = st
+            .locked_monitor
+            .unwrap_or_else(active_monitor_bounds);
         let edge_margin = 16;
         let base_x = if is_toast {
             mon_l + (mon_w - w) / 2
@@ -2257,6 +2374,10 @@ mod win32_overlay {
                     st.center_y
                 };
                 (NOTCH_CLOSE_TARGET_W, 0.0, close_cy, 0.0)
+            } else if clamped_oy > 16 {
+                // Dragged away from the screen edge -> fade & settle smoothly IN PLACE instead
+                // of flying off the top of the invisible floating canvas!
+                (style_w * 0.88, style_h * 0.88, st.center_y, 0.0)
             } else {
                 (BUD_START_W * 0.85, BUD_START_H * 0.85, start_cy, 0.0)
             }
@@ -2472,7 +2593,9 @@ mod win32_overlay {
 
             unsafe {
                 let screen_dc = GetDC(ptr::null_mut());
-                if !st.visible || dims_changed {
+                let periodic_topmost =
+                    now.saturating_duration_since(st.last_topmost_assert) >= Duration::from_millis(350);
+                if !st.visible || dims_changed || force_topmost || periodic_topmost {
                     SetWindowPos(
                         hwnd,
                         HWND_TOPMOST,
@@ -2482,8 +2605,11 @@ mod win32_overlay {
                         h,
                         SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
-                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    if !st.visible {
+                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    }
                     st.visible = true;
+                    st.last_topmost_assert = now;
                 }
 
                 let dst_pt = POINT { x, y };
@@ -2926,5 +3052,42 @@ mod tests {
         assert!((bw_lg - 148.0 * 1.5).abs() < 0.01);
         assert!((bh_lg - 32.0 * 1.5).abs() < 0.01);
         assert!((cy_lg - (ch - bh_lg * 0.5)).abs() < 0.01);
+    }
+
+    #[test]
+    fn session_drag_retention_keeps_position_within_same_session_and_resets_across_windows() {
+        let t0 = Instant::now();
+        // Resuming within 90s on the exact same target HWND keeps dragged offset
+        assert!(should_preserve_drag_offset(
+            0x1234,
+            0x1234,
+            Some(t0),
+            t0 + Duration::from_secs(12),
+            false,
+        ));
+        // Switching to a different target window resets back to Appearance home anchor
+        assert!(!should_preserve_drag_offset(
+            0x1234,
+            0x5678,
+            Some(t0),
+            t0 + Duration::from_secs(5),
+            false,
+        ));
+        // Idle past 90s resets back to Appearance home anchor even in same window
+        assert!(!should_preserve_drag_offset(
+            0x1234,
+            0x1234,
+            Some(t0),
+            t0 + Duration::from_secs(95),
+            false,
+        ));
+        // Resuming immediately while closing keeps dragged offset cleanly
+        assert!(should_preserve_drag_offset(
+            0x1234,
+            0x1234,
+            None,
+            t0,
+            true,
+        ));
     }
 }

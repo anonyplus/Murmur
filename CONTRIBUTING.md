@@ -63,4 +63,4 @@ Before opening a PR, please verify:
 
 ## Licensing
 
-Murmur is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** to remain fully compatible with statically linked [`tinyasr`](https://github.com/dkaraush/tinyasr). By submitting a pull request, you agree that your contributions will be licensed under `GPL-3.0-or-later`.
+Murmur is licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** (fully compatible with statically linked [`tinyasr`](https://github.com/dkaraush/tinyasr) under GPLv3/AGPLv3 §13). By submitting a pull request, you agree that your contributions will be licensed under `AGPL-3.0-or-later`.

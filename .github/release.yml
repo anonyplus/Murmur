@@ -17,7 +17,7 @@ changelog:
     - title: Speech Models & Vocabulary
       labels:
         - models
-    - title: Performance & Liquid Glass UI
+    - title: Performance & UI
       labels:
         - performance
         - ui

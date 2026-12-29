@@ -609,12 +609,10 @@ impl VocabConfig {
         out
     }
 
-    #[allow(dead_code)]
     pub fn builtin_has_customizations(&self, id: &str) -> bool {
         self.builtin_overrides.get(id).is_some_and(|o| !o.is_empty())
     }
 
-    #[allow(dead_code)]
     pub fn add_builtin_term(&mut self, id: &str, term: &str) -> bool {
         let term = term.trim();
         if term.is_empty() {
@@ -663,7 +661,6 @@ impl VocabConfig {
         changed
     }
 
-    #[allow(dead_code)]
     pub fn remove_builtin_term(&mut self, id: &str, term: &str) -> bool {
         let term = term.trim();
         if term.is_empty() {
@@ -710,7 +707,6 @@ impl VocabConfig {
         changed
     }
 
-    #[allow(dead_code)]
     pub fn upsert_builtin_rule(&mut self, id: &str, spoken: &str, written: &str) -> bool {
         let spoken = spoken.trim();
         let written = written.trim();
@@ -767,7 +763,6 @@ impl VocabConfig {
         changed
     }
 
-    #[allow(dead_code)]
     pub fn remove_builtin_rule(&mut self, id: &str, spoken: &str) -> bool {
         let key = normalize_phrase_key(spoken);
         if key.is_empty() {
@@ -813,12 +808,10 @@ impl VocabConfig {
         changed
     }
 
-    #[allow(dead_code)]
     pub fn reset_builtin_overrides(&mut self, id: &str) {
         self.builtin_overrides.remove(id);
     }
 
-    #[allow(dead_code)]
     pub fn clone_builtin_to_custom_pack(&mut self, id: &str) -> Option<usize> {
         let spec = BUILTIN_PACKS.iter().find(|s| s.id == id)?;
         let base_name = format!("{} (Custom)", spec.name);
@@ -841,7 +834,6 @@ impl VocabConfig {
         Some(self.packs.len() - 1)
     }
 
-    #[allow(dead_code)]
     pub fn export_builtin_preset(&self, id: &str) -> Option<ExportedVocabPreset> {
         let spec = BUILTIN_PACKS.iter().find(|s| s.id == id)?;
         Some(ExportedVocabPreset {
@@ -853,7 +845,6 @@ impl VocabConfig {
         })
     }
 
-    #[allow(dead_code)]
     pub fn export_custom_pack(&self, idx: usize) -> Option<ExportedVocabPreset> {
         let pack = self.packs.get(idx)?;
         Some(ExportedVocabPreset {
@@ -867,12 +858,10 @@ impl VocabConfig {
 
     /// Imports an [`ExportedVocabPreset`] safely into `self.packs` (updating an existing custom pack
     /// with a matching name or creating a new enabled custom pack) without altering factory packs.
-    #[allow(dead_code)]
     pub fn import_preset(&mut self, preset: ExportedVocabPreset) -> (String, usize) {
         self.import_preset_as_custom_pack(preset)
     }
 
-    #[allow(dead_code)]
     pub fn import_preset_as_custom_pack(
         &mut self,
         preset: ExportedVocabPreset,
@@ -910,7 +899,6 @@ impl VocabConfig {
 
     /// Applies an imported preset onto a built-in pack by computing the exact minimal
     /// [`BuiltinPackOverride`] diff against that built-in pack's factory entries.
-    #[allow(dead_code)]
     pub fn apply_imported_preset_to_builtin(
         &mut self,
         builtin_id: &str,
@@ -1120,12 +1108,6 @@ impl VocabConfig {
         }
 
         out
-    }
-
-    /// Backwards-compatible helper returning up to 64 priority phrases.
-    #[allow(dead_code)]
-    pub fn active_phrases(&self) -> Vec<String> {
-        self.decoder_priority_phrases(64)
     }
 
     /// Fast O(N) compiled single-pass post-processing:

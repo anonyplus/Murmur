@@ -1,28 +1,53 @@
 <div align="center">
 
-# Murmur
+  <img src="docs/images/logo.png" alt="Murmur logo" width="128" />
 
-**Fast, local-first dictation studio for Windows — written in pure Rust.**
+  <h1>Murmur</h1>
 
-[![CI](https://github.com/anonyplus/Murmur/actions/workflows/ci.yml/badge.svg)](https://github.com/anonyplus/Murmur/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/anonyplus/Murmur?display_name=tag)](https://github.com/anonyplus/Murmur/releases)
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
-[![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#installation)
-[![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](Cargo.toml)
+  <p>
+    <strong>Fast, local-first dictation studio for Windows — written in pure Rust.</strong>
+  </p>
 
-*11 MB native binary · Zero Electron / WebView2 · Zero telemetry · 7 offline engine families + BYOM + OpenAI-compatible API*
+  <p>
+    <a href="https://github.com/anonyplus/Murmur/actions/workflows/ci.yml">
+      <img src="https://img.shields.io/github/actions/workflow/status/anonyplus/Murmur/ci.yml?style=flat-square&logo=github&label=CI" alt="CI Status" />
+    </a>
+    <a href="https://github.com/anonyplus/Murmur/releases/latest">
+      <img src="https://img.shields.io/github/v/release/anonyplus/Murmur?style=flat-square&display_name=tag&color=111111" alt="Latest Release" />
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/License-AGPL--3.0--or--later-2563EB?style=flat-square" alt="License: AGPL-3.0-or-later" />
+    </a>
+    <a href="#installation">
+      <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square" alt="Platform: Windows 10/11 x64" />
+    </a>
+    <a href="Cargo.toml">
+      <img src="https://img.shields.io/badge/Rust-2024%20Edition-111111?style=flat-square&logo=rust" alt="Rust 2024" />
+    </a>
+  </p>
+
+  <p>
+    <em>~11 MB native binary · Zero Electron / WebView2 · Zero telemetry · 7 offline engine families + BYOM + OpenAI-compatible API</em>
+  </p>
+
+  <p>
+    <a href="#preview">Preview</a> &bull;
+    <a href="#how-murmur-compares">Compare</a> &bull;
+    <a href="#key-capabilities">Features</a> &bull;
+    <a href="#installation">Download</a> &bull;
+    <a href="#supported-speech-engines">Engines</a> &bull;
+    <a href="#controls--cli-flags">Shortcuts</a> &bull;
+    <a href="#documentation--contributing">Architecture</a>
+  </p>
 
 </div>
 
 ---
 
-## Live Preview
+## Preview
 
 <p align="center">
-  <img src="docs/images/demo.gif" alt="Murmur — 32-second Black & White multi-feature demo showing Dark and Light modes, all 4 indicator styles, medical & engineering error correction, Quick Note theme flip, History 5s Undo, and multi-engine support" width="90%" />
-</p>
-<p align="center">
-  <em>Dark &amp; Light monochrome showcase · 4 floating indicator styles (Capsule · Mini Bar · Notch · Orb) · medical &amp; engineering error correction · spoken commands · drag &amp; hover controls · Quick Note · History fuzzy search &amp; 5s Undo · <a href="docs/images/demo.mp4">Watch 30 FPS MP4 with Sound Effects (1.4 MB)</a></em>
+  <img src="docs/images/demo.gif" alt="Murmur demo" width="90%" />
 </p>
 
 <p align="center">
@@ -31,14 +56,19 @@
   <img src="docs/images/history_light.png" alt="Murmur History — Light Mode" width="48%" />
 </p>
 <p align="center">
-  <img src="docs/images/settings_appearance_dark.png" alt="Murmur Appearance — Indicator & Quick Note Controls" width="48%" />
+  <img src="docs/images/vocab_dark.png" alt="Murmur Vocabulary Packs & Error Correction" width="48%" />
   &nbsp;
-  <img src="docs/images/vocab_dark.png" alt="Murmur Unified Vocabulary Packs & Error Correction" width="48%" />
+  <img src="docs/images/settings_appearance_dark.png" alt="Murmur Appearance — Indicator & Quick Note Controls" width="48%" />
 </p>
 
 <details>
-<summary><strong>More screenshots (Models, API Mode, Settings & System Tray)</strong></summary>
+<summary><strong>More screenshots (Maximized Layouts, Models, API Mode, Settings & System Tray)</strong></summary>
 
+<p align="center">
+  <img src="docs/images/vocab_wide_dark.png" alt="Murmur Vocabulary — Maximized Responsive Grid" width="48%" />
+  &nbsp;
+  <img src="docs/images/models_wide_dark.png" alt="Murmur Models — Maximized 2-Column Workspace" width="48%" />
+</p>
 <p align="center">
   <img src="docs/images/models_custom_api_dark.png" alt="Murmur Models — Local .gguf/.tzf & OpenAI-Compatible API" width="48%" />
   &nbsp;
@@ -50,7 +80,7 @@
   <img src="docs/images/settings_privacy_dark.png" alt="Murmur Settings — 03 Privacy & Storage" width="48%" />
 </p>
 <p align="center">
-  <img src="docs/images/settings_system_dark.png" alt="Murmur Settings — 04 System & Auto-Updater" width="48%" />
+  <img src="docs/images/settings_updates_dark.png" alt="Murmur Settings — 04 System & Auto-Updater" width="48%" />
   &nbsp;
   <img src="docs/images/settings_appearance_light.png" alt="Murmur Settings — Light Mode" width="48%" />
 </p>
@@ -77,52 +107,59 @@
 | **Floating Indicator Styles** | **4 styles + size slider + hide from screenshots** | Minimal pill | Minimal pill | Mini window | Bar | Top bar |
 | **History Search & Views** | **Grid / List / Compact + typo-tolerant highlight + 5s Undo** | Basic list | Cloud history | Local history | EHR only | None |
 | **Footprint & Tech Stack** | **~11 MB pure Rust (`wgpu`)** | Tauri / WebView | Electron + Cloud | Native + Python/ggml | Enterprise client | Built-in OS |
-| **Price & License** | **Free & Open Source (GPL-3.0)** | Free (MIT) | Paid subscription | Freemium / Paid | Enterprise SaaS | Included in Windows |
+| **Price & License** | **Free & Open Source (AGPL-3.0)** | Free (MIT) | Paid subscription | Freemium / Paid | Enterprise SaaS | Included in Windows |
 
 ---
 
 ## Key Capabilities
 
 - **Works with Any Engine — Never Locked to One Model:** Run ultra-light `~30–37 MB` pure-Rust streaming models ([`tinyasr`](https://github.com/dkaraush/tinyasr) + `TinyLID` automatic multi-language detection), heavier AVX2 GGUF engines (**NVIDIA Parakeet**, **Cohere Transcribe**, **NVIDIA Canary**, **NVIDIA Nemotron**, **Moonshine Streaming**, **OpenAI Whisper**), **Bring Your Own Model** (`.gguf` or `.tzf` straight from disk), or **any OpenAI-compatible `/v1/audio/transcriptions` endpoint** (local/LAN `whisper.cpp`, `speaches`, LocalAI, OpenAI, Groq). Every engine shares the exact same indicator, Quick Note, Vocabulary packs, spoken commands, and History.
-- **Focus-Safe Live Typing & Floating Quick Note:** Press your custom global shortcut (`Ctrl+Space` default, or record *any* key combo) to stream Unicode directly at your cursor. Tabbing away pauses safely instead of typing into the wrong window, and manual typing seals without backspacing your edits. Or trigger **Quick Note** (`Ctrl+Alt+Space`, customizable) for a clean, translucent floating scratchpad with adjustable opacity/roundness/font size, RTL Arabic support, `Ctrl+Z`/`Ctrl+Y` undo, and persistent starring.
-- **4 Resizable Floating Indicator Styles + Screenshot Privacy:** Pick **Capsule**, **Mini Bar**, flush-bezel **Notch**, or **Orb**, scale its size (`75%–150%`), set animation speed (`0.5×–2.0×`), anchor it to any of 6 screen corners/edges, drag it out of the way per transcript, or hide it from screenshots & screen shares (`WDA_EXCLUDEFROMCAPTURE`).
+- **Focus-Safe Live Typing & Floating Quick Note:** Press your custom global shortcut (`Ctrl+Space` default, or record *any* key combo) to stream Unicode directly at your cursor with zero hook lag. Tabbing away pauses safely instead of typing into the wrong window, and manual edits seal without backspacing. Or trigger **Quick Note** (`Ctrl+Alt+Space`, customizable) for a clean translucent floating scratchpad with adjustable opacity/roundness/font size, RTL Arabic support, `Ctrl+Z`/`Ctrl+Y` undo, and persistent starring.
+- **4 Resizable Floating Indicator Styles + Screenshot Privacy:** Pick **Capsule**, **Mini Bar**, flush-bezel **Notch**, or **Orb**, scale its size (`75%–150%`), tune animation speed (`0.5×–2.0×`), anchor it to any of 6 screen corners/edges, drag it out of the way across a dictation session without snapping back or slipping behind windows, or hide it from screenshots & screen shares (`WDA_EXCLUDEFROMCAPTURE`).
 - **Unified Vocabulary Packs & Smart Error Correction:** Enable, search, and edit built-in **Medical & Clinical** (`3,060+` terms), **Software & Systems** (`629+`), **Science & Math**, **Finance & Legal**, **Arabic Clinical & Tech**, and **European (ES/FR/DE/IT/PT)** packs — or create your own, save modified built-ins as custom copies, restore factory defaults anytime, and import/export JSON presets. Combines top-64 decoder biasing with `<0.2 ms` deterministic exact rules and phonetic rescue (`"metaprolol"` → `"metoprolol"`, `"cube control"` → `"kubectl"`).
-- **Flexible History with Highlighted Search & 5-Second Undo:** Browse transcripts in **Grid**, **List**, or **Compact** views, search with **1-edit typo tolerance** and highlighted match terms (`"clothse"` → **`clothes`**), edit notes inline (`Ctrl+Z`/`Ctrl+Y`/`Ctrl+S`), protect important items with persistent stars, and bulk-clear unstarred notes with a **5-second lossless Undo popup**.
-- **Portable or Installed + Built-In Verified Updates:** Run completely self-contained from a USB drive (`.\Data\`) or install normally (`%LOCALAPPDATA%\Murmur\Data\`). Switch between **Stable** and **Nightly** channels with `SHA256SUMS.txt` verification, launch minimized in tray on startup, and control whether `×` hides to tray or quits (`Ctrl+Click ×` inverts anytime; `Ctrl+Q` quits).
+- **Flexible History with Highlighted Search, Confirmation & 5-Second Undo:** Browse transcripts in **Grid**, **List**, or **Compact** views, search with **1-edit typo tolerance** and highlighted match terms (`"clothse"` → **`clothes`**), edit notes inline (`Ctrl+Z`/`Ctrl+Y`/`Ctrl+S`), protect important items with persistent stars, and bulk-clear unstarred notes with an inline confirmation prompt plus a **5-second lossless Undo popup**.
+- **Portable or Installed + Verified Updates:** Run completely self-contained from a folder or USB drive (`.\Data\`) or install normally (`%LOCALAPPDATA%\Murmur\Data\`). Switch between **Stable** and **Nightly** channels with `SHA256SUMS.txt` verification and downgrade protection, launch minimized in tray on startup, and control whether `×` hides to tray or quits (`Ctrl+Click ×` inverts anytime; `Ctrl+Q` quits).
 
 ---
 
 ## Installation
 
 ### Option 1: Windows Installer (Recommended)
+
 Download **`Murmur-vX.Y.Z-windows-x64-setup.exe`** from [GitHub Releases](https://github.com/anonyplus/Murmur/releases/latest).
 - Per-user (no admin required) or machine-wide install, optional start-in-tray autostart.
-- Keeps settings, models, and history safely in `%LOCALAPPDATA%\Murmur\Data` across upgrades.
+- Preserves settings, models, and history in `%LOCALAPPDATA%\Murmur\Data` across upgrades.
 
 ### Option 2: Portable ZIP (Zero Install)
+
 Download **`Murmur-vX.Y.Z-windows-x64-portable.zip`** (or the rolling **`nightly`** build) from [GitHub Releases](https://github.com/anonyplus/Murmur/releases), extract anywhere, and run `murmur.exe`.
-- Includes `portable.mode`, storing everything inside `.\Data\` beside `murmur.exe`.
+- Ships with `portable.mode`, storing everything inside `.\Data\` beside `murmur.exe`.
 
 ### Option 3: Microsoft WinGet
+
 Every release includes validated WinGet 1.9.0 manifests (`Murmur-vX.Y.Z-winget-manifests.zip`):
+
 ```powershell
 winget install --manifest .\winget
 ```
 
 ### Option 4: Cloud Build (GitHub Actions) or Local Source Build
-- **Build on GitHub's cloud runners (no local compile needed):** Fork or open the **Actions → CI → Run workflow** tab and check **`Compile & upload a Windows x64 Portable ZIP artifact`** to produce a ready-to-download Portable ZIP on GitHub's `windows-latest` servers.
+
+- **Build on GitHub's cloud runners (no local compile needed):** Fork or open **Actions → CI → Run workflow** and enable **`Compile & upload a Windows x64 Portable ZIP artifact`** to build a ready-to-download Portable ZIP on `windows-latest`.
 - **Build locally (Windows MSVC + Ninja):**
   ```powershell
   git clone https://github.com/anonyplus/Murmur.git
   cd Murmur
   cargo test
-  # Fast local iteration (~90s) or omit -Fast for full Fat-LTO (~11 MB)
+  # Fast local iteration (~90s incremental) or omit -Fast for full Fat-LTO (~11 MB)
   powershell -NoProfile -ExecutionPolicy Bypass -File .\build-portable.ps1 -Fast
   ```
 
 ---
 
-## Supported Speech Engines (7 Families · 47 Variants + BYOM + API)
+## Supported Speech Engines
+
+7 built-in families (**47 model variants**) plus unlimited BYOM local files and OpenAI-compatible APIs:
 
 | Engine Family | Backend | Live Streaming | Highlights |
 | --- | --- | :---: | --- |
@@ -144,7 +181,7 @@ winget install --manifest .\winget
 | --- | --- |
 | **`Ctrl+Space`** *(fully customizable)* | Smart mode: tap to start/stop, or hold `>550 ms` for push-to-talk |
 | **`Ctrl+Alt+Space`** *(fully customizable)* | Open floating Quick Note scratchpad & dictate directly into it |
-| **Hover Indicator → `■` / `×` or `Esc`** | Stop & keep (`■`) or discard (`×` / `Esc`); drag indicator to move it for the current transcript |
+| **Hover Indicator → `■` / `×` or `Esc`** | Stop & keep (`■`) or discard (`×` / `Esc`); drag indicator to keep a custom position across pauses in the same session |
 | **Top-bar `⋯` menu · `×` · `Ctrl+Click ×` · `Ctrl+Q`** | `×` follows your preference (`Hide to Tray` or `Quit`); `Ctrl+Click ×` inverts it; `Ctrl+Q` quits cleanly |
 | **Right-click Tray Icon** | Theme-matched menu (Open, Start/Stop, Auto Language Detection, Launch on Startup, Quit) |
 
@@ -154,19 +191,23 @@ winget install --manifest .\winget
 
 ## Documentation & Contributing
 
-- **[ARCHITECTURE.md](ARCHITECTURE.md)** — Accessible end-to-end guide to the Front-End, Back-End, data flow, cloud builds, and Linux/macOS porting checklist.
+- **[ARCHITECTURE.md](ARCHITECTURE.md)** — End-to-end guide to the Front-End, Back-End, data flow, cloud builds, and Linux/macOS porting checklist.
 - **[docs/DICTATION-FEATURES-AND-ARCHITECTURE.md](docs/DICTATION-FEATURES-AND-ARCHITECTURE.md)** — Competitive analysis and spoken-command / vocabulary architecture notes.
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — Local build prerequisites and PR workflow.
 - **[CHANGELOG.md](CHANGELOG.md)** — Full version history.
+
+Contributions, bug reports, and engine or vocabulary pack improvements are welcome — open an issue or pull request against `main`.
 
 ---
 
 ## Acknowledgments & License
 
-Murmur builds on great open-source projects:
+Murmur is built on great open-source projects:
+
+- [anonyplus/studio-glass](https://github.com/anonyplus/studio-glass) — Reusable monochrome architectural glass UI component library extracted from Murmur (`MIT OR Apache-2.0`)
 - [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr) — Pure-Rust AVX2 streaming ASR, Silero VAD, TinyLID, and ContextGraph (`GPL-3.0-or-later`)
 - [MasterKPG/rust-glass](https://github.com/MasterKPG/rust-glass) — Native GPU UI framework in Rust
 - [transcribe-cpp](https://crates.io/crates/transcribe-cpp) — Native AVX2 GGUF speech engine bindings
 - [handy-keys](https://crates.io/crates/handy-keys) — Global shortcut handling
 
-Licensed under the **GNU General Public License v3.0 or later** — see [LICENSE](LICENSE).
+Licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [LICENSE](LICENSE).

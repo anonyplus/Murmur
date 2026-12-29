@@ -99,23 +99,21 @@ impl TrayController {
         std::thread::Builder::new()
             .name("murmur-tray-win32".into())
             .spawn(move || {
-                let (img_idle, img_recording, img_transcribing) = match (
-                    make_orb_icon(TrayStatus::Idle),
-                    make_orb_icon(TrayStatus::Recording),
-                    make_orb_icon(TrayStatus::Transcribing),
-                ) {
-                    (Ok(a), Ok(b), Ok(c)) => (a, b, c),
-                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                // Build ONLY the Idle icon before registering the tray & signaling ready;
+                // build Recording/Transcribing variants right afterward off the startup critical path!
+                let img_idle = match make_orb_icon(TrayStatus::Idle) {
+                    Ok(a) => a,
+                    Err(e) => {
                         let _ = ready_tx.send(Err(e));
                         return;
                     }
                 };
 
                 // Build TrayIcon with a clean explicit ID so Windows 11 doesn't reuse a stale
-                // cached legacy icon, and open our theme-matched Liquid Glass menu on right-click!
+                // cached legacy icon, and open our theme-matched menu on right-click!
                 let tray = match TrayIconBuilder::new()
                     .with_id("murmur.studio.tray.v2")
-                    .with_tooltip("Murmur — Local Liquid Glass Dictation")
+                    .with_tooltip("Murmur — Local Dictation Studio")
                     .with_icon(img_idle.clone())
                     .build()
                 {
@@ -185,6 +183,9 @@ impl TrayController {
                     .ok();
 
                 let _ = ready_tx.send(Ok(()));
+
+                let img_recording = make_orb_icon(TrayStatus::Recording).unwrap_or_else(|_| img_idle.clone());
+                let img_transcribing = make_orb_icon(TrayStatus::Transcribing).unwrap_or_else(|_| img_idle.clone());
 
                 run_tray_message_loop(
                     tray,
@@ -1406,9 +1407,31 @@ fn icon_spectrum(t: f32) -> (f32, f32, f32) {
     (r, g, b)
 }
 
-/// Generate Murmur's signature **Liquid Glass Rainbow Capsule Wave** emblem (4×4 MSAA SDF,
-/// matching `build.rs` PE icon pixel-for-pixel in Idle, with zero muddy orange tint or halo!).
+/// Generate (and memoize) Murmur's rainbow capsule emblem (4×4 MSAA SDF, matching
+/// `build.rs` PE icon pixel-for-pixel in Idle). Caching eliminates repeated CPU MSAA work on boot!
 pub fn render_orb_rgba(size: u32, status: TrayStatus) -> Vec<u8> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    type OrbCache = Mutex<HashMap<(u32, u8), Vec<u8>>>;
+    static CACHE: OnceLock<OrbCache> = OnceLock::new();
+    let key = (
+        size,
+        match status {
+            TrayStatus::Idle => 0,
+            TrayStatus::Recording => 1,
+            TrayStatus::Transcribing => 2,
+        },
+    );
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = map.lock().get(&key) {
+        return hit.clone();
+    }
+    let rendered = render_orb_rgba_uncached(size, status);
+    map.lock().insert(key, rendered.clone());
+    rendered
+}
+
+fn render_orb_rgba_uncached(size: u32, status: TrayStatus) -> Vec<u8> {
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let half = size as f32 * 0.5;
     let scale = half;

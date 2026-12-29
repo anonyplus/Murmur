@@ -11,7 +11,7 @@ body:
         - Linux / macOS Platform Support
         - Speech Engine / New Model
         - Live Typing & Hotkeys
-        - Liquid Glass UI & Pill Overlay
+        - UI & Floating Indicator
         - Vocabulary Packs & History
         - Packaging (WinGet / Portable / Installer)
         - Other

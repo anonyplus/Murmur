@@ -1,11 +1,11 @@
-//! Murmur — Pure-Rust Local Windows Liquid Glass Dictation Studio.
+//! Murmur — Pure-Rust Local Dictation Studio for Windows.
 //!
-//! Combines a frameless Windows 11 native `MasterKPG/rust-glass` GPU Liquid Glass dashboard
-//! (`Quality::Full`, horizontal gliding glass top-nav pill, zero scrollbars), native
-//! `dkaraush/tinyasr` (AVX2 live streaming + Silero VAD + TinyLID auto language detection +
-//! `ContextGraph` hotwords), Pareto-optimal AVX2 `transcribe-cpp` GGUF engines, anchored
-//! concurrent-edit-safe live Unicode textbox streaming (`LiveTyper`), and a real-time 60 FPS
-//! DXGI-refracting budding white-to-rainbow Liquid Glass top pill.
+//! Combines a frameless Windows 11 native GPU dashboard (`rust-glass` + `studio-glass`),
+//! native `dkaraush/tinyasr` (AVX2 live streaming + Silero VAD + TinyLID auto language
+//! detection + `ContextGraph` hotwords), Pareto-optimal AVX2 `transcribe-cpp` GGUF engines,
+//! OpenAI-compatible API mode, anchored concurrent-edit-safe live Unicode textbox streaming
+//! (`LiveTyper`), a standalone floating Quick Note scratchpad, and a real-time refractive
+//! floating dictation indicator.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -83,8 +83,9 @@ fn init_logging(paths: &PortablePaths) {
 }
 
 fn main() {
+    let boot_started_at = std::time::Instant::now();
     // Set Per-Monitor V2 DPI awareness BEFORE creating ANY Win32 window (including the
-    // background floating pill overlay!) so coordinates are exact physical pixels at all DPIs.
+    // background floating indicator!) so coordinates are exact physical pixels at all DPIs.
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::UI::HiDpi::{
@@ -107,7 +108,7 @@ fn main() {
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Murmur {} — Pure-Rust Local Liquid Glass Dictation Studio\n\n\
+            "Murmur {} — Pure-Rust Local Dictation Studio for Windows\n\n\
              USAGE:\n  murmur [FLAGS]\n\n\
              FLAGS:\n  --minimized, --tray      Start silently in the system tray\n  \
              --portable               Force portable Data/ directory beside the executable\n  \
@@ -200,7 +201,7 @@ fn main() {
     let start_hidden = args.iter().any(|a| a == "--minimized" || a == "--tray")
         || core.settings.lock().start_in_tray;
 
-    let app = MurmurApp::new(Arc::clone(&core), true, !start_hidden);
+    let app = MurmurApp::new(Arc::clone(&core), true, !start_hidden, boot_started_at);
 
     #[cfg(windows)]
     {
@@ -483,7 +484,7 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
             },
         ];
     }
-    let mut app = MurmurApp::new(core, false, true);
+    let mut app = MurmurApp::new(core, false, true, std::time::Instant::now());
 
     let (pw, ph) = (1440u32, 990u32);
     let mut headless = rust_glass::headless::Headless::new(pw, ph, 1.5)
@@ -507,6 +508,20 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
         app.page = page;
         headless.settle(&mut app, 0.7);
         write_rgba_as_bmp(&out_dir.join(name), pw, ph, &headless.pixels())?;
+    }
+
+    // Maximized / Widescreen verification captures (`1600×900` logical @ 1.25x = `2000×1125` px)
+    {
+        let (wpw, wph) = (2000u32, 1125u32);
+        let mut wide = rust_glass::headless::Headless::new(wpw, wph, 1.25)
+            .map_err(|e| anyhow::anyhow!("Wide headless GPU init failed: {e}"))?;
+        app.page = Page::Vocabulary;
+        wide.settle(&mut app, 0.6);
+        write_rgba_as_bmp(&out_dir.join("vocab_wide_dark.bmp"), wpw, wph, &wide.pixels())?;
+
+        app.page = Page::Models;
+        wide.settle(&mut app, 0.6);
+        write_rgba_as_bmp(&out_dir.join("models_wide_dark.bmp"), wpw, wph, &wide.pixels())?;
     }
 
     // Capture all remaining Settings sub-tabs (Appearance with Live Preview, Privacy, System)

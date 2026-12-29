@@ -15,9 +15,10 @@ use crate::settings::{
 use crate::startup;
 use crate::ui::{
     MurmurApp, MurmurBtn, accent_secondary, active_palette, anim_tuning, fixed_width_label,
-    hairline, micro_section_label, murmur_button, murmur_button_min_w, murmur_picker,
-    murmur_segment, murmur_slider, murmur_toggle, palette, pref_row, pref_row_h, studio_row,
-    subtle_surface_id,
+    from_studio_palette, hairline, micro_section_label, murmur_button, murmur_button_min_w,
+    murmur_picker, murmur_segment, murmur_slider, murmur_toggle, pref_row, pref_row_h,
+    split_rail_item, studio_badge, studio_palette_swatches, studio_row, subtle_surface_id,
+    to_studio_palette,
 };
 use crate::updater::{BUILD_CHANNEL, UpdateStatus, current_build_label};
 use rust_glass::context::{Cursor, Sense};
@@ -33,12 +34,7 @@ fn setting_hint(ui: &mut Ui, text: &str) {
 }
 
 fn chip_badge(ui: &mut Ui, text: &str, tint: Color) {
-    let style = TextStyle::new(10.2).weight(Weight::Semibold);
-    let layout = ui.layout_text(text, &style);
-    let rect = ui.allocate_fixed(vec2(layout.size.x + 14.0, 19.0));
-    ui.painter().fill(rect, 6.0, tint.alpha(0.15));
-    ui.painter().stroke(rect, 6.0, 1.0, tint.alpha(0.32));
-    ui.painter().text_centered(rect, &layout, tint, 1.0);
+    studio_badge(ui, text, tint);
 }
 
 fn pane_header(ui: &mut Ui, index_num: &str, title: &str, subtitle: &str) {
@@ -75,98 +71,7 @@ fn rail_nav_item(
     selected: &mut usize,
     badge_dot: bool,
 ) {
-    let active = *selected == idx;
-    let w = ui.available_width();
-    let rect = ui.allocate_fixed(vec2(w, 36.0));
-    let id = ui.make_id(("settings-rail", idx));
-    let resp = ui.interact(id, rect, Sense::Click);
-    if resp.hovered {
-        ui.ctx.cursor = Cursor::Pointer;
-    }
-    if resp.clicked && *selected != idx {
-        *selected = idx;
-        ui.ctx.request_relayout();
-    }
-
-    let on_t = ui
-        .ctx
-        .animate_bool(id.with("on"), active, anim_tuning(0.14));
-    let hov_t = ui
-        .ctx
-        .animate_bool(id.with("hov"), resp.hovered, anim_tuning(0.12));
-    let dark = ui.ctx.theme.dark;
-    let pal = active_palette(ui.ctx);
-    let accent = pal.accent;
-
-    if on_t > 0.04 {
-        let mat = Material {
-            refraction: 14.0,
-            depth: 7.0,
-            dispersion: 0.28,
-            blur: 2.5,
-            haze: 0.0,
-            rim: 0.65 * on_t,
-            rim_width: 0.85,
-            shadow: 0.08 * on_t,
-            shadow_radius: 8.0,
-            shadow_y: 2.0,
-            tint: Some(accent.alpha(if dark { 0.12 } else { 0.10 } * on_t)),
-            ..Material::CLEAR
-        };
-        ui.glass(id.with("g"), rect, 8.0, mat, false);
-    }
-
-    let num_style = TextStyle::new(10.5).weight(Weight::Semibold);
-    let lbl_style = TextStyle::new(13.0).weight(if active {
-        Weight::Semibold
-    } else {
-        Weight::Regular
-    });
-    let num_layout = ui.layout_text(num, &num_style);
-    let lbl_layout = ui.layout_text(label, &lbl_style);
-
-    let num_col = ui
-        .surface
-        .secondary_color()
-        .fade(0.45 + 0.20 * hov_t)
-        .lerp(accent, on_t);
-    let lbl_col = ui
-        .surface
-        .secondary_color()
-        .fade(0.76 + 0.20 * hov_t)
-        .lerp(ui.surface.text_color(), on_t);
-
-    let mut p = ui.painter();
-    if !active && hov_t > 0.01 {
-        p.fill(rect, 8.0, pal.surface_tint.alpha(0.042 * hov_t));
-    }
-    if on_t > 0.04 {
-        p.stroke(rect, 8.0, 1.0, accent.alpha(0.32 * on_t));
-        let bar_h = 18.0 * on_t;
-        let bar_r = Rect::from_center_size(vec2(rect.min.x + 2.5, rect.center().y), vec2(2.6, bar_h));
-        p.shadow(bar_r.expand(2.0), Corner::Capsule, 6.0, accent.alpha(0.55 * on_t));
-        p.fill(bar_r, Corner::Capsule, accent);
-    }
-
-    let cy = rect.center().y;
-    p.text_centered(
-        Rect::from_min_size(vec2(rect.min.x + 14.0, cy - num_layout.size.y * 0.5), num_layout.size),
-        &num_layout,
-        num_col,
-        1.0,
-    );
-    p.text_centered(
-        Rect::from_min_size(vec2(rect.min.x + 38.0, cy - lbl_layout.size.y * 0.5), lbl_layout.size),
-        &lbl_layout,
-        lbl_col,
-        1.0,
-    );
-
-    if badge_dot {
-        let dot_r = Rect::from_center_size(vec2(rect.max.x - 14.0, cy), vec2(6.5, 6.5));
-        p.shadow(dot_r.expand(2.0), Corner::Capsule, 5.0, accent.alpha(0.60));
-        p.fill(dot_r, Corner::Capsule, accent);
-    }
+    let _ = split_rail_item(ui, "settings-rail", idx, num, label, selected, badge_dot);
 }
 
 pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
@@ -293,7 +198,7 @@ fn draw_shortcut_keycap(ui: &mut Ui, text: &str, recording: bool, disabled: bool
     let pal = active_palette(ui.ctx);
     let accent = pal.accent;
     let w = 148.0f32;
-    let h = 28.0f32;
+    let h = 30.0f32;
     let rect = ui.allocate_fixed(vec2(w, h));
     let style = TextStyle::new(12.0)
         .weight(if disabled {
@@ -625,66 +530,15 @@ fn show_dictation_pane(
     );
 }
 
-/// Tactile chamfered visual color-palette swatch picker (zero text labels — pure color!).
+/// Tactile chamfered visual color-palette swatch picker delegating directly to `studio-glass`.
 fn color_palette_picker(ui: &mut Ui, selected: &mut ColorTheme, dark: bool) -> bool {
-    let mut changed = false;
-    for &theme in ColorTheme::ALL {
-        let active = *selected == theme;
-        let pal = palette(theme, dark);
-        let id = ui.make_id(("pal-swatch", theme.index()));
-        let rect = ui.allocate_fixed(vec2(46.0, 28.0));
-        let r = ui.interact(id, rect, Sense::Click);
-        if r.hovered || r.held {
-            ui.ctx.cursor = Cursor::Pointer;
-        }
-        if r.clicked && !active {
-            *selected = theme;
-            changed = true;
-        }
-        let on_t = ui
-            .ctx
-            .animate_bool(id.with("on"), active, anim_tuning(0.13));
-        let hov = ui
-            .ctx
-            .animate_bool(id.with("h"), r.hovered, anim_tuning(0.12));
-
-        let mut p = ui.painter();
-        if on_t > 0.05 {
-            p.shadow(
-                rect.expand(1.0),
-                6.0,
-                7.0,
-                pal.accent.alpha(if dark { 0.30 } else { 0.22 } * on_t),
-            );
-        }
-        p.gradient(rect, 6.0, pal.bg_top, pal.bg_bot, vec2(0.2, 1.0));
-        let border = pal
-            .border_tint
-            .alpha(if dark { 0.16 + 0.14 * hov } else { 0.18 + 0.14 * hov })
-            .lerp(pal.accent.alpha(0.92), on_t);
-        p.stroke(rect, 6.0, if active { 1.4 } else { 1.0 }, border);
-
-        let spec = Rect::from_min_size(
-            vec2(rect.min.x + 6.0, rect.min.y + 0.7),
-            vec2(rect.width() - 12.0, 1.0),
-        );
-        p.fill(spec, 0.0, pal.spec_tint.alpha(if dark { 0.20 } else { 0.75 }));
-
-        let cy = rect.center().y - if active { 1.0 } else { 0.0 };
-        let d1 = Rect::from_center_size(vec2(rect.center().x - 7.5, cy), vec2(9.5, 9.5));
-        let d2 = Rect::from_center_size(vec2(rect.center().x + 7.5, cy), vec2(7.5, 7.5));
-        p.fill(d1, Corner::Capsule, pal.accent);
-        p.fill(d2, Corner::Capsule, pal.secondary);
-
-        if on_t > 0.05 {
-            let rail = Rect::from_center_size(
-                vec2(rect.center().x, rect.max.y - 2.0),
-                vec2(18.0 * on_t, 2.0),
-            );
-            p.fill(rail, 1.0, pal.accent);
-        }
+    let mut sp = to_studio_palette(*selected);
+    if studio_palette_swatches(ui, &mut sp, dark) {
+        *selected = from_studio_palette(sp);
+        true
+    } else {
+        false
     }
-    changed
 }
 
 /// Compact 6-point home anchor grid (`Top Left/Center/Right`, `Bottom Left/Center/Right`).
@@ -929,8 +783,16 @@ fn draw_live_appearance_preview(
         1.0,
     );
     p.text_centered(lens_rect, &lens_txt, txt_col.fade(0.92), 1.0);
+    let right_lbl_y = if settings.show_overlay
+        && settings.overlay_style == OverlayStyle::Notch
+        && settings.overlay_position.is_top()
+    {
+        right_r.max.y - right_lbl.size.y - 7.0
+    } else {
+        right_r.min.y + 7.0
+    };
     p.text_centered(
-        Rect::from_min_size(vec2(right_r.min.x + 10.0, right_r.min.y + 7.0), right_lbl.size),
+        Rect::from_min_size(vec2(right_r.min.x + 10.0, right_lbl_y), right_lbl.size),
         &right_lbl,
         cap_col,
         1.0,
@@ -1186,6 +1048,16 @@ fn show_glass_sound_pane(
     if settings.show_overlay {
         hairline(ui);
         pref_row(ui, "Indicator size", |ui| {
+            // Keep reset button slot permanently reserved at 54 px so dragging across 100%
+            // NEVER shifts the slider track horizontally underneath the pointer!
+            if (settings.overlay_scale - 1.0).abs() > 0.02 {
+                if murmur_button_min_w(ui, "100%", MurmurBtn::Quiet, 54.0).clicked() {
+                    settings.overlay_scale = 1.0;
+                    *dirty = true;
+                }
+            } else {
+                let _ = ui.allocate_fixed(vec2(54.0, 30.0));
+            }
             fixed_width_label(
                 ui,
                 &format!("{:.0}%", settings.overlay_scale * 100.0),
@@ -1195,12 +1067,6 @@ fn show_glass_sound_pane(
             );
             if murmur_slider(ui, &mut settings.overlay_scale, 0.75..=1.50, 176.0, accent) {
                 *slider_changed = true;
-            }
-            if (settings.overlay_scale - 1.0).abs() > 0.02
-                && murmur_button_min_w(ui, "100%", MurmurBtn::Quiet, 54.0).clicked()
-            {
-                settings.overlay_scale = 1.0;
-                *dirty = true;
             }
         });
 
@@ -1260,6 +1126,14 @@ fn show_glass_sound_pane(
     hairline(ui);
 
     pref_row(ui, "Animation speed", |ui| {
+        if (settings.animation_speed - 1.0).abs() > 0.03 {
+            if murmur_button_min_w(ui, "1.0×", MurmurBtn::Quiet, 54.0).clicked() {
+                settings.animation_speed = 1.0;
+                *dirty = true;
+            }
+        } else {
+            let _ = ui.allocate_fixed(vec2(54.0, 30.0));
+        }
         fixed_width_label(
             ui,
             &format!("{:.2}×", settings.animation_speed),
@@ -1269,12 +1143,6 @@ fn show_glass_sound_pane(
         );
         if murmur_slider(ui, &mut settings.animation_speed, 0.50..=2.00, 176.0, sec) {
             *slider_changed = true;
-        }
-        if (settings.animation_speed - 1.0).abs() > 0.03
-            && murmur_button_min_w(ui, "1.0×", MurmurBtn::Quiet, 54.0).clicked()
-        {
-            settings.animation_speed = 1.0;
-            *dirty = true;
         }
     });
     setting_hint(

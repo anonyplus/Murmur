@@ -73,7 +73,7 @@ Runs right after *any* speech engine emits text:
 ### `src/live_typer.rs` & `src/paste.rs` — Focus-Safe Textbox Streaming
 - **Pure Diff Engine (100% cross-platform, unit-tested):** Computes minimal longest-common-prefix backspaces + Unicode suffix insertions (`compute_lcp_diff`) using word n-gram boundary anchoring (`locate_anchor_end`).
 - **Locked Window Anchor:** Records the foreground `HWND` on dictation start. If you Alt-Tab to another app mid-sentence, live typing pauses without injecting into the new window and resumes safely on new speech when you return.
-- **Zero Clobbering of Manual Edits:** All synthetic `SendInput` events carry `MURMUR_EXTRA_INFO` (`0x4D4D_4C54`). The passive low-level hook in `src/hotkey.rs` ignores tagged synthetic keys and immediately seals the live anchor whenever you physically type or click.
+- **Zero Clobbering & Zero Hook Lag:** All synthetic `SendInput` events carry `MURMUR_EXTRA_INFO` (`0x4D4D_4C54`). The passive low-level hook in `src/hotkey.rs` ignores tagged synthetic keys, dispatches manual-edit notifications off-hook via a non-blocking channel (never stalling Windows input or Alt-Tab focus switches), and `LiveTyper` drops its internal mutex before invoking `SendInput`.
 
 ### `src/hotkey.rs` — Universal Shortcuts & Passive Observer
 - Uses `handy-keys` for blocking global hotkeys (Global Dictation, Quick Note, and recording-only `Escape` cancel).
@@ -94,26 +94,23 @@ Runs right after *any* speech engine emits text:
 ### `src/portable.rs`, `src/startup.rs`, `src/updater.rs`, `src/catalog.rs`
 - **Storage Detection (`portable.rs`):** Portable (`.\Data\`) when `portable.mode` or `--portable` is present; Installed (`%LOCALAPPDATA%\Murmur\Data\`) when `.installed` is present or directory is read-only. Single-instance Win32 mutex wakes an existing tray instance instead of spawning duplicates.
 - **Startup (`startup.rs`):** Pure Win32 `HKCU\...\Run` entry launching `"murmur.exe" --tray` (zero admin rights).
-- **Self-Updater (`updater.rs`):** Queries GitHub Releases (`Stable` or rolling `Nightly`), verifies downloads against `SHA256SUMS.txt`, and performs either an Inno Setup silent upgrade or a `Data/`-preserving Portable ZIP swap.
+- **Self-Updater (`updater.rs`):** Queries GitHub Releases (`Stable` or rolling `Nightly`), compares commit SHAs + RFC-3339 `published_at` timestamps against compile-time `MURMUR_BUILD_EPOCH` (so Nightly never downgrades a newer Stable or local build), verifies downloads against `SHA256SUMS.txt`, and performs either an Inno Setup silent upgrade or a `Data/`-preserving Portable ZIP swap.
 
 ---
 
 ## 3. Front-End Layer (GPU Dashboard, Indicator, Quick Note & Tray)
 
-### `src/ui/` — Main Frameless GPU Dashboard (`rust-glass` over `wgpu` + `winit`)
-- **`src/ui/mod.rs`:** Frameless Windows 11 rounded window (`DwmSetWindowAttribute`), native 8-edge resize + maximize/restore subclass (`WM_NCHITTEST` / `WM_GETMINMAXINFO`), top navigation capsule (`History` · `Models` · `Vocabulary` · `Settings`), top-right `⋯` App Menu, smart `×` / `Ctrl+Click ×` / `Ctrl+Q` close logic, floating 5-second **Undo** banner, theme/palette synchronization (`System | Dark | Light` × 4 palettes), global animation speed (`anim_tuning`), and reusable custom controls:
-  - `studio_row` / `pref_row` / `pref_row_h`: Single-pass, fixed-height, non-wrapping horizontal rows (eliminates 1-frame layout wrap/shift glitches).
-  - `murmur_button_min_w`: Constant-width buttons for dynamic labels (`Check for Updates` / `Checking...`, `Record` / `Cancel`, `Options ▾` / `Options ▴`).
-  - `subtle_surface_id`: Lays out content *first* with `in_rect_sized`, then paints card backings onto `Order::Background` (`page-card-backings`) for zero-flash expand/collapse cards.
-  - `murmur_picker`: Keyboard-navigable, zero-scrollbar gliding dropdown menu (`Order::Popup`).
-- **`src/ui/history_view.rs`:** Three synced layouts (**Grid**, **List**, **Compact**), pixel-accurate search highlighting via `TextLayout::caret`, inline multi-line editing (`Ctrl+Z`/`Ctrl+Y`/`Ctrl+S`), RTL detection, audio playback, Re-run, Star, `Clean up`, and `Clear all` (unstarred).
-- **`src/ui/models_view.rs`:** Unified cards for all 7 model families (TinyASR + 6 GGUF families), Bring Your Own Model (`.gguf` / `.tzf`), OpenAI-compatible API setup + connection test, `TinyLID` controls, and live download progress.
-- **`src/ui/vocab_view.rs`:** Dictation/Bias mode controls, unified searchable Built-in + Custom Pack grid with match counters, inline Pack Editor (`Save as Custom`, `Restore Defaults`, JSON Import/Export), and personal standalone overrides.
-- **`src/ui/settings_view.rs`:** Split-rail 4-section Preferences (`01 Dictation`, `02 Appearance`, `03 Privacy`, `04 System`) with live GPU optical & indicator preview, universal shortcut recorders, Quick Note appearance controls, and SHA-256 updater card.
+### `src/ui/` & [`studio-glass`](https://github.com/anonyplus/studio-glass) — Main Frameless GPU Dashboard (`wgpu` + `winit`)
+- **Reusable Component Crate (`studio-glass`):** All core desktop controls live in the standalone open-source crate [`anonyplus/studio-glass`](https://github.com/anonyplus/studio-glass) — standardized `30 px` height and `6 px` chamfers across `studio_button`, `studio_segment`, `studio_picker`, `studio_search_input`, `studio_text_input`, `studio_password_input`, `studio_info_button`, single-convention `studio_toggle` (`|` / `○`), calibrated 5-tick `studio_slider`, `top_glass_nav`, `split_rail_item`, `studio_surface_id` (`Order::Background` exact-height backing), `centered_workspace`, `silent_scroll`, `studio_confirm_bar`, and `draw_undo_toast_bar`.
+- **`src/ui/mod.rs`:** Frameless Windows 11 rounded window (`DwmSetWindowAttribute`), native 8-edge resize + maximize/restore subclass (`WM_NCHITTEST` / `WM_GETMINMAXINFO`), fast non-blocking boot (loads initial 48 history items immediately and computes recursive disk stats off-thread), top navigation bar, `⋯` App Menu, smart `×` / `Ctrl+Click ×` / `Ctrl+Q` close logic, and `System | Dark | Light` theme sync.
+- **`src/ui/history_view.rs`:** Centered responsive workspace (`<= 1380 px`), three synced layouts (**Grid**, **List**, **Compact**), pixel-accurate search highlighting via `TextLayout::caret`, inline multi-line editing (`Ctrl+Z`/`Ctrl+Y`/`Ctrl+S`), RTL detection, audio playback, Re-run, Star, `Clean up`, and inline `Clear all` confirmation followed by a 5-second lossless Undo bar.
+- **`src/ui/models_view.rs`:** Centered `1320 px` workspace with responsive 2-column grids on wide/maximized windows (BYOM + OpenAI API side-by-side; 6 GGUF families in a 2-column matrix), zero per-frame filesystem scanning, `TinyLID` controls, and live download progress.
+- **`src/ui/vocab_view.rs`:** Centered `1320 px` workspace with progressive disclosure (`?` info toggle, hover tooltips, collapsible Spoken Commands cheat sheet), pixel-aligned `30 px` chamfered search/inputs, responsive `2 → 3 → 4` column unified Built-in + Custom pack grid, inline Pack Editor (`Save as Custom`, `Restore Defaults`, JSON Import/Export), and personal overrides.
+- **`src/ui/settings_view.rs`:** Split-rail 4-section Preferences (`01 Dictation`, `02 Appearance`, `03 Privacy`, `04 System`) with live optical & indicator preview, universal shortcut recorders, Quick Note appearance controls, and SHA-256 updater card.
 
 ### `src/overlay.rs` & `src/pill_capture.rs` — Floating Dictation Indicator
-- Borderless topmost `WS_EX_NOACTIVATE` layered Win32 window (never steals focus from your active textbox).
-- Renders 4 scalable styles (**Capsule**, **Mini Bar**, flush-bezel **Notch**, **Orb**) at `75%–150%` scale with DWM-VSync-paced (`DwmFlush`) live desktop refraction (`IDXGIOutputDuplication`), voice-reactive 5-ribbon spectral waveform, per-transcript drag repositioning, hover-only **Stop (`■`)** / **Discard (`×`)** controls, and optional `WDA_EXCLUDEFROMCAPTURE` screenshot hiding.
+- Borderless topmost `WS_EX_NOACTIVATE` layered Win32 window (never steals focus from your active textbox) with locked monitor bounds, `WM_WINDOWPOSCHANGING` + post-drag `HWND_TOPMOST` enforcement (never slips behind windows), and same-session drag position retention across `Ctrl+Space` pauses inside the same target window.
+- Renders 4 scalable styles (**Capsule**, **Mini Bar**, flush-bezel **Notch**, **Orb**) at `75%–150%` scale with DWM-VSync-paced (`DwmFlush`) live desktop refraction (`IDXGIOutputDuplication`), voice-reactive 5-ribbon spectral waveform, smooth in-place fade when closing while dragged away, hover-only **Stop (`■`)** / **Discard (`×`)** controls, and optional `WDA_EXCLUDEFROMCAPTURE` screenshot hiding.
 
 ### `src/quick_note.rs` & `src/tray.rs` — Native Win32 Auxiliary Surfaces
 - **Quick Note (`src/quick_note.rs`):** Pure Win32 layered floating scratchpad synced to Murmur's active Dark/Light mode and color palette, with customizable opacity (`68%–100%`), corner radius (`Crisp` / `Rounded` / `Extra`), font size, `Always on top`, RTL support, `Ctrl+Z`/`Ctrl+Y`, persistent Star, and Record/Stop.

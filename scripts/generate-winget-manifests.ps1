@@ -116,14 +116,15 @@ PublisherUrl: https://github.com/anonyplus
 PublisherSupportUrl: https://github.com/$Repo/issues
 PackageName: Murmur
 PackageUrl: https://github.com/$Repo
-License: GPL-3.0-or-later
+License: AGPL-3.0-or-later
 LicenseUrl: https://github.com/$Repo/blob/main/LICENSE
-ShortDescription: Pure-Rust local Liquid Glass dictation studio with real-time live typing and 7 modular speech engine families.
+ShortDescription: Fast, local-first dictation studio for Windows in pure Rust with live typing, domain vocab packs, and 7 modular speech engine families.
 Description: >-
-  Murmur is a 100% local, privacy-first Windows dictation studio built in pure Rust with
-  a GPU Liquid Glass dashboard, a real-time refractive budding Siri overlay pill, concurrent-edit-safe
-  live Unicode textbox streaming, and modular offline speech models (TinyASR, NVIDIA Parakeet,
-  Cohere Transcribe, NVIDIA Canary, NVIDIA Nemotron, Moonshine Streaming, and OpenAI Whisper).
+  Murmur is a local-first, privacy-focused Windows dictation studio built in pure Rust with
+  a native GPU interface, 4 floating dictation indicator styles, a floating Quick Note scratchpad,
+  focus-safe live Unicode streaming, editable medical & engineering vocabulary packs, OpenAI-compatible
+  API support, and 7 offline speech engine families (TinyASR, NVIDIA Parakeet, Cohere Transcribe,
+  NVIDIA Canary, NVIDIA Nemotron, Moonshine Streaming, and OpenAI Whisper).
 Moniker: murmur
 Tags:
   - speech-to-text
@@ -134,7 +135,7 @@ Tags:
   - whisper
   - tinyasr
   - parakeet
-  - liquid-glass
+  - studio-glass
 ReleaseNotesUrl: https://github.com/$Repo/releases/tag/$Tag
 ManifestType: defaultLocale
 ManifestVersion: 1.9.0
