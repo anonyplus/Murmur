@@ -19,10 +19,10 @@
 ## Live Preview
 
 <p align="center">
-  <img src="docs/images/demo.gif" alt="Murmur — Floating indicator styles and real-time medical & engineering error correction" width="88%" />
+  <img src="docs/images/demo.gif" alt="Murmur — 32-second Black & White multi-feature demo showing Dark and Light modes, all 4 indicator styles, medical & engineering error correction, Quick Note theme flip, History 5s Undo, and multi-engine support" width="90%" />
 </p>
 <p align="center">
-  <em>4 customizable floating indicator styles (Capsule · Mini Bar · Notch · Orb) with real-time clinical, technical, and multilingual error correction</em>
+  <em>Dark &amp; Light monochrome showcase · 4 floating indicator styles (Capsule · Mini Bar · Notch · Orb) · medical &amp; engineering error correction · spoken commands · drag &amp; hover controls · Quick Note · History fuzzy search &amp; 5s Undo · <a href="docs/images/demo.mp4">Watch 30 FPS MP4 with Sound Effects (1.4 MB)</a></em>
 </p>
 
 <p align="center">
