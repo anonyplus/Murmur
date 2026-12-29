@@ -26,13 +26,23 @@
 <summary><strong>More screenshots (Models catalog, Vocabulary packs, Settings, and Live Siri Pill)</strong></summary>
 
 <p align="center">
-  <img src="docs/images/models_dark.png" alt="Murmur Unified Speech Model Catalog" width="92%" />
+  <img src="docs/images/settings_appearance_dark.png" alt="Murmur Appearance — Dark Palette 1" width="46%" />
+  &nbsp;
+  <img src="docs/images/settings_appearance_jade_dark.png" alt="Murmur Appearance — Dark Palette 2" width="46%" />
+</p>
+<p align="center">
+  <img src="docs/images/history_jade_dark.png" alt="Murmur History — Alternate Dark Theme" width="46%" />
+  &nbsp;
+  <img src="docs/images/history_jade_light.png" alt="Murmur History — Alternate Light Theme" width="46%" />
+</p>
+<p align="center">
+  <img src="docs/images/models_custom_dark.png" alt="Murmur Unified Speech Model Catalog & Bring Your Own Model" width="92%" />
 </p>
 <p align="center">
   <img src="docs/images/vocab_dark.png" alt="Murmur Custom Vocabulary Packs" width="92%" />
 </p>
 <p align="center">
-  <img src="docs/images/settings_dark.png" alt="Murmur Categorized Settings — Dictation" width="92%" />
+  <img src="docs/images/settings_dark.png" alt="Murmur Split-Rail Settings — Dictation" width="92%" />
 </p>
 <p align="center">
   <img src="docs/images/settings_system_dark.png" alt="Murmur System, Startup & Stable/Nightly Updater" width="92%" />
@@ -50,12 +60,12 @@
 ## Why Murmur?
 
 - **Real-Time Live Typing Into Any App:** Press **`Ctrl+Space`** (configurable) anywhere on Windows and speak. Murmur streams Unicode directly into your focused textbox with concurrent-edit safety — if you manually type, click inside a sentence, or switch to Murmur mid-dictation, it seals cleanly and **never** backspaces over your edits or dumps stale bursts into the middle of your draft.
-- **Real GPU Liquid Glass Dashboard (`MasterKPG/rust-glass`):** Native frameless Windows 11 rounded window on DirectX 12 (`Quality::Full`) with a horizontal gliding Liquid Glass capsule bar (`History · Models · Vocabulary · Settings`), zero scrollbars, a 2-column Bento History grid (with automatic RTL support), and a custom theme-matched Liquid Glass system tray popup.
-- **60 FPS Refractive Top-Edge Siri Pill:** Buds organically out of the top monitor edge via metaball `smin`, refracts live scrolling desktop content behind the capsule via pill-only DXGI Desktop Duplication (`0%` idle CPU/GPU when hidden), stays visible in screenshots (`Win+Shift+S` / `PrintScreen`), blooms from pearlescent white into voice-reactive rainbow waves, and reveals symmetric **`■` Stop** and **`×` Discard** controls only on hover.
-- **7 Modular Offline Speech Engine Families (47 Verified Models/Packs):** Run tiny `~30–37 MB` pure-Rust streaming models (`TinyASR` + `TinyLID` automatic language switching) or download heavier AVX2 GGUF engines (`NVIDIA Parakeet`, `Cohere Transcribe`, `NVIDIA Canary`, `NVIDIA Nemotron`, `Moonshine Streaming`, `OpenAI Whisper`) on demand with SHA-256 verification.
+- **Bespoke Glass UI (`MasterKPG/rust-glass`) with Dark & Light Color Palettes:** Native frameless Windows 11 rounded window on DirectX 12 (`Quality::Auto` adaptive frame pacing) with custom chamfered glass controls (rocker switches, calibrated console faders, prism selectors, and architectural top navigation deck), calm zero-overshoot transitions, zero scrollbars, a 2-column Bento History grid (with automatic RTL support), a numbered split-rail Settings workspace, and **4 visual color palettes** each supporting dedicated **Dark** and **Light** modes — synced across the GPU canvas, DWM border, and custom Liquid Glass system tray popup.
+- **60 FPS Refractive Top-Edge Siri Pill:** Buds organically out of the top monitor edge via metaball `smin`, refracts live scrolling desktop content behind the capsule via pill-only DXGI Desktop Duplication (`0%` idle CPU/GPU when hidden), centers accurately across Per-Monitor V2 DPI displays, retracts smoothly with zero bounce on stop, stays visible in screenshots (`Win+Shift+S` / `PrintScreen`), blooms from pearlescent white into voice-reactive rainbow waves, and reveals symmetric **`■` Stop** and **`×` Discard** controls only on hover.
+- **7 Modular Offline Speech Engine Families (47 Verified Models/Packs) + Bring Your Own Model:** Run tiny `~30–37 MB` pure-Rust streaming models via upstream [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr) (language packs fetched on demand from [`TelegramMessenger/TinyASR`](https://huggingface.co/TelegramMessenger/TinyASR) + `TinyLID` automatic language switching), download heavier AVX2 GGUF engines (`NVIDIA Parakeet`, `Cohere Transcribe`, `NVIDIA Canary`, `NVIDIA Nemotron`, `Moonshine Streaming`, `OpenAI Whisper`) with SHA-256 verification, **or bring your own local `.gguf` or `.tzf` model** directly from disk or `Data/models/custom/` with automatic capability detection.
 - **Custom Open-Source Vocabulary Packs:** Bundle domain hotwords and exact `spoken → written` replacements (with optional *Engineering*, *Medical*, and *Finance & Legal* starter templates) — wired directly into TinyASR's Aho-Corasick BPE `ContextGraph` decoder and post-processor.
 - **In-App Auto-Updater (`Stable` & `Nightly`) + Launch at Sign-In:** Choose **Stable** releases or rolling **Nightly** prereleases right inside **Settings**, toggle **`Off` / `Notify` / `Auto`** background update behavior, and apply updates with 1 click — cryptographically verified against `SHA256SUMS.txt` before touching a single file (runs Inno Setup silent upgrade when installed, or swaps binaries while preserving `.\Data\` when portable). Also includes a pure-Win32 **`Launch at Windows sign-in`** toggle (zero admin required).
-- **Granular Storage & Privacy Toggles:** Every feature can be turned on or off cleanly in **Settings** — disable **Save history** for zero-trace dictation, disable **Save audio recordings** to keep text-only transcripts (`~0.2 KB/item`) without saving audio clips, or enable compact 4:1 IMA-ADPCM WAV (`~486 KB/min`) with starred-safe automatic retention policies. You can also independently toggle live textbox streaming, clipboard preservation, chimes, the floating pill, tray behavior, and reduced motion.
+- **Granular Storage & Privacy Toggles:** Every feature can be turned on or off cleanly in **Settings** — disable **Save history** for zero-trace dictation, disable **Save audio recordings** to keep text-only transcripts (`~0.2 KB/item`) without saving audio clips, or enable compact 4:1 IMA-ADPCM WAV (`~486 KB/min`) with starred-safe automatic retention policies. You can also independently toggle live textbox streaming, clipboard preservation, chimes, the floating pill, and tray behavior.
 
 ---
 
@@ -109,6 +119,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-portable.ps1
 | **NVIDIA Nemotron** (4 variants) | GGUF AVX2 (`transcribe-cpp`) | Yes | Streaming 32-language & English cache-aware models (`Q4/Q8`) |
 | **Moonshine Streaming** (3 variants) | GGUF AVX2 (`transcribe-cpp`) | Yes | Ultra-compact edge streaming (`Tiny`, `Small`, `Medium` Q8) |
 | **OpenAI Whisper** (6 variants) | GGUF AVX2 (`transcribe-cpp`) | Batch | Classic multilingual fallback (`Tiny` through `Large v3 Turbo` Q4/Q8 + Translate-to-English) |
+| **Custom Local Models (BYOM)** | Any `.gguf` or TinyASR `.tzf` | Auto-detected | Browse, paste a path, or drop models into `Data/models/custom/` — capabilities auto-detected without copying weights |
 
 ---
 

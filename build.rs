@@ -187,50 +187,157 @@ fn encode_ico_dib(size: u32, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Crisp Liquid Glass orb icon matching `tray::render_orb_rgba` (renders razor-sharp at 16..256).
+/// Convert normalized hue `[0, 1)` to vivid sRGB `(r, g, b)` for optical glass dispersion
+/// and iridescent rainbow acoustic wave ribbons.
+#[inline]
+fn icon_spectrum(t: f32) -> (f32, f32, f32) {
+    let h = t.rem_euclid(1.0) * 6.0;
+    let x = 1.0 - (h % 2.0 - 1.0).abs();
+    let (r, g, b) = match h as u32 {
+        0 => (1.0, x, 0.25),
+        1 => (x, 1.0, 0.45),
+        2 => (0.20, 1.0, 0.72 + 0.28 * x),
+        3 => (0.22, 0.55 + 0.45 * x, 1.0),
+        4 => (0.55 + 0.45 * x, 0.30, 1.0),
+        _ => (1.0, 0.26, 0.48 + 0.52 * x),
+    };
+    (r, g, b)
+}
+
+/// Signature Murmur **Liquid Glass Rainbow Capsule Wave** emblem (4×4 MSAA supersampled SDF,
+/// razor-sharp at 16, 32, 48, 64, and 256 px on both dark and light Windows 11 taskbars!).
 fn render_orb_icon_rgba(size: u32) -> Vec<u8> {
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let half = size as f32 * 0.5;
-    let radius = half - (size as f32 * 0.045).max(1.0);
+    let scale = half;
+    let hw = 0.94f32;
+    let hh = 0.62f32;
+    let r_cap = hh;
+    let straight_x = hw - r_cap;
+
+    // 4×4 stratified supersampling for crisp edges & silky rainbow waves even at 16–32 px
+    const SUB: usize = 4;
+    const INV_N: f32 = 1.0 / (SUB * SUB) as f32;
 
     for y in 0..size {
         for x in 0..size {
-            let dx = (x as f32 + 0.5 - half) / radius;
-            let dy = (y as f32 + 0.5 - half) / radius;
-            let r = (dx * dx + dy * dy).sqrt();
-            if r > 1.06 {
-                continue;
+            let mut acc_r = 0.0f32;
+            let mut acc_g = 0.0f32;
+            let mut acc_b = 0.0f32;
+            let mut acc_a = 0.0f32;
+
+            for sy in 0..SUB {
+                let fy = y as f32 + (sy as f32 + 0.5) / SUB as f32;
+                let dy = (fy - half) / scale;
+                for sx in 0..SUB {
+                    let fx = x as f32 + (sx as f32 + 0.5) / SUB as f32;
+                    let dx = (fx - half) / scale;
+
+                    let qx = (dx.abs() - straight_x).max(0.0);
+                    let qy = dy.abs();
+                    let d = qx.hypot(qy) - r_cap;
+
+                    // Soft ambient elevation shadow outside capsule (helps legibility on light taskbars)
+                    if d > 0.0 {
+                        let sh_d = (dx.abs() - straight_x).max(0.0).hypot((dy - 0.06).abs()) - r_cap;
+                        if sh_d > 0.0 && sh_d < 0.16 {
+                            let sa = (1.0 - sh_d / 0.16).powf(2.2) * 0.34;
+                            acc_a += sa;
+                        }
+                        continue;
+                    }
+
+                    // Deep neutral smoked glass interior (palette-agnostic on every theme!)
+                    let top_grad = ((-dy / hh + 1.0) * 0.5).clamp(0.0, 1.0);
+                    let dome = (1.0 - (dx * dx * 0.48 + (dy + 0.12) * (dy + 0.12) * 1.1)).max(0.0);
+                    let mut cr = 0.052 + 0.062 * top_grad + 0.032 * dome;
+                    let mut cg = 0.060 + 0.072 * top_grad + 0.038 * dome;
+                    let mut cb = 0.095 + 0.095 * top_grad + 0.055 * dome;
+
+                    // Subtle dark top bevel shading inside upper edge for optical glass depth
+                    let top_shadow = ((-d) / 0.18).clamp(0.0, 1.0);
+                    let top_tint = (1.0 - top_shadow) * ((-dy / hh).max(0.0));
+                    cr *= 1.0 - 0.28 * top_tint;
+                    cg *= 1.0 - 0.24 * top_tint;
+                    cb *= 1.0 - 0.16 * top_tint;
+
+                    // Flowing iridescent rainbow-to-white acoustic wave ribbons inside capsule!
+                    let env = (1.0 - (dx / 0.84).powi(2)).max(0.0).powf(1.15);
+                    let y1 = 0.28 * env * (dx * 3.75).sin();
+                    let y2 = -0.25 * env * (dx * 3.25 + 0.85).sin();
+                    let y3 = 0.11 * env * (dx * 5.0 - 0.45).cos();
+
+                    let d1 = (dy - y1).abs();
+                    let d2 = (dy - y2).abs();
+                    let d3 = (dy - y3).abs();
+
+                    // Ribbon 1: Cyan -> Emerald -> Warm Gold
+                    let (r1, g1, b1) = icon_spectrum(0.46 + dx * 0.28);
+                    let glow1 = (-(d1 * d1) / 0.032).exp() * 0.56 * env;
+                    let core1 = (-(d1 * d1) / 0.0042).exp() * 0.92 * env;
+
+                    // Ribbon 2: Violet -> Magenta -> Coral
+                    let (r2, g2, b2) = icon_spectrum(0.76 + dx * 0.26);
+                    let glow2 = (-(d2 * d2) / 0.032).exp() * 0.54 * env;
+                    let core2 = (-(d2 * d2) / 0.0042).exp() * 0.88 * env;
+
+                    // Ribbon 3: Pearlescent white harmonic core thread
+                    let core3 = (-(d3 * d3) / 0.0034).exp() * 0.72 * env;
+
+                    cr += r1 * (glow1 + core1) + r2 * (glow2 + core2) + core3 * 0.95;
+                    cg += g1 * (glow1 + core1) + g2 * (glow2 + core2) + core3 * 0.97;
+                    cb += b1 * (glow1 + core1) + b2 * (glow2 + core2) + core3 * 1.00;
+
+                    // Luminous pearlescent center convergence boost where ribbons cross
+                    let cross = (core1 * core2 * 2.2).min(0.65);
+                    cr += cross;
+                    cg += cross;
+                    cb += cross;
+
+                    // Optical chromatic-dispersion rainbow Fresnel rim around the glass capsule!
+                    let edge_in = (-d).max(0.0);
+                    let rim = (1.0 - (edge_in / 0.14).clamp(0.0, 1.0)).powf(2.2);
+                    let angle = dy.atan2(dx) / std::f32::consts::TAU;
+                    let (rr, rg, rb) = icon_spectrum(angle + 0.15);
+                    let top_arc = ((-dy / hh - 0.12).max(0.0) * 1.35).min(1.0);
+                    let rim_prism = rim * 0.50;
+                    let rim_spec = rim * (0.20 + 0.62 * top_arc);
+                    cr += rr * rim_prism + rim_spec;
+                    cg += rg * rim_prism + rim_spec;
+                    cb += rb * rim_prism + rim_spec;
+
+                    // Crisp 1 px smoked outer bevel so the capsule pops sharply on light taskbars too
+                    let outer_bevel = (1.0 - (edge_in / 0.032).clamp(0.0, 1.0)).powf(1.8);
+                    cr *= 1.0 - 0.38 * outer_bevel;
+                    cg *= 1.0 - 0.36 * outer_bevel;
+                    cb *= 1.0 - 0.32 * outer_bevel;
+
+                    // Delicate inner upper-glass highlight band
+                    let hl_y = dy + hh * 0.64;
+                    let hl_env = (1.0 - (dx / 0.66).powi(2)).max(0.0);
+                    let hl = (-(hl_y * hl_y) / 0.012).exp() * hl_env * 0.22;
+                    cr += hl;
+                    cg += hl;
+                    cb += hl;
+
+                    // Premultiply-friendly accumulation (alpha = 1.0 inside capsule)
+                    acc_r += cr.clamp(0.0, 1.0);
+                    acc_g += cg.clamp(0.0, 1.0);
+                    acc_b += cb.clamp(0.0, 1.0);
+                    acc_a += 1.0;
+                }
             }
-            let aa = ((1.03 - r) * radius * 0.85).clamp(0.0, 1.0);
 
-            // Deep sculpted obsidian crystal base
-            let mut cr = 0.05f32;
-            let mut cg = 0.08f32;
-            let mut cb = 0.16f32;
-
-            // Luminous pearlescent-to-rainbow prism wave across the orb center
-            let horizon = (-((dy + 0.02) * 3.5).powi(2)).exp();
-            let radial_core = (-((dx * 0.88).powi(2) + (dy * 1.35).powi(2)) * 2.2).exp();
-            let upper_coral = (-((dy + 0.30) * 2.8).powi(2) - ((dx + 0.12) * 1.3).powi(2)).exp();
-            let lower_violet = (-((dy - 0.28) * 2.8).powi(2) - ((dx - 0.14) * 1.3).powi(2)).exp();
-
-            cr += 0.24 * horizon + 0.88 * upper_coral + 0.56 * lower_violet + 0.78 * radial_core;
-            cg += 0.78 * horizon + 0.44 * upper_coral + 0.30 * lower_violet + 0.90 * radial_core;
-            cb += 1.00 * horizon + 0.38 * upper_coral + 0.96 * lower_violet + 1.00 * radial_core;
-
-            // Curved crystal specular rim
-            let rim = ((r - 0.80) / 0.20).clamp(0.0, 1.0).powf(2.0);
-            let top_spec = ((-dy - 0.12).max(0.0) * 1.35).min(1.0);
-            let spec = rim * (0.42 + 0.58 * top_spec);
-            cr += spec * 0.90;
-            cg += spec * 0.95;
-            cb += spec * 1.00;
-
+            let a = (acc_a * INV_N).clamp(0.0, 1.0);
             let idx = ((y * size + x) * 4) as usize;
-            rgba[idx] = (cr.clamp(0.0, 1.0) * 255.0) as u8;
-            rgba[idx + 1] = (cg.clamp(0.0, 1.0) * 255.0) as u8;
-            rgba[idx + 2] = (cb.clamp(0.0, 1.0) * 255.0) as u8;
-            rgba[idx + 3] = (aa * 255.0) as u8;
+            if a > 0.002 {
+                // Unpremultiply RGB for straight RGBA output (Windows ICO & winit expect straight RGBA)
+                let inv_a = 1.0 / (acc_a * INV_N);
+                rgba[idx] = ((acc_r * INV_N * inv_a).clamp(0.0, 1.0) * 255.0) as u8;
+                rgba[idx + 1] = ((acc_g * INV_N * inv_a).clamp(0.0, 1.0) * 255.0) as u8;
+                rgba[idx + 2] = ((acc_b * INV_N * inv_a).clamp(0.0, 1.0) * 255.0) as u8;
+                rgba[idx + 3] = (a * 255.0) as u8;
+            }
         }
     }
     rgba

@@ -6,13 +6,13 @@ pub mod gguf_engine;
 pub mod tinyasr_engine;
 
 use crate::catalog::{
-    EngineKind, all_models, find_model, installed_tinyasr_packs, is_lid_installed,
-    is_model_installed,
+    EngineKind, all_models, find_model, installed_tinyasr_packs, is_custom_model_installed,
+    is_lid_installed, is_model_installed, resolve_custom_model_path,
 };
 use crate::engine::gguf_engine::LoadedGguf;
 use crate::engine::tinyasr_engine::{LoadedTinyAsr, LoadedTinyLid};
 use crate::portable::PortablePaths;
-use crate::settings::AppSettings;
+use crate::settings::{AppSettings, CustomModelEntry};
 use crate::vocab::VocabConfig;
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
@@ -123,6 +123,26 @@ impl EngineManager {
         Ok(loaded)
     }
 
+    pub fn ensure_custom_tiny(&self, entry: &CustomModelEntry) -> Result<Arc<LoadedTinyAsr>> {
+        let mut c = self.cache.lock();
+        c.last_used = Instant::now();
+        if let Some(m) = c.tiny_models.get(&entry.id) {
+            return Ok(Arc::clone(m));
+        }
+        drop(c);
+        let path = resolve_custom_model_path(&self.paths, &entry.path);
+        let loaded = Arc::new(LoadedTinyAsr::load_from_path(
+            &self.paths,
+            &entry.id,
+            &path,
+            &entry.name,
+        )?);
+        let mut c = self.cache.lock();
+        c.tiny_models.insert(entry.id.clone(), Arc::clone(&loaded));
+        c.last_used = Instant::now();
+        Ok(loaded)
+    }
+
     pub fn ensure_lid(&self) -> Result<Arc<LoadedTinyLid>> {
         let c = self.cache.lock();
         if let Some(ref l) = c.tiny_lid {
@@ -167,8 +187,16 @@ impl EngineManager {
         self.installed_lid_candidates(settings).len() >= 2
     }
 
-    /// Resolve which installed model to actually run if the configured one isn't installed yet.
+    /// Resolve which installed model (built-in catalog OR user custom `.gguf`/`.tzf`) to run.
     pub fn effective_model_id(&self, settings: &AppSettings) -> Option<String> {
+        if let Some(entry) = settings
+            .custom_models
+            .iter()
+            .find(|c| c.id == settings.active_model_id)
+            && is_custom_model_installed(&self.paths, entry)
+        {
+            return Some(entry.id.clone());
+        }
         if is_model_installed(&self.paths, &settings.active_model_id) {
             return Some(settings.active_model_id.clone());
         }
@@ -177,7 +205,23 @@ impl EngineManager {
                 return Some(spec.id.to_string());
             }
         }
+        for entry in &settings.custom_models {
+            if is_custom_model_installed(&self.paths, entry) {
+                return Some(entry.id.clone());
+            }
+        }
         None
+    }
+
+    /// Friendly display name for any catalog or custom model ID.
+    pub fn display_name(&self, settings: &AppSettings, model_id: &str) -> String {
+        if let Some(spec) = find_model(model_id) {
+            return spec.name.to_string();
+        }
+        if let Some(entry) = settings.custom_models.iter().find(|c| c.id == model_id) {
+            return entry.name.clone();
+        }
+        crate::catalog::short_model_name(model_id)
     }
 
     /// Find the best installed model/pack supporting `detected_lang` (preferring the
@@ -204,8 +248,74 @@ impl EngineManager {
     ) -> Result<TranscriptionResult> {
         let start = Instant::now();
         let Some(primary_id) = self.effective_model_id(settings) else {
-            bail!("No speech model installed yet — open Models tab to download TinyASR (31 MB)");
+            bail!("No speech model installed yet — open Models tab to download or add a local model");
         };
+
+        // Handle user-supplied local `.gguf` or `.tzf` models ("Bring Your Own Model").
+        if let Some(custom) = settings.custom_models.iter().find(|c| c.id == primary_id) {
+            if cancel.load(Ordering::SeqCst) {
+                bail!("cancelled");
+            }
+            let (raw_text, detected_lang) = if custom.is_tinyasr() {
+                let model = self.ensure_custom_tiny(custom)?;
+                let lang = if custom.default_lang.is_empty() || custom.default_lang == "auto" {
+                    model
+                        .models
+                        .langs()
+                        .first()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "en".to_string())
+                } else {
+                    custom.default_lang.clone()
+                };
+                let text = model.transcribe_batch(pcm, &lang, &settings.vocab, cancel)?;
+                (text, lang)
+            } else {
+                let resolved = resolve_custom_model_path(&self.paths, &custom.path);
+                let mut c = self.cache.lock();
+                c.last_used = Instant::now();
+                let need_load = c
+                    .gguf
+                    .as_ref()
+                    .map(|g| g.model_id != custom.id)
+                    .unwrap_or(true);
+                if need_load {
+                    c.gguf = None;
+                    let loaded = LoadedGguf::load_from_path(&custom.id, &resolved, &custom.name)?;
+                    c.gguf = Some(loaded);
+                }
+                let gguf = c.gguf.as_mut().unwrap();
+                let lang_hint = if custom.default_lang.is_empty() || custom.default_lang == "auto" {
+                    None
+                } else {
+                    Some(custom.default_lang.as_str())
+                };
+                let (text, det) = gguf.transcribe_batch(
+                    pcm,
+                    lang_hint,
+                    &settings.vocab,
+                    &settings.gguf,
+                    cancel,
+                )?;
+                let final_lang = det.unwrap_or_else(|| {
+                    if custom.default_lang.is_empty() {
+                        "auto".to_string()
+                    } else {
+                        custom.default_lang.clone()
+                    }
+                });
+                (text, final_lang)
+            };
+            let processed = settings.vocab.post_process(&raw_text);
+            let latency_ms = start.elapsed().as_millis() as u32;
+            return Ok(TranscriptionResult {
+                text: processed,
+                model_id: custom.id.clone(),
+                language: detected_lang,
+                latency_ms,
+            });
+        }
+
         let Some(primary_spec) = find_model(&primary_id) else {
             bail!("Unknown model {primary_id}");
         };
@@ -342,6 +452,30 @@ impl EngineManager {
             return None;
         }
         let primary_id = self.effective_model_id(settings)?;
+
+        // User-supplied local `.tzf` / streaming `.gguf` live preview!
+        if let Some(custom) = settings.custom_models.iter().find(|c| c.id == primary_id) {
+            if custom.is_tinyasr() {
+                return self.start_custom_tiny_preview_worker(
+                    custom.clone(),
+                    settings.vocab.clone(),
+                    stop,
+                    cancel,
+                    on_preview,
+                    on_tick,
+                );
+            }
+            return self.start_custom_gguf_preview_worker(
+                custom.clone(),
+                settings.vocab.clone(),
+                settings.gguf.clone(),
+                stop,
+                cancel,
+                on_preview,
+                on_tick,
+            );
+        }
+
         let spec = find_model(&primary_id)?;
         if !spec.streaming {
             return None;
@@ -558,6 +692,143 @@ impl EngineManager {
                         }
                 }
                 // Release compute lease cleanly on exit.
+                stream.reset();
+            })
+            .ok()?;
+
+        Some((tx, handle))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_custom_tiny_preview_worker(
+        self: &Arc<Self>,
+        entry: CustomModelEntry,
+        vocab: VocabConfig,
+        stop: Arc<AtomicBool>,
+        cancel: Arc<AtomicBool>,
+        on_preview: Arc<dyn Fn(LivePreview) + Send + Sync>,
+        on_tick: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<(std::sync::mpsc::Sender<Vec<f32>>, std::thread::JoinHandle<()>)> {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
+        let mgr = Arc::clone(self);
+
+        let handle = std::thread::Builder::new()
+            .name("custom-tinyasr-live".into())
+            .spawn(move || {
+                let Ok(loaded) = mgr.ensure_custom_tiny(&entry) else {
+                    return;
+                };
+                let lang = if entry.default_lang.is_empty() || entry.default_lang == "auto" {
+                    loaded
+                        .models
+                        .langs()
+                        .first()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "en".to_string())
+                } else {
+                    entry.default_lang.clone()
+                };
+                let Ok(mut session) = loaded.start_stream(&lang, &vocab) else {
+                    return;
+                };
+                loop {
+                    if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let chunk = match rx.recv_timeout(Duration::from_millis(35)) {
+                        Ok(c) => c,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            on_tick();
+                            continue;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    on_tick();
+                    if let Some((committed, tentative)) = session.push(&chunk) {
+                        on_preview(LivePreview {
+                            committed: vocab.post_process(&committed),
+                            tentative: vocab.post_process(&tentative),
+                        });
+                    }
+                }
+            })
+            .ok()?;
+
+        Some((tx, handle))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_custom_gguf_preview_worker(
+        self: &Arc<Self>,
+        entry: CustomModelEntry,
+        vocab: VocabConfig,
+        gguf_opts: crate::settings::GgufEngineOptions,
+        stop: Arc<AtomicBool>,
+        cancel: Arc<AtomicBool>,
+        on_preview: Arc<dyn Fn(LivePreview) + Send + Sync>,
+        on_tick: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<(std::sync::mpsc::Sender<Vec<f32>>, std::thread::JoinHandle<()>)> {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
+        let mgr = Arc::clone(self);
+
+        let handle = std::thread::Builder::new()
+            .name("custom-gguf-live".into())
+            .spawn(move || {
+                let resolved = resolve_custom_model_path(&mgr.paths, &entry.path);
+                let mut c = mgr.cache.lock();
+                c.last_used = Instant::now();
+                let need_load = c
+                    .gguf
+                    .as_ref()
+                    .map(|g| g.model_id != entry.id)
+                    .unwrap_or(true);
+                if need_load {
+                    c.gguf = None;
+                    match LoadedGguf::load_from_path(&entry.id, &resolved, &entry.name) {
+                        Ok(loaded) => c.gguf = Some(loaded),
+                        Err(e) => {
+                            log::warn!("Custom GGUF live preview load skipped: {e}");
+                            return;
+                        }
+                    }
+                }
+                let Some(gguf) = c.gguf.as_mut() else {
+                    return;
+                };
+                if !gguf.supports_streaming() {
+                    return;
+                }
+                let lang_hint = if entry.default_lang.is_empty() || entry.default_lang == "auto" {
+                    None
+                } else {
+                    Some(entry.default_lang.as_str())
+                };
+                let Ok(mut stream) = gguf.begin_stream(lang_hint, &vocab, &gguf_opts) else {
+                    return;
+                };
+                loop {
+                    if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let chunk = match rx.recv_timeout(Duration::from_millis(35)) {
+                        Ok(c) => c,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            on_tick();
+                            continue;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    on_tick();
+                    if let Ok(upd) = stream.feed(&chunk)
+                        && upd.result_changed
+                    {
+                        let txt = stream.text();
+                        on_preview(LivePreview {
+                            committed: vocab.post_process(&txt.committed),
+                            tentative: vocab.post_process(&txt.tentative),
+                        });
+                    }
+                }
                 stream.reset();
             })
             .ok()?;

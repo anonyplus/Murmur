@@ -6,6 +6,7 @@ use crate::catalog::{TINYASR_LID, TINYASR_PAR, TINYASR_VAD, companion_path, find
 use crate::portable::PortablePaths;
 use crate::vocab::VocabConfig;
 use anyhow::{Result, bail};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tinyasr::{Event, Models, Options, Session, Transcription, Word};
@@ -22,15 +23,27 @@ impl LoadedTinyAsr {
             bail!("unknown TinyASR model {model_id}");
         };
         let asr_path = model_path(paths, spec);
-        let vad_path = companion_path(paths, TINYASR_VAD);
         if !asr_path.exists() {
             bail!("{} is not downloaded yet", spec.name);
         }
+        Self::load_from_path(paths, model_id, &asr_path, spec.name)
+    }
+
+    pub fn load_from_path(
+        paths: &PortablePaths,
+        model_id: &str,
+        asr_path: &Path,
+        display_name: &str,
+    ) -> Result<Self> {
+        let vad_path = companion_path(paths, TINYASR_VAD);
+        if !asr_path.exists() {
+            bail!("TinyASR file not found: {}", asr_path.display());
+        }
         if !vad_path.exists() {
-            bail!("Silero VAD asset missing — re-download {}", spec.name);
+            bail!("Silero VAD asset missing — download any TinyASR Language Pack once to fetch silero_vad.onnx");
         }
 
-        let mut models = Models::load_file(&asr_path, &vad_path)
+        let mut models = Models::load_file(asr_path, &vad_path)
             .map_err(|e| anyhow::anyhow!("TinyASR load failed: {e}"))?;
 
         let par_path = companion_path(paths, TINYASR_PAR);
@@ -44,8 +57,7 @@ impl LoadedTinyAsr {
         models.set_threads(threads);
 
         log::info!(
-            "Loaded TinyASR '{}' (langs={:?}, threads={threads})",
-            spec.name,
+            "Loaded TinyASR '{display_name}' (langs={:?}, threads={threads})",
             models.langs()
         );
         Ok(Self {

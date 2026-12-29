@@ -151,7 +151,7 @@ pub fn family_meta(family: ModelFamily) -> &'static FamilyMeta {
             family: ModelFamily::TinyAsr,
             name: "TinyASR",
             tagline: "~31 MB / language  ·  ~50× RT AVX2  ·  Live Streaming  ·  Native Hotwords",
-            description: "One lightweight pure-Rust streaming engine extended with modular language packs. Download only the languages you speak; click any installed language to make it primary.",
+            description: "Upstream pure-Rust streaming engine (dkaraush/tinyasr · GPL-3.0) with ~31 MB on-demand language packs fetched from TelegramMessenger/TinyASR. Download only the languages you speak.",
             size_range: "30–37 MB / lang",
             variant_noun: "Language Pack",
             supports_translate: false,
@@ -1399,9 +1399,91 @@ pub fn short_model_name(id: &str) -> String {
             ModelFamily::Whisper => "Whisper",
         };
         format!("{fam} {}", spec.short_chip)
+    } else if let Some(rest) = id.strip_prefix("custom:") {
+        format!("Custom · {rest}")
     } else {
         id.to_string()
     }
+}
+
+/// Resolve a custom model path (absolute paths are used as-is; relative paths resolve
+/// inside `Data/models/`).
+pub fn resolve_custom_model_path(paths: &PortablePaths, raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw.trim());
+    if p.is_absolute() {
+        p
+    } else {
+        paths.models_dir.join(p)
+    }
+}
+
+/// Returns `true` when a user-registered custom `.gguf` or `.tzf` model file is present and ready.
+pub fn is_custom_model_installed(
+    paths: &PortablePaths,
+    entry: &crate::settings::CustomModelEntry,
+) -> bool {
+    let resolved = resolve_custom_model_path(paths, &entry.path);
+    let file_ok = resolved
+        .metadata()
+        .map(|m| m.is_file() && m.len() > 1024 * 64)
+        .unwrap_or(false);
+    if !file_ok {
+        return false;
+    }
+    if entry.is_tinyasr() {
+        companion_path(paths, TINYASR_VAD)
+            .metadata()
+            .map(|m| m.len() > 1024 * 16)
+            .unwrap_or(false)
+    } else {
+        entry.is_gguf()
+    }
+}
+
+/// Scan `Data/models/custom/` for any `.gguf` or `.tzf` files dropped directly by the user
+/// and return synthetic `CustomModelEntry` candidates for any not yet registered.
+pub fn discover_dropped_custom_models(
+    paths: &PortablePaths,
+    existing: &[crate::settings::CustomModelEntry],
+) -> Vec<crate::settings::CustomModelEntry> {
+    let custom_dir = paths.models_dir.join("custom");
+    let Ok(rd) = fs::read_dir(&custom_dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "gguf" && ext != "tzf" {
+            continue;
+        }
+        let p_str = p.to_string_lossy().to_string();
+        if existing
+            .iter()
+            .any(|e| resolve_custom_model_path(paths, &e.path) == p)
+        {
+            continue;
+        }
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("custom-model")
+            .to_string();
+        found.push(crate::settings::CustomModelEntry {
+            id: format!("custom:{stem}"),
+            name: stem,
+            path: p_str,
+            default_lang: "auto".into(),
+        });
+    }
+    found
 }
 
 pub fn installed_tinyasr_packs(paths: &PortablePaths) -> Vec<&'static ModelSpec> {
@@ -1486,6 +1568,10 @@ impl DownloadManager {
             paths,
             active: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn has_active_downloads(&self) -> bool {
+        !self.active.lock().is_empty()
     }
 
     pub fn progress_snapshot(&self) -> HashMap<String, DownloadProgress> {

@@ -1495,13 +1495,12 @@ mod win32_overlay {
         };
         let from_top = pos == OverlayPosition::TopCenter;
 
-        let (scr_w, scr_h) =
-            unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-        let x = (scr_w - w) / 2;
+        let (mon_l, mon_t, mon_w, mon_h) = active_monitor_bounds();
+        let x = mon_l + (mon_w - w) / 2;
         let y = if from_top {
-            0
+            mon_t
         } else {
-            (scr_h - h).max(0)
+            (mon_t + mon_h - h).max(mon_t)
         };
 
         // Check screenshot freeze state (also catches Snipping Tool launched from Start menu!).
@@ -1588,9 +1587,29 @@ mod win32_overlay {
             (PILL_BODY_W, PILL_BODY_H, settled_cy, 1.0)
         };
 
-        // Two-beat organic Apple budding: center drops out of edge first (pulling neck!),
-        // then capsule expands horizontally with subtle elastic bounce as the neck snaps free!
-        spring_step(&mut st.center_y, &mut st.center_y_vel, target_cy, 16.5, 0.72, dt);
+        // Opening: organic elastic budding out of the screen edge (damping ~0.72).
+        // Closing: critically/overdamped monotonic suction (damping 1.15) with clamped exit
+        // velocity so the pill NEVER overshoots and bounces back onto the screen after Stop!
+        let (cy_omega, cy_damp) = if st.closing { (18.0, 1.18) } else { (16.5, 0.72) };
+        let (w_omega, w_damp) = if st.closing { (18.0, 1.15) } else { (15.0, 0.68) };
+        let (h_omega, h_damp) = if st.closing { (18.0, 1.15) } else { (16.0, 0.76) };
+
+        spring_step(&mut st.center_y, &mut st.center_y_vel, target_cy, cy_omega, cy_damp, dt);
+        if st.closing {
+            if from_top {
+                st.center_y_vel = st.center_y_vel.min(0.0);
+                if st.center_y < target_cy {
+                    st.center_y = target_cy;
+                    st.center_y_vel = 0.0;
+                }
+            } else {
+                st.center_y_vel = st.center_y_vel.max(0.0);
+                if st.center_y > target_cy {
+                    st.center_y = target_cy;
+                    st.center_y_vel = 0.0;
+                }
+            }
+        }
         let emergence = if from_top {
             smoothstep(4.0, 32.0, st.center_y)
         } else {
@@ -1601,10 +1620,10 @@ mod win32_overlay {
         } else {
             BUD_START_W + (target_w - BUD_START_W) * emergence
         };
-        spring_step(&mut st.body_w, &mut st.body_w_vel, eff_target_w, 15.0, 0.68, dt);
-        spring_step(&mut st.body_h, &mut st.body_h_vel, target_h, 16.0, 0.76, dt);
+        spring_step(&mut st.body_w, &mut st.body_w_vel, eff_target_w, w_omega, w_damp, dt);
+        spring_step(&mut st.body_h, &mut st.body_h_vel, target_h, h_omega, h_damp, dt);
 
-        let op_speed = if st.closing { 7.0 } else { 11.0 };
+        let op_speed = if st.closing { 11.5 } else { 11.0 };
         st.opacity += (target_op - st.opacity) * (dt * op_speed).min(1.0);
 
         let target_hover = if st.hovered && !st.closing && !is_toast {
@@ -1623,14 +1642,32 @@ mod win32_overlay {
         let neck_k = if is_toast {
             0.0
         } else {
-            (1.0 - smoothstep(14.0, 38.0, dist_from_edge)) * 24.0
+            let base_k = (1.0 - smoothstep(14.0, 38.0, dist_from_edge)) * 24.0;
+            if st.closing {
+                base_k * st.opacity.clamp(0.0, 1.0)
+            } else {
+                base_k
+            }
         };
 
-        if st.closing && st.opacity < 0.03 {
+        let cleared_edge = if is_toast {
+            false
+        } else if from_top {
+            st.center_y + st.body_h * 0.5 <= -1.5
+        } else {
+            st.center_y - st.body_h * 0.5 >= h as f32 + 1.5
+        };
+
+        if st.closing && (st.opacity < 0.03 || cleared_edge) {
             st.timer_active = false;
             unsafe { ShowWindow(hwnd, SW_HIDE) };
             st.visible = false;
             st.closing = false;
+            st.opacity = 0.0;
+            st.center_y = start_cy;
+            st.center_y_vel = 0.0;
+            st.body_w_vel = 0.0;
+            st.body_h_vel = 0.0;
             st.backdrop = None;
             st.capturer.release();
             return;
@@ -1823,5 +1860,35 @@ mod win32_overlay {
     #[inline]
     fn rgb_colorref(r: u8, g: u8, b: u8) -> COLORREF {
         (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+    }
+
+    /// Return `(left, top, width, height)` in physical screen pixels for the monitor holding
+    /// the current foreground window (perfect centering across DPI scales and multi-monitor!).
+    fn active_monitor_bounds() -> (i32, i32, i32, i32) {
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        unsafe {
+            let fg = GetForegroundWindow();
+            let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if !hmon.is_null() {
+                let mut info: MONITORINFO = std::mem::zeroed();
+                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(hmon, &mut info) != 0 {
+                    let r = info.rcMonitor;
+                    let mw = (r.right - r.left).max(320);
+                    let mh = (r.bottom - r.top).max(240);
+                    return (r.left, r.top, mw, mh);
+                }
+            }
+            (
+                0,
+                0,
+                GetSystemMetrics(SM_CXSCREEN).max(320),
+                GetSystemMetrics(SM_CYSCREEN).max(240),
+            )
+        }
     }
 }

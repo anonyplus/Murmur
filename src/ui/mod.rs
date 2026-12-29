@@ -20,8 +20,9 @@ pub mod settings_view;
 pub mod vocab_view;
 
 use crate::audio;
-use crate::coordinator::{AppCore, CoordinatorStage};
+use crate::coordinator::{AppCore, CoordinatorStage, UiSnapshot};
 use crate::history::{HistoryEntry, StorageStats};
+use crate::settings::ColorTheme;
 use crate::tray::{TrayCommand, TrayController, TrayMenuState, TrayStatus};
 use parking_lot::Mutex;
 use rust_glass::context::{Cursor, Sense};
@@ -29,30 +30,614 @@ use rust_glass::paint::Feather;
 use rust_glass::prelude::*;
 use rust_glass::{Painter, Quality, Waker};
 use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
+
+static ACTIVE_COLOR_THEME: AtomicU8 = AtomicU8::new(0);
 
 const SPRING_POINTS: f32 = 0.01;
 const TOP_BAR_HEIGHT: f32 = 58.0;
 const EDGE_PAD: f32 = 22.0;
 
+/// Complete studio-glass color specification for a `(ColorTheme, dark_mode)` pair.
+#[derive(Clone, Copy, Debug)]
+pub struct PaletteSpec {
+    pub accent: Color,
+    pub secondary: Color,
+    pub bg_top: Color,
+    pub bg_bot: Color,
+    pub pool_top: Color,
+    pub pool_br: Color,
+    pub pool_bl: Color,
+    pub surface_tint: Color,
+    pub border_tint: Color,
+    pub spec_tint: Color,
+    pub dwm_border_bgr: u32,
+}
+
+pub fn palette(theme: ColorTheme, dark: bool) -> PaletteSpec {
+    match (theme, dark) {
+        (ColorTheme::StudioAmber, true) => PaletteSpec {
+            accent: Color::hex(0xE59A4E),
+            secondary: Color::hex(0x4ECDC4),
+            bg_top: Color::hex(0x0B0A0C),
+            bg_bot: Color::hex(0x131114),
+            pool_top: Color::hex(0x7A4417).alpha(0.24),
+            pool_br: Color::hex(0x123C3B).alpha(0.20),
+            pool_bl: Color::hex(0x3B2112).alpha(0.18),
+            surface_tint: Color::hex(0xFFF6EC),
+            border_tint: Color::hex(0xFFF2E2),
+            spec_tint: Color::hex(0xFFE7C7),
+            dwm_border_bgr: 0x002A_221C,
+        },
+        (ColorTheme::StudioAmber, false) => PaletteSpec {
+            accent: Color::hex(0xC46D1E),
+            secondary: Color::hex(0x1B8E87),
+            bg_top: Color::hex(0xF4F0E9),
+            bg_bot: Color::hex(0xEAE4DB),
+            pool_top: Color::hex(0xF2B880).alpha(0.24),
+            pool_br: Color::hex(0x8FD5CE).alpha(0.18),
+            pool_bl: Color::hex(0xE7C8A8).alpha(0.14),
+            surface_tint: Color::hex(0x2B2118),
+            border_tint: Color::hex(0x2B2118),
+            spec_tint: Color::WHITE,
+            dwm_border_bgr: 0x00D8_D3CE,
+        },
+        (ColorTheme::MineralJade, true) => PaletteSpec {
+            accent: Color::hex(0x38D39F),
+            secondary: Color::hex(0x66BDF6),
+            bg_top: Color::hex(0x070B0D),
+            bg_bot: Color::hex(0x0F161A),
+            pool_top: Color::hex(0x105A47).alpha(0.26),
+            pool_br: Color::hex(0x113B5E).alpha(0.22),
+            pool_bl: Color::hex(0x0E3230).alpha(0.20),
+            surface_tint: Color::hex(0xECFBF6),
+            border_tint: Color::hex(0xDDF6EE),
+            spec_tint: Color::hex(0xB7F2DF),
+            dwm_border_bgr: 0x0024_2D27,
+        },
+        (ColorTheme::MineralJade, false) => PaletteSpec {
+            accent: Color::hex(0x0E8C66),
+            secondary: Color::hex(0x236EA8),
+            bg_top: Color::hex(0xEEF3F5),
+            bg_bot: Color::hex(0xE1EAEF),
+            pool_top: Color::hex(0x7FE2C2).alpha(0.24),
+            pool_br: Color::hex(0x94CCF0).alpha(0.20),
+            pool_bl: Color::hex(0xB7DFD3).alpha(0.14),
+            surface_tint: Color::hex(0x14262A),
+            border_tint: Color::hex(0x14262A),
+            spec_tint: Color::WHITE,
+            dwm_border_bgr: 0x00DA_E1E3,
+        },
+        (ColorTheme::Rosewood, true) => PaletteSpec {
+            accent: Color::hex(0xE47B97),
+            secondary: Color::hex(0xE6B16A),
+            bg_top: Color::hex(0x0D090C),
+            bg_bot: Color::hex(0x161015),
+            pool_top: Color::hex(0x6D2641).alpha(0.25),
+            pool_br: Color::hex(0x5B3D1A).alpha(0.20),
+            pool_bl: Color::hex(0x36192C).alpha(0.18),
+            surface_tint: Color::hex(0xFDF0F4),
+            border_tint: Color::hex(0xF8E4EC),
+            spec_tint: Color::hex(0xFFD6E4),
+            dwm_border_bgr: 0x002B_1F28,
+        },
+        (ColorTheme::Rosewood, false) => PaletteSpec {
+            accent: Color::hex(0xB83D64),
+            secondary: Color::hex(0xB46B22),
+            bg_top: Color::hex(0xF5EFF2),
+            bg_bot: Color::hex(0xEBE1E6),
+            pool_top: Color::hex(0xF0A6BE).alpha(0.24),
+            pool_br: Color::hex(0xEBC494).alpha(0.18),
+            pool_bl: Color::hex(0xDFC4D0).alpha(0.14),
+            surface_tint: Color::hex(0x2D1922),
+            border_tint: Color::hex(0x2D1922),
+            spec_tint: Color::WHITE,
+            dwm_border_bgr: 0x00E0_D5DA,
+        },
+        (ColorTheme::Monochrome, true) => PaletteSpec {
+            accent: Color::hex(0xE8EBF0),
+            secondary: Color::hex(0x9BA4B4),
+            bg_top: Color::hex(0x08090B),
+            bg_bot: Color::hex(0x111317),
+            pool_top: Color::hex(0x4E5460).alpha(0.18),
+            pool_br: Color::hex(0x2D323C).alpha(0.16),
+            pool_bl: Color::hex(0x23272E).alpha(0.15),
+            surface_tint: Color::hex(0xF5F7FA),
+            border_tint: Color::hex(0xE8ECF2),
+            spec_tint: Color::WHITE,
+            dwm_border_bgr: 0x002A_2826,
+        },
+        (ColorTheme::Monochrome, false) => PaletteSpec {
+            accent: Color::hex(0x1B1E24),
+            secondary: Color::hex(0x525B6B),
+            bg_top: Color::hex(0xF5F6F8),
+            bg_bot: Color::hex(0xEAECEF),
+            pool_top: Color::hex(0xC8CDD6).alpha(0.22),
+            pool_br: Color::hex(0xBCC3CF).alpha(0.16),
+            pool_bl: Color::hex(0xD2D6DE).alpha(0.14),
+            surface_tint: Color::hex(0x14171C),
+            border_tint: Color::hex(0x14171C),
+            spec_tint: Color::WHITE,
+            dwm_border_bgr: 0x00DC_D9D6,
+        },
+    }
+}
+
+pub fn active_color_theme() -> ColorTheme {
+    ColorTheme::from_index(ACTIVE_COLOR_THEME.load(Ordering::Relaxed) as usize)
+}
+
+pub fn active_palette(ctx: &Context) -> PaletteSpec {
+    palette(active_color_theme(), ctx.theme.dark)
+}
+
 /// Hairline horizontal divider tuned for whisper-quiet editorial hierarchy.
 pub fn hairline(ui: &mut Ui) {
     let w = ui.available_width();
     let r = ui.allocate_min(vec2(w, 1.0), vec2(20.0, 1.0));
-    let c = if ui.ctx.theme.dark {
-        Color::WHITE.alpha(0.075)
-    } else {
-        Color::BLACK.alpha(0.075)
-    };
+    let pal = active_palette(ui.ctx);
+    let c = pal.border_tint.alpha(if ui.ctx.theme.dark { 0.075 } else { 0.080 });
     ui.painter().fill(r, 0.0, c);
 }
 
-/// Restrained uppercase tracked section micro-heading (zero heavy card headers!).
+/// Murmur secondary acoustic accent (Seafoam Quartz in Studio Amber, Glacier Sky in Mineral Jade).
+pub fn accent_secondary(ctx: &Context) -> Color {
+    active_palette(ctx).secondary
+}
+
+/// Chamfered architectural Studio Glass button variants (zero stock iOS capsule pill!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MurmurBtn {
+    Quiet,
+    Primary,
+    Danger,
+}
+
+/// Crisp `6 px` chamfered Studio Glass button with subtle top Fresnel catchlight, silky
+/// hover response, and zero expensive per-button fullscreen backdrop copies.
+pub fn murmur_button(ui: &mut Ui, label: &str, style: MurmurBtn) -> Response {
+    let id = ui.next_id();
+    let txt_style = TextStyle::new(12.0).weight(if style == MurmurBtn::Primary {
+        Weight::Semibold
+    } else {
+        Weight::Medium
+    });
+    let layout = ui.layout_text(label, &txt_style);
+    let w = (layout.size.x + 24.0).max(34.0);
+    let h = 28.0;
+    let rect = ui.allocate_fixed(vec2(w, h));
+    let r = ui.interact(id, rect, Sense::Click);
+    if r.hovered || r.held {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+
+    let hov = ui
+        .ctx
+        .animate_bool(id.with("h"), r.hovered, Tuning::new(0.12, 1.0));
+    let press = ui
+        .ctx
+        .animate_bool(id.with("p"), r.held, Tuning::new(0.09, 1.0));
+    let dark = ui.ctx.theme.dark;
+    let pal = active_palette(ui.ctx);
+    let danger = Color::hex(0xDF5855);
+
+    let (fill, border, text_col, spec_a) = match style {
+        MurmurBtn::Quiet => (
+            pal.surface_tint.alpha(if dark {
+                0.055 + 0.045 * hov - 0.015 * press
+            } else {
+                0.045 + 0.040 * hov + 0.015 * press
+            }),
+            pal.border_tint.alpha(if dark {
+                0.12 + 0.10 * hov
+            } else {
+                0.13 + 0.10 * hov
+            }),
+            ui.surface.text_color().fade(0.84 + 0.16 * hov),
+            if dark { 0.10 + 0.06 * hov } else { 0.55 },
+        ),
+        MurmurBtn::Primary => (
+            pal.accent.alpha(if dark {
+                0.86 + 0.12 * hov - 0.10 * press
+            } else {
+                0.90 + 0.08 * hov - 0.08 * press
+            }),
+            pal.spec_tint.alpha(if dark { 0.28 + 0.18 * hov } else { 0.22 }),
+            if dark { Color::hex(0x0B0C0E) } else { Color::WHITE },
+            0.28,
+        ),
+        MurmurBtn::Danger => (
+            danger.alpha(if dark {
+                0.20 + 0.14 * hov - 0.05 * press
+            } else {
+                0.14 + 0.12 * hov
+            }),
+            danger.alpha(0.45 + 0.22 * hov),
+            if dark {
+                Color::hex(0xFCA5A5)
+            } else {
+                Color::hex(0xB91C1C)
+            },
+            0.10,
+        ),
+    };
+
+    {
+        let mut p = ui.painter();
+        if style == MurmurBtn::Primary {
+            p.shadow(
+                rect.expand(1.0),
+                6.0,
+                7.0,
+                pal.accent.alpha(if dark { 0.22 + 0.10 * hov } else { 0.16 }),
+            );
+        }
+        p.fill(rect, 6.0, fill);
+        p.stroke(rect, 6.0, 1.0, border);
+        // Subtle machined top specular catchlight
+        let spec = Rect::from_min_size(
+            vec2(rect.min.x + 6.0, rect.min.y + 0.6),
+            vec2((rect.width() - 12.0).max(0.0), 1.0),
+        );
+        p.fill(spec, 0.0, pal.spec_tint.alpha(spec_a));
+        p.text_centered(rect, &layout, text_col, 1.0);
+    }
+
+    r
+}
+
+/// Signature Murmur **Illuminated Glass Rocker Switch** — crisp chamfered studio hardware
+/// channel (`46×22 px`, `5 px` radius) with a sliding machined crystal actuator block +
+/// luminous grip notch (zero expensive per-knob fullscreen GPU backdrop copy!).
+pub fn murmur_toggle(ui: &mut Ui, on: &mut bool) -> bool {
+    let id = ui.next_id();
+    let rect = ui.allocate_fixed(vec2(46.0, 22.0));
+    let r = ui.interact(id, rect, Sense::Click);
+    if r.hovered || r.held {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+    let mut changed = false;
+    if r.clicked {
+        *on = !*on;
+        changed = true;
+    }
+
+    let t = ui
+        .ctx
+        .animate_bool(id.with("t"), *on, Tuning::new(0.13, 1.0));
+    let hov = ui
+        .ctx
+        .animate_bool(id.with("h"), r.hovered, Tuning::new(0.12, 1.0));
+    let dark = ui.ctx.theme.dark;
+    let pal = active_palette(ui.ctx);
+    let accent = pal.accent;
+
+    // Recessed architectural glass channel
+    let off_fill = pal.surface_tint.alpha(if dark {
+        0.055 + 0.03 * hov
+    } else {
+        0.075 + 0.03 * hov
+    });
+    let on_fill = accent.alpha(if dark { 0.28 } else { 0.24 });
+    let ch_fill = off_fill.lerp(on_fill, t);
+    let ch_border = pal
+        .border_tint
+        .alpha(if dark { 0.13 + 0.07 * hov } else { 0.16 + 0.07 * hov })
+        .lerp(accent.alpha(0.62), t);
+
+    // Sliding chamfered machined crystal actuator block (`20×16 px`)
+    let pad = 3.0;
+    let knob_w = 20.0;
+    let knob_h = rect.height() - pad * 2.0;
+    let x_off = rect.min.x + pad;
+    let x_on = rect.max.x - pad - knob_w;
+    let kx = x_off + (x_on - x_off) * t;
+    let knob_rect = Rect::from_min_size(vec2(kx, rect.min.y + pad), vec2(knob_w, knob_h));
+
+    {
+        let mut p = ui.painter();
+        p.fill(rect, 5.0, ch_fill);
+        p.stroke(rect, 5.0, 1.0, ch_border);
+        // Micro studio status indices inside track: glowing vertical slit on left (ON)
+        let slit_r =
+            Rect::from_center_size(vec2(rect.min.x + 11.0, rect.center().y), vec2(1.8, 7.5));
+        p.fill(slit_r, 1.0, accent.alpha(0.88 * t));
+        // Quiet etched micro dot on right (OFF)
+        let dot_r =
+            Rect::from_center_size(vec2(rect.max.x - 11.0, rect.center().y), vec2(4.5, 4.5));
+        p.stroke(
+            dot_r,
+            Corner::Capsule,
+            1.0,
+            pal.border_tint
+                .alpha((if dark { 0.24 } else { 0.28 }) * (1.0 - t)),
+        );
+
+        // Soft elevation shadow + machined glass crystal actuator cap
+        p.shadow(
+            knob_rect.expand(0.5),
+            3.5,
+            5.0,
+            Color::BLACK.alpha(if dark { 0.34 } else { 0.14 }),
+        );
+        let cap_top = if dark {
+            pal.surface_tint.alpha(0.28 + 0.12 * t + 0.06 * hov)
+        } else {
+            Color::WHITE.alpha(0.96)
+        };
+        let cap_bot = if dark {
+            pal.surface_tint.alpha(0.14 + 0.08 * t + 0.04 * hov)
+        } else {
+            pal.bg_bot.alpha(0.95)
+        };
+        p.gradient(knob_rect, 3.5, cap_top, cap_bot, vec2(0.0, 1.0));
+        p.stroke(
+            knob_rect,
+            3.5,
+            0.9,
+            if dark {
+                pal.spec_tint.alpha(0.30 + 0.24 * t)
+            } else {
+                pal.border_tint.alpha(0.18)
+            },
+        );
+        // Top 1 px Fresnel catchlight
+        let spec = Rect::from_min_size(
+            vec2(knob_rect.min.x + 3.0, knob_rect.min.y + 0.6),
+            vec2(knob_rect.width() - 6.0, 1.0),
+        );
+        p.fill(spec, 0.0, pal.spec_tint.alpha(if dark { 0.38 } else { 0.85 }));
+        // Machined center grip hairline on the crystal actuator
+        let grip = Rect::from_center_size(knob_rect.center(), vec2(1.5, 7.5));
+        p.fill(
+            grip,
+            0.8,
+            if dark {
+                pal.surface_tint.alpha(0.45).lerp(accent, t * 0.88)
+            } else {
+                pal.border_tint.alpha(0.32).lerp(accent, t * 0.90)
+            },
+        );
+    }
+
+    changed
+}
+
+/// Signature Murmur **Calibrated Studio Glass Fader** — recessed precision groove with
+/// 5 calibration micro-ticks and a vertical chamfered crystal fader cap etched with a
+/// luminous index hairline (120 FPS lag-free dragging!).
+pub fn murmur_slider(
+    ui: &mut Ui,
+    val: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    width: f32,
+    tint: Color,
+) -> bool {
+    let id = ui.next_id();
+    let rect = ui.allocate_fixed(vec2(width, 26.0));
+    let r = ui.interact(id, rect, Sense::Drag);
+    if r.hovered || r.held {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+
+    let min_v = *range.start();
+    let max_v = *range.end();
+    let span = (max_v - min_v).max(1e-6);
+    let pad_x = 7.0;
+    let track_l = rect.min.x + pad_x;
+    let track_r = rect.max.x - pad_x;
+    let track_w = (track_r - track_l).max(1.0);
+
+    let mut changed = false;
+    if (r.held || r.pressed)
+        && let Some(pt) = r.pointer
+    {
+        let norm = ((pt.x - track_l) / track_w).clamp(0.0, 1.0);
+        let next = min_v + norm * span;
+        if (next - *val).abs() > 1e-4 {
+            *val = next;
+            changed = true;
+        }
+    }
+
+    let norm = ((*val - min_v) / span).clamp(0.0, 1.0);
+    let hov = ui
+        .ctx
+        .animate_bool(id.with("h"), r.hovered || r.held, Tuning::new(0.12, 1.0));
+    let dark = ui.ctx.theme.dark;
+    let pal = active_palette(ui.ctx);
+    let cy = rect.center().y - 2.0;
+
+    let cap_w = 11.0 + 1.2 * hov;
+    let cap_h = 19.0 + 1.4 * hov;
+    let cx = track_l + track_w * norm;
+    let cap_rect = Rect::from_center_size(vec2(cx, cy), vec2(cap_w, cap_h));
+
+    {
+        let mut p = ui.painter();
+        // Precision recessed fader groove
+        let groove = Rect::from_min_size(vec2(track_l, cy - 1.8), vec2(track_w, 3.6));
+        p.fill(groove, 2.0, pal.surface_tint.alpha(if dark { 0.09 } else { 0.11 }));
+        // Active luminous fill bar
+        let fill_w = (track_w * norm).max(0.0);
+        if fill_w > 0.5 {
+            let fill_r = Rect::from_min_size(vec2(track_l, cy - 1.8), vec2(fill_w, 3.6));
+            p.shadow(fill_r.expand(1.5), 2.0, 5.5, tint.alpha(0.30));
+            p.fill(fill_r, 2.0, tint.alpha(0.88));
+        }
+        // Five subtle studio calibration tick marks underneath the groove
+        for i in 0..=4 {
+            let frac = i as f32 * 0.25;
+            let tx = track_l + track_w * frac;
+            let major = i == 0 || i == 2 || i == 4;
+            let tick_h = if major { 4.0 } else { 2.5 };
+            let tick_r = Rect::from_min_size(vec2(tx - 0.5, cy + 4.5), vec2(1.0, tick_h));
+            p.fill(
+                tick_r,
+                0.0,
+                pal.border_tint.alpha(if dark {
+                    if major { 0.20 } else { 0.11 }
+                } else if major {
+                    0.22
+                } else {
+                    0.12
+                }),
+            );
+        }
+
+        // Vertical chamfered machined crystal fader cap (`11×19 px`)
+        p.shadow(
+            cap_rect.expand(0.6),
+            3.5,
+            6.0,
+            Color::BLACK.alpha(if dark { 0.36 } else { 0.15 }),
+        );
+        let cap_top = if dark {
+            pal.surface_tint.alpha(0.30 + 0.10 * hov)
+        } else {
+            Color::WHITE.alpha(0.96)
+        };
+        let cap_bot = if dark {
+            pal.surface_tint.alpha(0.15 + 0.06 * hov)
+        } else {
+            pal.bg_bot.alpha(0.96)
+        };
+        p.gradient(cap_rect, 3.5, cap_top, cap_bot, vec2(0.0, 1.0));
+        p.stroke(
+            cap_rect,
+            3.5,
+            0.9,
+            if dark {
+                pal.spec_tint.alpha(0.34 + 0.22 * hov)
+            } else {
+                pal.border_tint.alpha(0.22)
+            },
+        );
+        // Centered glowing precision index line down the crystal fader cap
+        let idx_line = Rect::from_center_size(cap_rect.center(), vec2(1.6, cap_h - 8.0));
+        p.fill(idx_line, 0.8, tint);
+    }
+
+    changed
+}
+
+/// Signature Murmur **Chamfered Glass Prism Selector** — crisp architectural bay (`6 px`
+/// radius) with a spring-gliding refractive `ui.glass` crystal prism + glowing bottom
+/// accent rail (zero Apple pill-in-pill!).
+pub fn murmur_segment(ui: &mut Ui, selected: &mut usize, labels: &[&str], width: f32) -> bool {
+    if labels.is_empty() {
+        return false;
+    }
+    let id = ui.next_id();
+    let n = labels.len();
+    let h = 30.0;
+    let pad = 3.0;
+    let rect = ui.allocate_fixed(vec2(width, h));
+    let r = ui.interact(id, rect, Sense::Click);
+    if r.hovered || r.held {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+
+    let inner_w = (width - pad * 2.0).max(1.0);
+    let item_w = inner_w / n as f32;
+    let before = *selected;
+
+    if r.clicked
+        && let Some(pt) = r.pointer
+    {
+        let idx = (((pt.x - (rect.min.x + pad)) / item_w).floor().max(0.0) as usize).min(n - 1);
+        *selected = idx;
+    }
+
+    let changed = *selected != before;
+    let target_x = item_w * (*selected as f32 + 0.5);
+    let mut pos: Spring = ui.ctx.try_get(id.with("pos")).unwrap_or_else(|| Spring::new(target_x));
+    if pos.step_within(target_x, Tuning::new(0.15, 1.0), ui.ctx.dt, 0.05) {
+        ui.ctx.request_repaint();
+    }
+    ui.ctx.set(id.with("pos"), pos);
+
+    let dark = ui.ctx.theme.dark;
+    let pal = active_palette(ui.ctx);
+    let accent = pal.accent;
+    let prism_rect = Rect::from_center_size(
+        vec2(rect.min.x + pad + pos.value, rect.center().y),
+        vec2((item_w - 2.0).max(8.0), h - pad * 2.0),
+    );
+
+    // Outer architectural smoked bay
+    {
+        let mut p = ui.painter();
+        p.fill(rect, 6.0, pal.surface_tint.alpha(if dark { 0.042 } else { 0.050 }));
+        p.stroke(rect, 6.0, 1.0, pal.border_tint.alpha(if dark { 0.095 } else { 0.11 }));
+    }
+
+    // Gliding chamfered refractive crystal prism (`ui.glass`!)
+    let mat = Material {
+        refraction: 14.0,
+        depth: 7.0,
+        dispersion: 0.30,
+        blur: 1.8,
+        haze: 0.0,
+        rim: 0.76,
+        rim_width: 0.85,
+        shadow: 0.09,
+        shadow_radius: 6.0,
+        shadow_y: 2.0,
+        tint: Some(if dark {
+            pal.surface_tint.alpha(0.10)
+        } else {
+            Color::WHITE.alpha(0.68)
+        }),
+        ..Material::CLEAR
+    };
+    ui.glass(id.with("g"), prism_rect, 4.5, mat, false);
+
+    let layouts: Vec<_> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, lbl)| {
+            let st = TextStyle::new(12.0).weight(if i == *selected {
+                Weight::Semibold
+            } else {
+                Weight::Medium
+            });
+            ui.layout_text(lbl, &st)
+        })
+        .collect();
+
+    let text_col = ui.surface.text_color();
+    let quiet_col = ui.surface.secondary_color().fade(0.76);
+    let mut p = ui.painter();
+    p.stroke(prism_rect, 4.5, 0.9, accent.alpha(0.30));
+    // Signature glowing 2 px accent underline rail inside the active glass prism
+    let line_w = (prism_rect.width() * 0.42).clamp(14.0, 34.0);
+    let rail_r = Rect::from_center_size(
+        vec2(prism_rect.center().x, prism_rect.max.y - 1.5),
+        vec2(line_w, 2.0),
+    );
+    p.shadow(rail_r.expand(1.5), 1.0, 5.0, accent.alpha(0.55));
+    p.fill(rail_r, 1.0, accent);
+
+    for (i, layout) in layouts.iter().enumerate() {
+        let cell = Rect::from_min_size(
+            vec2(rect.min.x + pad + item_w * i as f32, rect.min.y + pad),
+            vec2(item_w, h - pad * 2.0),
+        );
+        let col = if i == *selected { text_col } else { quiet_col };
+        p.text_centered(cell, layout, col, 1.0);
+    }
+
+    changed
+}
+
+/// Restrained uppercase tracked section micro-heading with warm studio amber signature.
 pub fn micro_section_label(ui: &mut Ui, text: &str) {
     let style = TextStyle::new(10.5).weight(Weight::Semibold);
-    let col = ui.surface.secondary_color().fade(0.75);
+    let col = ui.ctx.theme.accent.fade(if ui.ctx.theme.dark { 0.82 } else { 0.88 });
     ui.styled_text(&text.to_uppercase(), style, col);
 }
 
@@ -97,20 +682,20 @@ pub fn subtle_surface<R>(ui: &mut Ui, pad: Vec2, f: impl FnOnce(&mut Ui) -> R) -
         vec2(w, prev_h),
     );
     let dark = ui.ctx.theme.dark;
-    let fill_col = if dark {
-        Color::WHITE.alpha(0.036)
-    } else {
-        Color::BLACK.alpha(0.030)
-    };
-    let stroke_col = if dark {
-        Color::WHITE.alpha(0.075)
-    } else {
-        Color::BLACK.alpha(0.070)
-    };
+    let pal = active_palette(ui.ctx);
+    let fill_col = pal.surface_tint.alpha(if dark { 0.032 } else { 0.028 });
+    let stroke_col = pal.border_tint.alpha(if dark { 0.082 } else { 0.080 });
+    let top_spec = pal.spec_tint.alpha(if dark { 0.11 } else { 0.55 });
     {
         let mut p = ui.painter();
-        p.fill(bg_rect, 14.0, fill_col);
-        p.stroke(bg_rect, 14.0, 1.0, stroke_col);
+        p.fill(bg_rect, 10.0, fill_col);
+        p.stroke(bg_rect, 10.0, 1.0, stroke_col);
+        // Subtle architectural top specular catchlight
+        let spec_r = Rect::from_min_size(
+            vec2(bg_rect.min.x + 12.0, bg_rect.min.y + 0.5),
+            vec2((bg_rect.width() - 24.0).max(0.0), 1.0),
+        );
+        p.fill(spec_r, 0.0, top_spec);
     }
     let (out, rect) = ui.scope(|ui| ui.padded(pad, f));
     if (rect.height() - prev_h).abs() > 0.5 {
@@ -168,7 +753,7 @@ pub fn glass_toggle_chip(ui: &mut Ui, id_salt: &str, title: &str, meta: &str, ac
             }),
             ..Material::CLEAR
         };
-        ui.glass(id.with("g"), rect, Corner::Capsule, mat, false);
+        ui.glass(id.with("g"), rect, 6.0, mat, false);
     }
 
     let txt_col = ui
@@ -176,26 +761,22 @@ pub fn glass_toggle_chip(ui: &mut Ui, id_salt: &str, title: &str, meta: &str, ac
         .secondary_color()
         .lerp(ui.surface.text_color(), 0.35 + 0.65 * on_t);
     let meta_col = ui.surface.secondary_color().fade(0.62 + 0.25 * on_t);
+    let pal = active_palette(ui.ctx);
 
     let mut p = ui.painter();
-    let idle_fill = if dark {
-        Color::WHITE.alpha(0.035 + 0.035 * hov_t)
+    let idle_fill = pal.surface_tint.alpha(if dark {
+        0.035 + 0.035 * hov_t
     } else {
-        Color::BLACK.alpha(0.032 + 0.028 * hov_t)
-    };
+        0.032 + 0.028 * hov_t
+    });
     if on_t < 0.98 {
-        p.fill(rect, Corner::Capsule, idle_fill.fade(1.0 - on_t));
+        p.fill(rect, 6.0, idle_fill.fade(1.0 - on_t));
     }
-    let border = if dark {
-        Color::WHITE
-            .alpha(0.09 + 0.06 * hov_t)
-            .lerp(accent.alpha(0.45), on_t)
-    } else {
-        Color::BLACK
-            .alpha(0.08 + 0.05 * hov_t)
-            .lerp(accent.alpha(0.42), on_t)
-    };
-    p.stroke(rect, Corner::Capsule, 1.0, border);
+    let border = pal
+        .border_tint
+        .alpha(if dark { 0.09 + 0.06 * hov_t } else { 0.09 + 0.05 * hov_t })
+        .lerp(accent.alpha(if dark { 0.45 } else { 0.42 }), on_t);
+    p.stroke(rect, 6.0, 1.0, border);
 
     let cy = rect.center().y;
     let dot_r = Rect::from_center_size(vec2(rect.min.x + pad_x + dot_d * 0.5, cy), vec2(dot_d, dot_d));
@@ -431,32 +1012,28 @@ fn top_glass_nav(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
 
     let dt = ui.ctx.dt;
     let target = drag_target.unwrap_or_else(|| center_for(*selected));
-    // Critically damped on click (`zeta = 0.96` -> ZERO overshoot!), lively follow on drag!
+    // Crisp, lag-free critically damped glide (`zeta = 1.0`, zero overshoot!)
     let follow = if drag_target.is_some() {
-        Tuning::new(0.085, 0.92)
+        Tuning::new(0.075, 1.0)
     } else {
-        Tuning::new(0.24, 0.96)
+        Tuning::new(0.16, 1.0)
     };
-    let mut moving = st
-        .pos
-        .step_within(target, ui.ctx.tuning(follow), dt, SPRING_POINTS);
+    let mut moving = st.pos.step_within(target, follow, dt, SPRING_POINTS);
 
     let far = (st.pos.value - target).abs() > item_w * 0.16;
     let want_lift = st.dragging || (far && st.lift.value > 0.24);
     let lift_tuning = if want_lift {
-        Tuning::new(0.18, 0.78)
+        Tuning::new(0.14, 1.0)
     } else {
-        Tuning::new(0.22, 0.92)
+        Tuning::new(0.16, 1.0)
     };
-    moving |= st
-        .lift
-        .step(want_lift as u32 as f32, ui.ctx.tuning(lift_tuning), dt);
+    moving |= st.lift.step(want_lift as u32 as f32, lift_tuning, dt);
 
     let liquidity = ui.ctx.theme.blob.liquidity.clamp(0.0, 1.0);
-    let chase_tuning = Tuning::new(0.30 + 0.22 * liquidity, 0.84 - 0.22 * liquidity);
+    let chase_tuning = Tuning::new(0.24 + 0.14 * liquidity, 1.0);
     moving |= st
         .chase
-        .step_within(st.pos.velocity.abs(), chase_tuning, dt, 1.5);
+        .step_within(st.pos.velocity.abs(), chase_tuning, dt, 2.0);
 
     if moving {
         ui.ctx.request_repaint();
@@ -464,56 +1041,65 @@ fn top_glass_nav(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
     ui.ctx.set(id, st);
 
     let lift = st.lift.value.clamp(0.0, 1.0);
-    let stretch = if ui.ctx.theme.reduce_motion {
+    let stretch = if !st.dragging {
         0.0
     } else {
-        let accel = st.chase.velocity / 1150.0;
-        (0.12 + 0.16 * liquidity) * (accel / 1.8).tanh() * (0.28 + 0.72 * lift)
+        let accel = st.chase.velocity / 1350.0;
+        (0.06 + 0.08 * liquidity) * (accel / 1.8).tanh() * lift
     };
-    let sx = (1.0 + stretch).clamp(0.84, 1.24);
-    let sy = (1.0 / sx.sqrt()).clamp(0.90, 1.12);
+    let sx = (1.0 + stretch).clamp(0.92, 1.12);
+    let sy = (1.0 / sx.sqrt()).clamp(0.95, 1.06);
 
     let drop_size = vec2(
-        item_w * (1.0 + 0.06 * lift) * sx,
-        pill_h * (1.0 + 0.16 * lift) * sy,
+        item_w * (1.0 + 0.03 * lift) * sx,
+        pill_h * (1.0 + 0.08 * lift) * sy,
     );
     let drop_center = vec2(ox + st.pos.value, track_rect.center().y);
     let drop_rect = Rect::from_center_size(drop_center, drop_size);
 
     let dark = ui.surface.darkness();
+    let pal = active_palette(ui.ctx);
     let text_col = ui.surface.text_color();
     let quiet_col = ui.surface.secondary_color();
 
-    // Outer subtle translucent glass track
-    let track_mat = Material {
-        refraction: 16.0,
-        depth: 10.0,
-        dispersion: 0.24,
-        blur: 4.0,
-        haze: 0.0,
-        rim: 0.62,
-        rim_width: 0.85,
-        rim_base: 0.20,
-        dark_edge: 0.18,
-        shadow: 0.12,
-        shadow_radius: 14.0,
-        shadow_y: 4.0,
-        tint: Some(if dark > 0.5 {
-            Color::WHITE.alpha(0.045)
-        } else {
-            Color::WHITE.alpha(0.45)
-        }),
-        ..Material::CLEAR
-    };
-    ui.glass(id.with("track"), track_rect, Corner::Capsule, track_mat, false);
+    // Outer architectural smoked-glass deck (`8 px` chamfered bay — lightweight painted glass so
+    // only the gliding prism executes the heavy GPU screen-space dispersion pass!)
+    let accent = pal.accent;
+    {
+        let mut p = ui.painter();
+        p.shadow(
+            track_rect.expand(1.0),
+            8.0,
+            10.0,
+            Color::BLACK.alpha(if dark > 0.5 { 0.30 } else { 0.09 }),
+        );
+        p.fill(
+            track_rect,
+            8.0,
+            if dark > 0.5 {
+                pal.surface_tint.alpha(0.048)
+            } else {
+                Color::WHITE.alpha(0.62)
+            },
+        );
+        let top_spec = Rect::from_min_size(
+            vec2(track_rect.min.x + 10.0, track_rect.min.y + 0.6),
+            vec2((track_rect.width() - 20.0).max(0.0), 1.0),
+        );
+        p.fill(
+            top_spec,
+            0.0,
+            pal.spec_tint.alpha(if dark > 0.5 { 0.14 } else { 0.85 }),
+        );
+    }
 
-    // Gliding Liquid Glass lens pill (`Material::BLOB` with rainbow chromatic dispersion!)
+    // Gliding chamfered Liquid Glass crystal prism (`6 px` radius + optical rainbow dispersion!)
     let mut rest_mat = Material {
         refraction: 20.0,
         depth: 11.0,
         outer_refraction: 3.0,
         outer_depth: 3.0,
-        dispersion: 0.45,
+        dispersion: 0.48,
         blur: 1.8,
         haze: 0.0,
         saturation: 1.24,
@@ -521,17 +1107,17 @@ fn top_glass_nav(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
         dark_range: (0.06, 0.94),
         rim: 0.82,
         rim_width: 0.95,
-        rim_base: 0.30,
+        rim_base: 0.28,
         dark_edge: 0.24,
         edge_sides: 0.3,
         inner_glow: 0.20,
         shadow: 0.12,
-        shadow_radius: 10.0,
+        shadow_radius: 9.0,
         shadow_y: 3.0,
         tint: Some(if dark > 0.5 {
-            Color::WHITE.alpha(0.11)
+            pal.surface_tint.alpha(0.095)
         } else {
-            Color::WHITE.alpha(0.58)
+            Color::WHITE.alpha(0.64)
         }),
         glass_tint_response: 0.35,
         ..Material::CLEAR
@@ -549,7 +1135,7 @@ fn top_glass_nav(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
     blob_mat.shadow_y = 4.0;
 
     rest_mat = rest_mat.lerp(&blob_mat, lift);
-    let mut lens = Glass::new(drop_rect, Corner::Capsule, rest_mat);
+    let mut lens = Glass::new(drop_rect, 6.0, rest_mat);
     lens.darkness = Some(dark);
     lens.light_bend = (st.pos.velocity / 1600.0).clamp(-0.35, 0.35);
     lens.brightness = 0.06 * lift;
@@ -578,22 +1164,21 @@ fn top_glass_nav(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
     };
 
     let mut p = ui.painter();
+    p.stroke(
+        track_rect,
+        8.0,
+        1.0,
+        pal.border_tint.alpha(if dark > 0.5 { 0.09 } else { 0.10 }),
+    );
     if let Some(hi_i) = hover_idx
-        && hi_i != *selected {
-            let hr = Rect::from_min_size(
-                vec2(ox + item_w * hi_i as f32, track_rect.min.y + track_pad),
-                vec2(item_w, pill_h),
-            );
-            p.fill(
-                hr,
-                Corner::Capsule,
-                if dark > 0.5 {
-                    Color::WHITE.alpha(0.05)
-                } else {
-                    Color::BLACK.alpha(0.04)
-                },
-            );
-        }
+        && hi_i != *selected
+    {
+        let hr = Rect::from_min_size(
+            vec2(ox + item_w * hi_i as f32, track_rect.min.y + track_pad),
+            vec2(item_w, pill_h),
+        );
+        p.fill(hr, 6.0, pal.surface_tint.alpha(if dark > 0.5 { 0.055 } else { 0.048 }));
+    }
 
     let draw_labels = |p: &mut Painter, col: Color, scale: f32| {
         for (i, layout) in layouts.iter().enumerate() {
@@ -605,15 +1190,24 @@ fn top_glass_nav(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
         }
     };
 
-    // Outside sliding glass pill: quiet secondary text
-    let outside = p.add_mask(drop_rect, Corner::Capsule, true, Feather::default());
+    // Outside sliding glass prism: quiet secondary text
+    let outside = p.add_mask(drop_rect, 6.0, true, Feather::default());
     p.with_mask(outside, |p| draw_labels(p, quiet_col.fade(0.84), 1.0));
 
-    // Real GPU Liquid Glass pill refracting & rainbow-splitting labels underneath!
+    // Real GPU Liquid Glass prism refracting & rainbow-splitting labels underneath!
     p.glass(&lens);
 
-    // Inside glass pill: crisp magnified primary label
-    let inside = p.add_mask(drop_rect, Corner::Capsule, false, Feather::default());
+    // Signature warm amber gliding rail indicator along the bottom edge of the active prism
+    let rail_w = (drop_rect.width() * 0.38).clamp(18.0, 36.0);
+    let rail_r = Rect::from_center_size(
+        vec2(drop_rect.center().x, drop_rect.max.y - 1.5),
+        vec2(rail_w, 2.0),
+    );
+    p.shadow(rail_r.expand(1.5), 1.0, 6.0, accent.alpha(0.60));
+    p.fill(rail_r, 1.0, accent);
+
+    // Inside glass prism: crisp magnified primary label
+    let inside = p.add_mask(drop_rect, 6.0, false, Feather::default());
     p.with_mask(inside, |p| draw_labels(p, text_col, 1.0 + 0.08 * lift));
 
     if changed {
@@ -625,7 +1219,51 @@ fn top_glass_nav(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
 // ---------- Native Frameless Window Helpers (Windows 11 DWM Rounded Corners + Drag) ----------
 
 #[cfg(windows)]
-fn apply_frameless_dwm_style(hwnd: isize, dark: bool) {
+fn apply_native_taskbar_icon(hwnd: isize) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GCLP_HICON, GCLP_HICONSM, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
+        LoadImageW, SendMessageW, SetClassLongPtrW, WM_SETICON,
+    };
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        // Load embedded PE icon resource #1 (shared handles — never destroyed while running!)
+        let icon_res_id = std::ptr::without_provenance::<u16>(1);
+        let big = LoadImageW(
+            hinst,
+            icon_res_id,
+            IMAGE_ICON,
+            48,
+            48,
+            LR_DEFAULTCOLOR | LR_SHARED,
+        );
+        let small = LoadImageW(
+            hinst,
+            icon_res_id,
+            IMAGE_ICON,
+            16,
+            16,
+            LR_DEFAULTCOLOR | LR_SHARED,
+        );
+        if !big.is_null() {
+            SetClassLongPtrW(hwnd as _, GCLP_HICON, big as isize);
+            SendMessageW(hwnd as _, WM_SETICON, ICON_BIG as usize, big as isize);
+        }
+        if !small.is_null() {
+            SetClassLongPtrW(hwnd as _, GCLP_HICONSM, small as isize);
+            SendMessageW(hwnd as _, WM_SETICON, ICON_SMALL as usize, small as isize);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_native_taskbar_icon(_hwnd: isize) {}
+
+#[cfg(windows)]
+fn apply_frameless_dwm_style(hwnd: isize, dark: bool, color_theme: ColorTheme) {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     if hwnd == 0 {
         return;
@@ -639,8 +1277,8 @@ fn apply_frameless_dwm_style(hwnd: isize, dark: bool) {
             &pref as *const u32 as *const _,
             std::mem::size_of::<u32>() as u32,
         );
-        // DWMWA_BORDER_COLOR (34) -> whisper-subtle hairline border matching Dark/Light canvas
-        let border_bgr: u32 = if dark { 0x002A_221C } else { 0x00D8_D3CE };
+        // DWMWA_BORDER_COLOR (34) -> whisper-subtle hairline border matching active palette & mode
+        let border_bgr: u32 = palette(color_theme, dark).dwm_border_bgr;
         let _ = DwmSetWindowAttribute(
             hwnd as _,
             34,
@@ -651,7 +1289,72 @@ fn apply_frameless_dwm_style(hwnd: isize, dark: bool) {
 }
 
 #[cfg(not(windows))]
-fn apply_frameless_dwm_style(_hwnd: isize, _dark: bool) {}
+fn apply_frameless_dwm_style(_hwnd: isize, _dark: bool, _color_theme: ColorTheme) {}
+
+/// Open a native Windows file picker on a background thread for selecting local `.gguf`
+/// or `.tzf` speech models without ever blocking the UI event loop.
+#[cfg(windows)]
+pub fn spawn_pick_local_model_dialog(
+    owner_hwnd: isize,
+    initial_dir: PathBuf,
+    result_slot: Arc<Mutex<Option<PathBuf>>>,
+    waker_slot: Arc<Mutex<Option<Waker>>>,
+) {
+    std::thread::Builder::new()
+        .name("murmur-model-picker".into())
+        .spawn(move || {
+            use windows_sys::Win32::UI::Controls::Dialogs::{
+                GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+                OPENFILENAMEW,
+            };
+            let filter: Vec<u16> =
+                "Speech Models (*.gguf;*.tzf)\0*.gguf;*.tzf\0GGUF Models (*.gguf)\0*.gguf\0TinyASR Models (*.tzf)\0*.tzf\0All Files (*.*)\0*.*\0\0"
+                    .encode_utf16()
+                    .collect();
+            let title: Vec<u16> = "Select Local Speech Model (.gguf or .tzf)\0"
+                .encode_utf16()
+                .collect();
+            let init_dir_w: Vec<u16> = initial_dir
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut file_buf = vec![0u16; 4096];
+
+            let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+            ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+            ofn.hwndOwner = owner_hwnd as _;
+            ofn.lpstrFilter = filter.as_ptr();
+            ofn.nFilterIndex = 1;
+            ofn.lpstrFile = file_buf.as_mut_ptr();
+            ofn.nMaxFile = file_buf.len() as u32;
+            ofn.lpstrInitialDir = init_dir_w.as_ptr();
+            ofn.lpstrTitle = title.as_ptr();
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+            let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+            if ok != 0 {
+                let len = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                if len > 0 {
+                    let chosen = PathBuf::from(String::from_utf16_lossy(&file_buf[..len]));
+                    *result_slot.lock() = Some(chosen);
+                    if let Some(ref w) = *waker_slot.lock() {
+                        w.wake();
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+#[cfg(not(windows))]
+pub fn spawn_pick_local_model_dialog(
+    _owner_hwnd: isize,
+    _initial_dir: PathBuf,
+    _result_slot: Arc<Mutex<Option<PathBuf>>>,
+    _waker_slot: Arc<Mutex<Option<Waker>>>,
+) {
+}
 
 #[cfg(windows)]
 fn begin_native_window_drag(hwnd: isize) {
@@ -716,10 +1419,12 @@ pub struct MurmurApp {
     pub window_visible_atomic: Arc<AtomicBool>,
     pub allow_exit: Arc<AtomicBool>,
     pub main_hwnd: isize,
-    last_dwm_dark: Option<bool>,
+    last_dwm_palette: Option<(bool, ColorTheme)>,
 
-    // Subtle page transition spring
+    // Subtle crisp page & Settings-pane transition springs
     page_reveal: Spring,
+    pub settings_pane_reveal: Spring,
+    pub last_settings_tab: usize,
 
     // Cached UI state
     pub history_items: Vec<HistoryEntry>,
@@ -731,7 +1436,7 @@ pub struct MurmurApp {
     mic_devices_loaded: bool,
 
     // Vocabulary, Settings & Models UI state
-    pub settings_tab: usize, // 0 = General, 1 = Appearance, 2 = Privacy, 3 = Updates
+    pub settings_tab: usize, // 0 = Dictation, 1 = Glass & Sound, 2 = Privacy, 3 = System
     pub vocab_tab: usize,    // 0 = Replacements, 1 = Hotwords, 2 = Vocab Packs
     pub vocab_search: String,
     pub vocab_creating_pack: bool,
@@ -745,6 +1450,9 @@ pub struct MurmurApp {
     pub new_rule_written: String,
     pub family_pickers: [usize; 7],
     pub family_expanded: [Option<bool>; 7],
+    pub custom_models_expanded: Option<bool>,
+    pub custom_model_path_input: String,
+    pub picked_model_path: Arc<Mutex<Option<PathBuf>>>,
     debounced_save_at: Option<f64>,
 
     pub last_seen_notice: Option<String>,
@@ -798,8 +1506,10 @@ impl MurmurApp {
                 window_visible_atomic: win_vis,
                 allow_exit: Arc::new(AtomicBool::new(false)),
                 main_hwnd: 0,
-                last_dwm_dark: None,
+                last_dwm_palette: None,
                 page_reveal: Spring::new(1.0),
+                settings_pane_reveal: Spring::new(1.0),
+                last_settings_tab: 0,
                 history_items,
                 storage_stats,
                 history_search: String::new(),
@@ -821,6 +1531,9 @@ impl MurmurApp {
                 new_rule_written: String::new(),
                 family_pickers: [0; 7],
                 family_expanded: [None; 7],
+                custom_models_expanded: None,
+                custom_model_path_input: String::new(),
+                picked_model_path: Arc::new(Mutex::new(None)),
                 debounced_save_at: None,
                 last_seen_notice: None,
                 waker_slot,
@@ -847,6 +1560,7 @@ impl MurmurApp {
             };
             t.sync_menu_state(TrayMenuState {
                 dark_mode: s.dark_mode,
+                color_theme: s.color_theme,
                 auto_lid_enabled: s.auto_bilingual_en_ar,
                 status,
                 hotkey: s.hotkey.clone(),
@@ -893,17 +1607,29 @@ impl MurmurApp {
     }
 
     fn sync_theme(&mut self, ctx: &mut Context) {
-        ctx.quality = Quality::Full;
-        let s = self.core.settings.lock();
-        let liq = s.liquidity.clamp(0.0, 1.0);
-        ctx.theme.dark = s.dark_mode;
-        ctx.theme.glass_tint = s.glass_tint.clamp(0.0, 1.0);
-        ctx.theme.reduce_motion = s.reduce_motion;
-        ctx.theme.accent = if s.dark_mode {
-            Color::hex(0x38BDF8)
+        // Use adaptive GPU quality on live windows so integrated GPUs never drop below 60 FPS,
+        // while keeping full quality during headless screenshot captures!
+        ctx.quality = if self.enable_tray {
+            Quality::Auto
         } else {
-            Color::hex(0x0A84FF)
+            Quality::Full
         };
+        let (dark_mode, color_theme, glass_tint, liq) = {
+            let s = self.core.settings.lock();
+            (
+                s.dark_mode,
+                s.color_theme,
+                s.glass_tint.clamp(0.0, 1.0),
+                s.liquidity.clamp(0.0, 1.0),
+            )
+        };
+        let pal = palette(color_theme, dark_mode);
+        ACTIVE_COLOR_THEME.store(color_theme.index() as u8, Ordering::Relaxed);
+        ctx.theme.dark = dark_mode;
+        ctx.theme.glass_tint = glass_tint;
+        // Reduced motion is always active by default for calm, crisp, overshoot-free transitions.
+        ctx.theme.reduce_motion = true;
+        ctx.theme.accent = pal.accent;
         ctx.theme.regular = Material {
             dispersion: 0.24,
             liquidity: liq,
@@ -925,83 +1651,57 @@ impl MurmurApp {
             ..Material::BLOB
         };
 
-        if self.main_hwnd != 0 && self.last_dwm_dark != Some(s.dark_mode) {
-            self.last_dwm_dark = Some(s.dark_mode);
-            apply_frameless_dwm_style(self.main_hwnd, s.dark_mode);
+        if self.main_hwnd != 0 && self.last_dwm_palette != Some((dark_mode, color_theme)) {
+            self.last_dwm_palette = Some((dark_mode, color_theme));
+            apply_frameless_dwm_style(self.main_hwnd, dark_mode, color_theme);
         }
     }
 
-    /// Refined Obsidian Graphite (Dark) / Warm Alabaster (Light) GPU atmospheric canvas.
-    /// Restrained, calm, editorial — gives `rust-glass` lenses subtle depth to refract
-    /// without loud neon AI-slop saturation!
+    /// Atmospheric Studio Glass GPU canvas supporting both curated palettes in Dark & Light:
+    /// - **Studio Amber:** Smoked Obsidian (Dark) / Warm Alabaster (Light)
+    /// - **Mineral Jade:** Carbon Slate (Dark) / Porcelain Mist (Light)
     fn draw_canvas(&self, ctx: &mut Context) {
         let screen = ctx.screen.expand(48.0);
-        let dark = ctx.theme.dark;
+        let pal = active_palette(ctx);
         let mut bg = ctx.background();
 
-        if dark {
-            bg.gradient(
-                screen,
-                0.0,
-                Color::hex(0x090C12),
-                Color::hex(0x10141F),
-                vec2(0.25, 1.0),
-            );
-            // Whisper-quiet atmospheric depth pools (subtle optical food for top glass pill!)
-            bg.shadow(
-                Rect::from_center_size(
-                    vec2(screen.min.x + screen.width() * 0.50, screen.min.y + 42.0),
-                    vec2(screen.width() * 0.44, 150.0),
+        bg.gradient(screen, 0.0, pal.bg_top, pal.bg_bot, vec2(0.25, 1.0));
+        // Upper ambient optical refraction pool beneath the floating glass nav deck
+        bg.shadow(
+            Rect::from_center_size(
+                vec2(screen.min.x + screen.width() * 0.50, screen.min.y + 38.0),
+                vec2(screen.width() * 0.42, 140.0),
+            ),
+            Corner::Capsule,
+            140.0,
+            pal.pool_top,
+        );
+        // Secondary depth pool (lower right)
+        bg.shadow(
+            Rect::from_center_size(
+                vec2(
+                    screen.min.x + screen.width() * 0.84,
+                    screen.min.y + screen.height() * 0.80,
                 ),
-                Corner::Capsule,
-                140.0,
-                Color::hex(0x1E3A5F).alpha(0.28),
-            );
-            bg.shadow(
-                Rect::from_center_size(
-                    vec2(screen.min.x + screen.width() * 0.84, screen.min.y + screen.height() * 0.78),
-                    vec2(screen.width() * 0.36, screen.height() * 0.32),
+                vec2(screen.width() * 0.36, screen.height() * 0.32),
+            ),
+            Corner::Capsule,
+            165.0,
+            pal.pool_br,
+        );
+        // Subtle grounding warmth/mineral pool (lower left)
+        bg.shadow(
+            Rect::from_center_size(
+                vec2(
+                    screen.min.x + screen.width() * 0.14,
+                    screen.min.y + screen.height() * 0.84,
                 ),
-                Corner::Capsule,
-                170.0,
-                Color::hex(0x312E81).alpha(0.16),
-            );
-            bg.shadow(
-                Rect::from_center_size(
-                    vec2(screen.min.x + screen.width() * 0.14, screen.min.y + screen.height() * 0.84),
-                    vec2(screen.width() * 0.30, screen.height() * 0.28),
-                ),
-                Corner::Capsule,
-                150.0,
-                Color::hex(0x0C4A6E).alpha(0.16),
-            );
-        } else {
-            bg.gradient(
-                screen,
-                0.0,
-                Color::hex(0xF1F4F9),
-                Color::hex(0xF8F9FC),
-                vec2(0.25, 1.0),
-            );
-            bg.shadow(
-                Rect::from_center_size(
-                    vec2(screen.min.x + screen.width() * 0.50, screen.min.y + 42.0),
-                    vec2(screen.width() * 0.44, 140.0),
-                ),
-                Corner::Capsule,
-                130.0,
-                Color::hex(0x93C5FD).alpha(0.22),
-            );
-            bg.shadow(
-                Rect::from_center_size(
-                    vec2(screen.min.x + screen.width() * 0.82, screen.min.y + screen.height() * 0.80),
-                    vec2(screen.width() * 0.36, screen.height() * 0.30),
-                ),
-                Corner::Capsule,
-                150.0,
-                Color::hex(0xC4B5FD).alpha(0.16),
-            );
-        }
+                vec2(screen.width() * 0.30, screen.height() * 0.28),
+            ),
+            Corner::Capsule,
+            150.0,
+            pal.pool_bl,
+        );
     }
 
     fn process_host_queue(&mut self, ctx: &mut Context) {
@@ -1019,6 +1719,7 @@ impl MurmurApp {
                     self.window_visible_atomic.store(true, Ordering::Release);
                     self.refresh_history();
                     ctx.show_window();
+                    apply_native_taskbar_icon(self.main_hwnd);
                 }
                 HostRequest::HideWindow => {
                     self.window_visible = false;
@@ -1048,8 +1749,7 @@ impl MurmurApp {
     /// - Center: horizontal gliding Liquid Glass navigation capsule (`History · Models · Vocabulary · Settings`)
     /// - Right: whisper-quiet theme switch + native frameless `–` (minimize) & `×` (hide to tray)
     /// - Empty bar background: native 120 FPS OS drag (`WM_NCLBUTTONDOWN / HTCAPTION`)!
-    fn draw_top_bar(&mut self, ctx: &mut Context, bar_rect: Rect) {
-        let snap = self.core.ui_snapshot();
+    fn draw_top_bar(&mut self, ctx: &mut Context, bar_rect: Rect, snap: &UiSnapshot) {
         let (mut dark_mode, close_to_tray) = {
             let s = self.core.settings.lock();
             (s.dark_mode, s.close_to_tray)
@@ -1074,47 +1774,65 @@ impl MurmurApp {
             let cy = bar_rect.center().y;
             let dark = ui.ctx.theme.dark;
 
-            // 2. LEFT: Minimal clickable live status dot only (zero redundant text clutter!)
+            // 2. LEFT: Murmur Signature 3-Bar Live Acoustic Mark + Quiet Lowercase Wordmark
+            //    (Click to start/stop dictation; bars dance live with mic FFT while listening!)
             let left_rect = Rect {
                 min: vec2(bar_rect.min.x + EDGE_PAD, bar_rect.min.y),
-                max: vec2(bar_rect.min.x + EDGE_PAD + 32.0, bar_rect.max.y),
+                max: vec2(bar_rect.min.x + EDGE_PAD + 112.0, bar_rect.max.y),
             };
             ui.row_in_rect("brand-left", left_rect, |ui| {
-                let dot_box = ui.allocate_fixed(vec2(22.0, 22.0));
-                let dot_id = ui.make_id("brand-rec-dot");
-                let dr = ui.interact(dot_id, dot_box, Sense::Click);
+                ui.spacing = 9.0;
+                let mark_box = ui.allocate_fixed(vec2(96.0, 26.0));
+                let mark_id = ui.make_id("brand-acoustic-mark");
+                let dr = ui.interact(mark_id, mark_box, Sense::Click);
                 if dr.hovered {
                     ui.ctx.cursor = Cursor::Pointer;
                 }
                 if dr.clicked {
                     want_toggle_rec = true;
                 }
-                let hov = ui.ctx.animate_bool(dot_id.with("h"), dr.hovered, Tuning::SNAP);
-                let dot_col = match snap.stage {
-                    CoordinatorStage::Recording => Color::hex(0xFF5A5F),
+                let hov = ui
+                    .ctx
+                    .animate_bool(mark_id.with("h"), dr.hovered, Tuning::SNAP);
+                let bar_col = match snap.stage {
+                    CoordinatorStage::Recording => Color::hex(0xF25F5C),
                     CoordinatorStage::Transcribing | CoordinatorStage::Pasting => {
-                        Color::hex(0xF59E0B)
+                        accent_secondary(ui.ctx)
                     }
                     CoordinatorStage::Idle => ui.ctx.theme.accent,
                 };
-                let pulse = if snap.stage == CoordinatorStage::Recording {
-                    (snap.rms * 14.0).clamp(0.0, 1.0)
+                let bar_heights = if snap.stage == CoordinatorStage::Recording {
+                    [
+                        (7.0 + snap.levels[2] * 11.0).clamp(6.0, 18.0),
+                        (11.0 + snap.levels[6] * 10.0).clamp(9.0, 20.0),
+                        (8.0 + snap.levels[11] * 11.0).clamp(6.0, 18.0),
+                    ]
                 } else {
-                    0.0
+                    [8.0 + 1.5 * hov, 15.0 + 2.0 * hov, 10.5 + 1.5 * hov]
                 };
-                let core_sz = 9.0 + 1.6 * hov + 2.2 * pulse;
-                let dot_r = Rect::from_center_size(dot_box.center(), vec2(core_sz, core_sz));
-                {
-                    let mut p = ui.painter();
-                    p.shadow(
-                        dot_r.expand(2.5 + 3.0 * pulse + 1.5 * hov),
-                        Corner::Capsule,
-                        8.0 + 4.0 * pulse,
-                        dot_col.alpha(0.65 + 0.30 * pulse),
-                    );
-                    p.fill(dot_r, Corner::Capsule, dot_col);
-                    p.fill(dot_r.shrink(2.5), Corner::Capsule, Color::WHITE.alpha(0.85));
+
+                let wm_style = TextStyle::new(13.5).weight(Weight::Semibold);
+                let wm_layout = ui.layout_text("murmur", &wm_style);
+                let wm_col = ui
+                    .surface
+                    .text_color()
+                    .fade(0.76 + 0.22 * hov);
+
+                let mut p = ui.painter();
+                let cy_m = mark_box.center().y;
+                for (i, &bh) in bar_heights.iter().enumerate() {
+                    let bx = mark_box.min.x + 2.0 + i as f32 * 5.5;
+                    let br = Rect::from_center_size(vec2(bx + 1.4, cy_m), vec2(2.8, bh));
+                    if i == 1 || snap.stage == CoordinatorStage::Recording {
+                        p.shadow(br.expand(1.5), Corner::Capsule, 6.0, bar_col.alpha(0.45));
+                    }
+                    p.fill(br, Corner::Capsule, bar_col.fade(if i == 1 { 1.0 } else { 0.80 }));
                 }
+                let wm_rect = Rect::from_min_size(
+                    vec2(mark_box.min.x + 24.0, cy_m - wm_layout.size.y * 0.5),
+                    wm_layout.size,
+                );
+                p.text_centered(wm_rect, &wm_layout, wm_col, 1.0);
             });
 
             // 3. CENTER: Gliding Horizontal Liquid Glass Nav Capsule!
@@ -1293,9 +2011,13 @@ impl App for MurmurApp {
                     let hwnd = win32.hwnd.get();
                     self.main_hwnd = hwnd;
                     self.core.main_hwnd.store(hwnd, Ordering::Release);
-                    let dark = self.core.settings.lock().dark_mode;
-                    self.last_dwm_dark = Some(dark);
-                    apply_frameless_dwm_style(hwnd, dark);
+                    let (dark, color_theme) = {
+                        let s = self.core.settings.lock();
+                        (s.dark_mode, s.color_theme)
+                    };
+                    self.last_dwm_palette = Some((dark, color_theme));
+                    apply_frameless_dwm_style(hwnd, dark, color_theme);
+                    apply_native_taskbar_icon(hwnd);
                 }
         }
     }
@@ -1318,6 +2040,7 @@ impl App for MurmurApp {
                 let s = self.core.settings.lock();
                 TrayMenuState {
                     dark_mode: s.dark_mode,
+                    color_theme: s.color_theme,
                     auto_lid_enabled: s.auto_bilingual_en_ar,
                     status: TrayStatus::Idle,
                     hotkey: s.hotkey.clone(),
@@ -1352,6 +2075,7 @@ impl App for MurmurApp {
                             s.auto_bilingual_en_ar = !s.auto_bilingual_en_ar;
                             let ms = TrayMenuState {
                                 dark_mode: s.dark_mode,
+                                color_theme: s.color_theme,
                                 auto_lid_enabled: s.auto_bilingual_en_ar,
                                 status: st,
                                 hotkey: s.hotkey.clone(),
@@ -1453,25 +2177,15 @@ impl App for MurmurApp {
                 ctx.toast(icon, msg.clone());
             }
 
-        // Advance subtle page-switch transition spring!
-        let reveal_tuning = ctx.tuning(Tuning::new(0.20, 0.92));
+        // Crisp critically-damped page crossfade (`140 ms`, zero bounce, zero vertical jump!)
         if self
             .page_reveal
-            .step_within(1.0, reveal_tuning, ctx.dt, 0.004)
+            .step_within(1.0, Tuning::new(0.14, 1.0), ctx.dt, 0.005)
         {
             ctx.request_repaint();
         }
         let rev = self.page_reveal.value.clamp(0.0, 1.0);
-        let slide_y = if ctx.theme.reduce_motion {
-            0.0
-        } else {
-            (1.0 - rev) * 7.0
-        };
-        let page_alpha = if ctx.theme.reduce_motion {
-            1.0
-        } else {
-            0.25 + 0.75 * rev
-        };
+        let page_alpha = 0.65 + 0.35 * rev;
 
         // Flush debounced slider settings saves cleanly once dragging settles!
         if let Some(due) = self.debounced_save_at {
@@ -1483,8 +2197,8 @@ impl App for MurmurApp {
             }
         }
 
-        // ZERO idle polling! Repaint smoothly ONLY during live dictation or active downloads.
-        let downloading_any = !self.core.downloads.progress_snapshot().is_empty();
+        // ZERO idle polling & zero per-frame HashMap clones!
+        let downloading_any = self.core.downloads.has_active_downloads();
         if self.window_visible && (snap.stage != CoordinatorStage::Idle || downloading_any) {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -1495,7 +2209,7 @@ impl App for MurmurApp {
             max: vec2(screen.max.x, (screen.min.y + TOP_BAR_HEIGHT).min(screen.max.y)),
         };
         let content_rect = Rect {
-            min: vec2(screen.min.x + EDGE_PAD, top_rect.max.y + slide_y),
+            min: vec2(screen.min.x + EDGE_PAD, top_rect.max.y),
             max: vec2(
                 (screen.max.x - EDGE_PAD).max(screen.min.x + 260.0),
                 (screen.max.y - 12.0).max(top_rect.max.y + 120.0),
@@ -1508,7 +2222,7 @@ impl App for MurmurApp {
             silent_scroll(ui, "main-silent-scroll", 12.0, 18.0, 14.0, 22.0, |ui| {
                 ui.spacing = 14.0;
                 match self.page {
-                    Page::History => history_view::show(self, ui),
+                    Page::History => history_view::show(self, ui, &snap),
                     Page::Models => models_view::show(self, ui),
                     Page::Vocabulary => vocab_view::show(self, ui),
                     Page::Settings => {
@@ -1519,7 +2233,7 @@ impl App for MurmurApp {
             });
         });
 
-        // Draw compact floating Top Bar last so its Liquid Glass capsule floats cleanly over scrolled edges!
-        self.draw_top_bar(ctx, top_rect);
+        // Draw compact floating Top Bar last so its Liquid Glass prism floats cleanly over scrolled edges!
+        self.draw_top_bar(ctx, top_rect, &snap);
     }
 }

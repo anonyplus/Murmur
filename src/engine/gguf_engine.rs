@@ -7,6 +7,7 @@ use crate::portable::PortablePaths;
 use crate::settings::GgufEngineOptions;
 use crate::vocab::VocabConfig;
 use anyhow::{Result, bail};
+use std::path::Path;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use transcribe_cpp::{
@@ -35,7 +36,6 @@ pub struct LoadedGguf {
 
 impl LoadedGguf {
     pub fn load(paths: &PortablePaths, model_id: &str) -> Result<Self> {
-        ensure_backends_initialized();
         let Some(spec) = find_model(model_id) else {
             bail!("unknown GGUF model {model_id}");
         };
@@ -43,14 +43,22 @@ impl LoadedGguf {
         if !path.exists() {
             bail!("{} is not downloaded yet", spec.name);
         }
+        Self::load_from_path(model_id, &path, spec.name)
+    }
+
+    pub fn load_from_path(model_id: &str, path: &Path, display_name: &str) -> Result<Self> {
+        ensure_backends_initialized();
+        if !path.exists() {
+            bail!("Model file not found: {}", path.display());
+        }
 
         let opts = ModelOptions {
             backend: Backend::Cpu,
             no_mmap: false,
             ..Default::default()
         };
-        let model = Model::load_with(&path, &opts)
-            .map_err(|e| anyhow::anyhow!("Failed to load {}: {e}", spec.name))?;
+        let model = Model::load_with(path, &opts)
+            .map_err(|e| anyhow::anyhow!("Failed to load {display_name}: {e}"))?;
 
         let threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(2, 6) as i32)
@@ -61,11 +69,10 @@ impl LoadedGguf {
         };
         let session = model
             .session_with(&sess_opts)
-            .map_err(|e| anyhow::anyhow!("Failed to open session for {}: {e}", spec.name))?;
+            .map_err(|e| anyhow::anyhow!("Failed to open session for {display_name}: {e}"))?;
 
         log::info!(
-            "Loaded GGUF '{}' (arch={}, backend={:?}, threads={threads})",
-            spec.name,
+            "Loaded GGUF '{display_name}' (arch={}, backend={:?}, threads={threads})",
             model.arch(),
             model.backend()
         );
@@ -76,6 +83,13 @@ impl LoadedGguf {
         })
     }
 
+    pub fn supports_streaming(&self) -> bool {
+        self._model
+            .capabilities()
+            .map(|c| c.supports_streaming)
+            .unwrap_or(false)
+    }
+
     pub fn build_run_options(
         &self,
         language: Option<&str>,
@@ -83,19 +97,25 @@ impl LoadedGguf {
         gguf_opts: &GgufEngineOptions,
     ) -> RunOptions {
         let meta = find_model(&self.model_id).map(|s| family_meta(s.family));
+        let custom_caps = if meta.is_none() {
+            self._model.capabilities().ok()
+        } else {
+            None
+        };
 
-        // Explicit language pin from the engine family options overrides "auto", otherwise
-        // falls back to TinyLID / model autodetect!
-        let pinned_lang = meta
-            .filter(|m| m.supports_language_pin)
-            .and_then(|_| {
-                let l = gguf_opts.language.trim();
-                if l.is_empty() || l == "auto" {
-                    None
-                } else {
-                    Some(l.to_string())
-                }
-            });
+        let supports_lang_pin = meta
+            .map(|m| m.supports_language_pin)
+            .unwrap_or(true);
+        let pinned_lang = if supports_lang_pin {
+            let l = gguf_opts.language.trim();
+            if l.is_empty() || l == "auto" {
+                None
+            } else {
+                Some(l.to_string())
+            }
+        } else {
+            None
+        };
 
         let lang = pinned_lang.or_else(|| match language {
             Some("auto") | Some("") | None => None,
@@ -104,9 +124,14 @@ impl LoadedGguf {
 
         let want_translate = meta
             .map(|m| m.supports_translate && gguf_opts.translate_to_english)
-            .unwrap_or(false);
+            .unwrap_or_else(|| {
+                custom_caps
+                    .as_ref()
+                    .map(|c| c.supports_translate && gguf_opts.translate_to_english)
+                    .unwrap_or(false)
+            });
 
-        let pnc = if meta.map(|m| m.supports_pnc).unwrap_or(false) {
+        let pnc = if meta.map(|m| m.supports_pnc).unwrap_or(true) {
             match gguf_opts.punctuation_mode {
                 1 => Pnc::On,
                 2 => Pnc::Off,
@@ -116,7 +141,7 @@ impl LoadedGguf {
             Pnc::Default
         };
 
-        let itn = if meta.map(|m| m.supports_itn).unwrap_or(false) {
+        let itn = if meta.map(|m| m.supports_itn).unwrap_or(true) {
             match gguf_opts.itn_mode {
                 1 => Itn::On,
                 2 => Itn::Off,
@@ -126,7 +151,7 @@ impl LoadedGguf {
             Itn::Default
         };
 
-        let transcript_style = if meta.map(|m| m.supports_transcript_style).unwrap_or(false) {
+        let transcript_style = if meta.map(|m| m.supports_transcript_style).unwrap_or(true) {
             match gguf_opts.transcript_style {
                 1 => TranscriptStyle::Verbatim,
                 2 => TranscriptStyle::Clean,

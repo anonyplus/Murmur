@@ -82,6 +82,16 @@ fn init_logging(paths: &PortablePaths) {
 }
 
 fn main() {
+    // Set Per-Monitor V2 DPI awareness BEFORE creating ANY Win32 window (including the
+    // background floating pill overlay!) so coordinates are exact physical pixels at all DPIs.
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        };
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
     #[cfg(windows)]
     if std::env::var_os("WGPU_BACKEND").is_none() {
         unsafe { std::env::set_var("WGPU_BACKEND", "dx12") };
@@ -216,7 +226,7 @@ fn main() {
             rgba: icon_rgba,
         }),
         title_bar_follows_theme: true,
-        title_bar_colors: Some([Color::hex(0xF1F4F9), Color::hex(0x090C12)]),
+        title_bar_colors: Some([Color::hex(0xF5F6F8), Color::hex(0x08090B)]),
     };
 
     if let Err(e) = rust_glass::run(options, app) {
@@ -399,10 +409,11 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
     let mut headless = rust_glass::headless::Headless::new(pw, ph, 1.5)
         .map_err(|e| anyhow::anyhow!("Headless GPU init failed: {e}"))?;
 
-    // Dark Mode — all 4 views
+    // Default Monochrome Dark Mode — all 4 views
     {
         let mut s = app.core.settings.lock();
         s.dark_mode = true;
+        s.color_theme = settings::ColorTheme::Monochrome;
         s.glass_tint = 0.28;
         s.liquidity = 0.78;
     }
@@ -437,36 +448,102 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
     headless.settle(&mut app, 0.7);
     write_rgba_as_bmp(&out_dir.join("models_expanded_dark.bmp"), pw, ph, &headless.pixels())?;
 
-    // Light Mode — History Bento Grid
+    // Default Monochrome Light Mode — History Bento Grid
     {
         let mut s = app.core.settings.lock();
         s.dark_mode = false;
+        s.color_theme = settings::ColorTheme::Monochrome;
         s.glass_tint = 0.28;
     }
     app.page = Page::History;
     headless.settle(&mut app, 0.7);
     write_rgba_as_bmp(&out_dir.join("history_light.bmp"), pw, ph, &headless.pixels())?;
 
-    // Render themed Liquid Glass Tray Context Menu (Dark with checkmark ON + Light with checkmark OFF)
-    // composited onto clean dark/light backdrops so we can visually inspect typography & checkmarks!
-    for (fname, dark_m, lid_on, hov, bg) in [
+    // Alternate Palette captures (Dark + Light + Appearance pane)
+    {
+        let mut s = app.core.settings.lock();
+        s.dark_mode = true;
+        s.color_theme = settings::ColorTheme::MineralJade;
+        s.glass_tint = 0.28;
+    }
+    app.page = Page::History;
+    headless.settle(&mut app, 0.7);
+    write_rgba_as_bmp(&out_dir.join("history_jade_dark.bmp"), pw, ph, &headless.pixels())?;
+
+    app.page = Page::Settings;
+    app.settings_tab = 1;
+    headless.settle(&mut app, 0.7);
+    write_rgba_as_bmp(
+        &out_dir.join("settings_appearance_jade_dark.bmp"),
+        pw,
+        ph,
+        &headless.pixels(),
+    )?;
+
+    {
+        let mut s = app.core.settings.lock();
+        s.dark_mode = false;
+        s.color_theme = settings::ColorTheme::MineralJade;
+    }
+    app.page = Page::History;
+    headless.settle(&mut app, 0.7);
+    write_rgba_as_bmp(&out_dir.join("history_jade_light.bmp"), pw, ph, &headless.pixels())?;
+
+    // Models page showcasing Bring Your Own Model (Custom Local Models expanded in default Monochrome!)
+    {
+        let mut s = app.core.settings.lock();
+        s.dark_mode = true;
+        s.color_theme = settings::ColorTheme::Monochrome;
+        if demo_mode {
+            let demo_custom_dir = app.core.paths.models_dir.join("custom");
+            let _ = std::fs::create_dir_all(&demo_custom_dir);
+            let demo_file = demo_custom_dir.join("whisper-large-v3-q5.gguf");
+            let _ = std::fs::write(&demo_file, vec![0u8; 512 * 1024]);
+            s.custom_models.push(settings::CustomModelEntry {
+                id: "custom:whisper-large-v3-q5".into(),
+                name: "whisper-large-v3-q5".into(),
+                path: demo_file.to_string_lossy().to_string(),
+                default_lang: "auto".into(),
+            });
+            s.active_model_id = "custom:whisper-large-v3-q5".into();
+        }
+    }
+    app.page = Page::Models;
+    app.family_expanded = [Some(false); 7];
+    app.custom_models_expanded = Some(true);
+    headless.settle(&mut app, 0.7);
+    write_rgba_as_bmp(&out_dir.join("models_custom_dark.bmp"), pw, ph, &headless.pixels())?;
+
+    // Render themed Liquid Glass Tray Context Menu (Default Monochrome Dark + Light + Alternate)
+    for (fname, dark_m, theme_p, lid_on, hov, bg) in [
         (
             "tray_menu_dark.bmp",
             true,
+            settings::ColorTheme::Monochrome,
             true,
             Some(2usize),
-            (18u8, 22u8, 34u8),
+            (18u8, 22u8, 30u8),
         ),
         (
             "tray_menu_light.bmp",
             false,
+            settings::ColorTheme::Monochrome,
             false,
             Some(3usize),
-            (226u8, 232u8, 242u8),
+            (228u8, 232u8, 238u8),
+        ),
+        (
+            "tray_menu_jade_dark.bmp",
+            true,
+            settings::ColorTheme::MineralJade,
+            true,
+            Some(2usize),
+            (12u8, 22u8, 26u8),
         ),
     ] {
         let st = tray::TrayMenuState {
             dark_mode: dark_m,
+            color_theme: theme_p,
             auto_lid_enabled: lid_on,
             status: TrayStatus::Idle,
             hotkey: "Ctrl+Space".into(),
