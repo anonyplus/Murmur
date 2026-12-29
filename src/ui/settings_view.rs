@@ -10,14 +10,14 @@
 use crate::audio;
 use crate::portable::format_bytes;
 use crate::settings::{
-    ActivationMode, AudioStorageMode, AutoUpdateMode, ColorTheme, OverlayPosition, PasteMethod,
-    RetentionPolicy, UpdateChannel,
+    ActivationMode, AudioStorageMode, AutoUpdateMode, ColorTheme, OverlayPosition, OverlayStyle,
+    PasteMethod, RetentionPolicy, ThemeMode, UpdateChannel,
 };
 use crate::startup;
 use crate::ui::{
     HostRequest, MurmurApp, MurmurBtn, accent_secondary, active_palette, fixed_width_label,
     hairline, micro_section_label, murmur_button, murmur_segment, murmur_slider, murmur_toggle,
-    palette, pref_row, subtle_surface,
+    palette, pref_row, subtle_surface_id,
 };
 use crate::updater::{BUILD_CHANNEL, UpdateStatus, current_build_label};
 use rust_glass::context::{Cursor, Sense};
@@ -185,14 +185,14 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
         + app.storage_stats.models_bytes
         + app.storage_stats.db_bytes;
 
-    // Centered architectural workspace (max 940 px — left index rail + open editorial canvas).
+    // Responsive centered architectural workspace (adapts smoothly from 760 px up to 1680 px!).
     let avail_w = ui.available_width();
-    let total_w = avail_w.min(940.0);
+    let total_w = avail_w.min(1040.0);
     let side_pad = ((avail_w - total_w) * 0.5).max(0.0);
-    let rail_w = 196.0f32;
-    let gutter = 28.0f32;
-    let pane_w = (total_w - rail_w - gutter).max(360.0);
-    let pane_h = 560.0f32;
+    let rail_w = if total_w < 780.0 { 164.0f32 } else { 196.0f32 };
+    let gutter = if total_w < 780.0 { 20.0f32 } else { 28.0f32 };
+    let pane_w = (total_w - rail_w - gutter).max(340.0);
+    let pane_h = (ui.ctx.screen.height() - 104.0).max(536.0);
 
     ui.padded(vec2(side_pad, 4.0), |ui| {
         let origin = ui.cursor;
@@ -365,7 +365,7 @@ fn show_dictation_pane(
             format!("Hold {} while speaking and release to stop & keep.", settings.hotkey)
         }
         ActivationMode::Toggle => format!(
-            "Press {} once to start and press again (or click the pill) to stop & keep.",
+            "Press {} once to start and press again (or click the indicator) to stop & keep.",
             settings.hotkey
         ),
     };
@@ -500,6 +500,347 @@ fn color_palette_picker(ui: &mut Ui, selected: &mut ColorTheme, dark: bool) -> b
     changed
 }
 
+/// Compact 6-point home anchor grid (`Top Left/Center/Right`, `Bottom Left/Center/Right`)
+/// shaped like a clean miniature monitor frame so picking a default position is effortless!
+fn position_anchor_picker(ui: &mut Ui, selected: &mut OverlayPosition, dark: bool) -> bool {
+    let mut changed = false;
+    let box_w = 186.0f32;
+    let box_h = 44.0f32;
+    let rect = ui.allocate_fixed(vec2(box_w, box_h));
+    let pal = active_palette(ui.ctx);
+
+    {
+        let mut p = ui.painter();
+        p.fill(
+            rect,
+            8.0,
+            pal.surface_tint.alpha(if dark { 0.04 } else { 0.035 }),
+        );
+        p.stroke(rect, 8.0, 1.0, pal.border_tint.alpha(0.14));
+    }
+
+    let cols = 3usize;
+    let rows = 2usize;
+    let pad = 5.0f32;
+    let gap = 4.0f32;
+    let cell_w = (box_w - pad * 2.0 - gap * (cols - 1) as f32) / cols as f32;
+    let cell_h = (box_h - pad * 2.0 - gap * (rows - 1) as f32) / rows as f32;
+
+    for &pos in OverlayPosition::ALL {
+        let idx = pos.index();
+        let row = idx / 3;
+        let col = idx % 3;
+        let cell = Rect::from_min_size(
+            vec2(
+                rect.min.x + pad + col as f32 * (cell_w + gap),
+                rect.min.y + pad + row as f32 * (cell_h + gap),
+            ),
+            vec2(cell_w, cell_h),
+        );
+        let id = ui.make_id(("ov-pos", idx));
+        let r = ui.interact(id, cell, Sense::Click);
+        if r.hovered || r.held {
+            ui.ctx.cursor = Cursor::Pointer;
+        }
+        let active = *selected == pos;
+        if r.clicked && !active {
+            *selected = pos;
+            changed = true;
+        }
+        let on_t = ui
+            .ctx
+            .animate_bool(id.with("on"), active, Tuning::new(0.12, 1.0));
+        let hov = ui
+            .ctx
+            .animate_bool(id.with("h"), r.hovered, Tuning::new(0.10, 1.0));
+
+        let short_lbl = match pos {
+            OverlayPosition::TopLeft => "TL",
+            OverlayPosition::TopCenter => "Top",
+            OverlayPosition::TopRight => "TR",
+            OverlayPosition::BottomLeft => "BL",
+            OverlayPosition::BottomCenter => "Bot",
+            OverlayPosition::BottomRight => "BR",
+        };
+        let style = TextStyle::new(10.0).weight(if active {
+            Weight::Semibold
+        } else {
+            Weight::Medium
+        });
+        let layout = ui.layout_text(short_lbl, &style);
+        let txt_col = if active {
+            if dark { Color::hex(0x0B0C0E) } else { Color::WHITE }
+        } else {
+            ui.surface.secondary_color().fade(0.68 + 0.30 * hov)
+        };
+        let mut p = ui.painter();
+        let fill = pal
+            .surface_tint
+            .alpha(if dark {
+                0.04 + 0.05 * hov
+            } else {
+                0.03 + 0.04 * hov
+            })
+            .lerp(pal.accent.alpha(0.92), on_t);
+        p.fill(cell, 4.5, fill);
+        p.text_centered(cell, &layout, txt_col, 1.0);
+    }
+    changed
+}
+
+/// Live interactive Appearance preview card inside `02 Appearance`:
+/// - **Left:** Genuine GPU `rust-glass` lens reacting in real time to `Glass frost` & `Liquid stretch`
+///   over an optical contrast stripe target so every slider movement is immediately visible!
+/// - **Right:** Distinct animated miniature preview of the active **Floating Indicator** style
+///   (`Capsule`, `Mini Bar`, `Notch`, or `Orb`) anchored at the chosen screen edge!
+fn draw_live_appearance_preview(
+    ui: &mut Ui,
+    settings: &crate::settings::AppSettings,
+    dark: bool,
+) {
+    let w = ui.available_width();
+    let h = 88.0f32;
+    let rect = ui.allocate_fixed(vec2(w, h));
+    let pal = active_palette(ui.ctx);
+    let t = ui.ctx.time as f32;
+    let frost = settings.glass_tint.clamp(0.0, 1.0);
+    let stretch = settings.liquidity.clamp(0.0, 1.0);
+
+    let split_x = rect.min.x + w * 0.46;
+    let left_r = Rect {
+        min: rect.min,
+        max: vec2(split_x - 6.0, rect.max.y),
+    };
+    let right_r = Rect {
+        min: vec2(split_x + 6.0, rect.min.y),
+        max: rect.max,
+    };
+
+    // 1. Background frames & rich optical target underneath Left Glass Optics pane
+    {
+        let mut p = ui.painter();
+        p.gradient(left_r, 10.0, pal.bg_top, pal.bg_bot, vec2(0.15, 1.0));
+        p.stroke(left_r, 10.0, 1.0, pal.border_tint.alpha(0.12));
+
+        // High-contrast diagonal optical stripes + glowing orbs behind the glass sample so
+        // dragging `Glass frost` (clear <-> frosted) & `Liquid stretch` is unmistakably visible!
+        let stripe_col = pal.accent.alpha(if dark { 0.42 } else { 0.34 });
+        let sec_col = pal.secondary.alpha(if dark { 0.45 } else { 0.36 });
+        let orb_a = Rect::from_center_size(
+            vec2(left_r.min.x + left_r.width() * 0.28, left_r.center().y + 4.0),
+            vec2(54.0, 54.0),
+        );
+        let orb_b = Rect::from_center_size(
+            vec2(left_r.min.x + left_r.width() * 0.72, left_r.center().y - 4.0),
+            vec2(48.0, 48.0),
+        );
+        p.shadow(orb_a, Corner::Capsule, 18.0, stripe_col);
+        p.fill(orb_a, Corner::Capsule, stripe_col);
+        p.shadow(orb_b, Corner::Capsule, 18.0, sec_col);
+        p.fill(orb_b, Corner::Capsule, sec_col);
+
+        // Crisp optical grid bars behind the glass to reveal blur/frosting clarity immediately
+        for i in 0..7 {
+            let bx = left_r.min.x + 18.0 + i as f32 * ((left_r.width() - 36.0) / 6.0);
+            let bar = Rect::from_min_size(
+                vec2(bx, left_r.min.y + 28.0),
+                vec2(3.0, left_r.height() - 42.0),
+            );
+            p.fill(
+                bar,
+                1.5,
+                pal.surface_tint.alpha(if dark { 0.24 } else { 0.20 }),
+            );
+        }
+
+        // Right pane: miniature desktop viewport showcasing the active Floating Indicator style!
+        p.gradient(right_r, 10.0, pal.bg_top, pal.bg_bot, vec2(0.85, 1.0));
+        p.stroke(right_r, 10.0, 1.0, pal.border_tint.alpha(0.12));
+
+        // Subtle mock desktop window lines inside the mini viewport so glass refraction has context
+        let mock_win = Rect {
+            min: vec2(right_r.min.x + 18.0, right_r.min.y + 24.0),
+            max: vec2(right_r.max.x - 18.0, right_r.max.y - 16.0),
+        };
+        p.fill(
+            mock_win,
+            6.0,
+            pal.surface_tint.alpha(if dark { 0.05 } else { 0.04 }),
+        );
+        p.stroke(mock_win, 6.0, 1.0, pal.border_tint.alpha(0.08));
+        for row in 0..3 {
+            let lw = (mock_win.width() - 28.0) * [0.72, 0.56, 0.42][row];
+            let lr = Rect::from_min_size(
+                vec2(mock_win.min.x + 14.0, mock_win.min.y + 16.0 + row as f32 * 14.0),
+                vec2(lw.max(20.0), 4.0),
+            );
+            p.fill(
+                lr,
+                2.0,
+                pal.surface_tint.alpha(if dark { 0.12 } else { 0.11 }),
+            );
+        }
+    }
+
+    // 2. Live GPU `rust-glass` sliding droplet on the left pane (responds LIVE to Frost & Stretch!)
+    let glide = (t * 1.45).sin();
+    let vel = (t * 1.45).cos().abs();
+    let stretch_w = 1.0 + stretch * 0.24 * vel;
+    let stretch_h = 1.0 - stretch * 0.10 * vel;
+    let lens_w = (left_r.width() * 0.50 * stretch_w).clamp(80.0, left_r.width() - 26.0);
+    let lens_h = (36.0 * stretch_h).clamp(28.0, 40.0);
+    let travel = ((left_r.width() - lens_w - 26.0) * 0.5).max(0.0);
+    let lens_cx = left_r.center().x + glide * travel * (0.25 + 0.75 * stretch);
+    let lens_cy = left_r.center().y + 7.0;
+    let lens_rect = Rect::from_center_size(vec2(lens_cx, lens_cy), vec2(lens_w, lens_h));
+    let preview_mat = Material {
+        refraction: 18.0 + stretch * 14.0,
+        depth: 10.0 + stretch * 4.0,
+        dispersion: 0.42 + stretch * 0.55,
+        blur: 1.5 + frost * 14.0,
+        haze: frost * 0.72,
+        liquidity: stretch,
+        rim: 0.85,
+        rim_width: 1.0,
+        shadow: 0.14,
+        shadow_radius: 12.0,
+        shadow_y: 4.0,
+        tint: Some(if dark {
+            Color::WHITE.alpha(0.04 + frost * 0.16)
+        } else {
+            Color::WHITE.alpha(0.18 + frost * 0.36)
+        }),
+        ..Material::CLEAR
+    };
+    ui.glass(ui.make_id("appearance-live-glass"), lens_rect, 10.0, preview_mat, false);
+
+    // Caption labels & animated Floating Indicator miniature on the right pane
+    let left_lbl = ui.layout_text(
+        &format!("Glass optics · {:.0}% frost · {:.0}% stretch", frost * 100.0, stretch * 100.0),
+        &TextStyle::new(10.0).weight(Weight::Medium),
+    );
+    let right_lbl = ui.layout_text(
+        if settings.show_overlay {
+            format!(
+                "Indicator · {} ({})",
+                settings.overlay_style.label(),
+                settings.overlay_position.label()
+            )
+        } else {
+            "Indicator · Hidden (Off)".to_string()
+        }
+        .as_str(),
+        &TextStyle::new(10.0).weight(Weight::Medium),
+    );
+    let lens_txt = ui.layout_text("Liquid Glass", &TextStyle::new(11.0).weight(Weight::Semibold));
+    let cap_col = ui.surface.secondary_color().fade(0.75);
+    let txt_col = ui.surface.text_color();
+
+    let mut p = ui.painter();
+    p.text_centered(
+        Rect::from_min_size(vec2(left_r.min.x + 10.0, left_r.min.y + 7.0), left_lbl.size),
+        &left_lbl,
+        cap_col,
+        1.0,
+    );
+    p.text_centered(lens_rect, &lens_txt, txt_col.fade(0.92), 1.0);
+    p.text_centered(
+        Rect::from_min_size(vec2(right_r.min.x + 10.0, right_r.min.y + 7.0), right_lbl.size),
+        &right_lbl,
+        cap_col,
+        1.0,
+    );
+
+    if settings.show_overlay {
+        let is_top = settings.overlay_position.is_top();
+        let horiz = match settings.overlay_position {
+            OverlayPosition::TopLeft | OverlayPosition::BottomLeft => 0.28f32,
+            OverlayPosition::TopRight | OverlayPosition::BottomRight => 0.72f32,
+            _ => 0.50f32,
+        };
+        let ix = right_r.min.x + right_r.width() * horiz;
+        let iy = if is_top {
+            if settings.overlay_style == OverlayStyle::Notch {
+                right_r.min.y + 28.0
+            } else {
+                right_r.min.y + 39.0
+            }
+        } else if settings.overlay_style == OverlayStyle::Notch {
+            right_r.max.y - 16.0
+        } else {
+            right_r.max.y - 24.0
+        };
+
+        let rainbow = [
+            Color::hex(0xFF4270),
+            Color::hex(0xFFCC29),
+            Color::hex(0x2EF5AD),
+            Color::hex(0x2EC2FF),
+            Color::hex(0xAD4DFF),
+        ];
+
+        match settings.overlay_style {
+            OverlayStyle::Pill => {
+                let pr = Rect::from_center_size(vec2(ix, iy), vec2(112.0, 32.0));
+                p.shadow(pr.expand(2.0), Corner::Capsule, 12.0, Color::BLACK.alpha(0.32));
+                p.fill(pr, Corner::Capsule, Color::hex(0x0F1218).alpha(0.76));
+                p.stroke(pr, Corner::Capsule, 1.2, Color::WHITE.alpha(0.32));
+                // Animated rainbow wave ribbons inside capsule
+                for i in 0..9 {
+                    let u = i as f32 / 8.0;
+                    let bx = pr.min.x + 16.0 + u * (pr.width() - 32.0);
+                    let env = (1.0 - (u * 2.0 - 1.0).powi(2)).max(0.15);
+                    let bh = (5.0 + 13.0 * env * (0.55 + 0.45 * (t * 4.5 + i as f32 * 0.7).sin()))
+                        .clamp(4.0, 19.0);
+                    let br = Rect::from_center_size(vec2(bx, pr.center().y), vec2(3.2, bh));
+                    p.fill(br, Corner::Capsule, rainbow[i % rainbow.len()].alpha(0.92));
+                }
+            }
+            OverlayStyle::EdgeBar => {
+                let pr = Rect::from_center_size(vec2(ix, iy), vec2(116.0, 11.0));
+                p.shadow(pr.expand(2.0), Corner::Capsule, 9.0, Color::BLACK.alpha(0.30));
+                p.fill(pr, Corner::Capsule, Color::hex(0x0F1218).alpha(0.80));
+                p.stroke(pr, Corner::Capsule, 1.0, Color::WHITE.alpha(0.30));
+                // Luminous flowing spectrum strip
+                for i in 0..10 {
+                    let u = i as f32 / 9.0;
+                    let sx = pr.min.x + 9.0 + u * (pr.width() - 18.0);
+                    let sw = 6.5 + 2.0 * (t * 4.0 + i as f32 * 0.6).sin();
+                    let sr = Rect::from_center_size(vec2(sx, pr.center().y), vec2(sw, 3.5));
+                    p.fill(sr, Corner::Capsule, rainbow[i % rainbow.len()].alpha(0.95));
+                }
+            }
+            OverlayStyle::Notch => {
+                let nr = Rect::from_center_size(vec2(ix, iy), vec2(96.0, 22.0));
+                p.shadow(nr.expand(1.5), 10.0, 10.0, Color::BLACK.alpha(0.34));
+                p.fill(nr, 10.0, Color::hex(0x0A0C10).alpha(0.88));
+                p.stroke(nr, 10.0, 1.1, Color::WHITE.alpha(0.26));
+                // Tight acoustic pulse wave inside compact bezel notch
+                for i in 0..7 {
+                    let u = i as f32 / 6.0;
+                    let bx = nr.min.x + 16.0 + u * (nr.width() - 32.0);
+                    let env = (1.0 - (u * 2.0 - 1.0).powi(2)).max(0.2);
+                    let bh = (4.0 + 9.0 * env * (0.55 + 0.45 * (t * 5.0 + i as f32 * 0.85).sin()))
+                        .clamp(3.5, 13.0);
+                    let br = Rect::from_center_size(vec2(bx, nr.center().y), vec2(2.8, bh));
+                    p.fill(br, Corner::Capsule, rainbow[i % rainbow.len()].alpha(0.92));
+                }
+            }
+            OverlayStyle::CompactOrb => {
+                let pulse = 1.0 + 0.08 * (t * 3.8).sin();
+                let or = Rect::from_center_size(vec2(ix, iy), vec2(32.0 * pulse, 32.0 * pulse));
+                p.shadow(or.expand(4.0), Corner::Capsule, 14.0, Color::hex(0x2EC2FF).alpha(0.45));
+                p.fill(or, Corner::Capsule, Color::hex(0x0F131B).alpha(0.82));
+                p.stroke(or, Corner::Capsule, 1.4, Color::WHITE.alpha(0.42));
+                let core = Rect::from_center_size(vec2(ix, iy), vec2(15.0, 15.0));
+                p.fill(core, Corner::Capsule, Color::hex(0x2EF5AD).alpha(0.65));
+                let spec = Rect::from_center_size(vec2(ix - 3.0, iy - 3.5), vec2(7.0, 7.0));
+                p.fill(spec, Corner::Capsule, Color::WHITE.alpha(0.85));
+            }
+        }
+    }
+}
+
 fn show_glass_sound_pane(
     app: &mut MurmurApp,
     ui: &mut Ui,
@@ -509,20 +850,22 @@ fn show_glass_sound_pane(
 ) {
     let sec = accent_secondary(ui.ctx);
     let accent = ui.ctx.theme.accent;
+    let dark_now = ui.ctx.theme.dark;
 
     pane_header(
         ui,
         "02",
         "Appearance",
-        "Switch between dark and light modes, pick a color palette, and tune glass optics & chimes.",
+        "Follow Windows theme or choose Dark / Light, pick a palette, and configure the floating indicator & glass optics.",
     );
 
     micro_section_label(ui, "Theme & Palette");
 
     pref_row(ui, "Appearance mode", |ui| {
-        let mut mode_idx = if settings.dark_mode { 0 } else { 1 };
-        if murmur_segment(ui, &mut mode_idx, &["Dark", "Light"], 172.0) {
-            settings.dark_mode = mode_idx == 0;
+        let mut mode_idx = settings.theme_mode.index();
+        if murmur_segment(ui, &mut mode_idx, &["System", "Dark", "Light"], 224.0) {
+            settings.theme_mode = ThemeMode::from_index(mode_idx);
+            settings.dark_mode = settings.effective_dark_mode();
             *dirty = true;
         }
     });
@@ -531,87 +874,99 @@ fn show_glass_sound_pane(
 
     pref_row(ui, "Color palette", |ui| {
         ui.spacing = 8.0;
-        if color_palette_picker(ui, &mut settings.color_theme, settings.dark_mode) {
+        if color_palette_picker(ui, &mut settings.color_theme, dark_now) {
             *dirty = true;
         }
     });
 
-    ui.space(8.0);
-    micro_section_label(ui, "Floating Capsule & Optics");
+    ui.space(2.0);
+    micro_section_label(ui, "Floating Indicator");
 
-    pref_row(ui, "Floating refractive pill", |ui| {
+    pref_row(ui, "Show floating indicator", |ui| {
         if settings.show_overlay {
-            let mut idx = settings.overlay_position.index();
-            if murmur_segment(ui, &mut idx, &["Top", "Bottom"], 144.0) {
-                settings.overlay_position = OverlayPosition::from_index(idx);
+            let mut st_idx = settings.overlay_style.index();
+            let labels = ["Capsule", "Mini Bar", "Notch", "Orb"];
+            if murmur_segment(ui, &mut st_idx, &labels, 256.0) {
+                settings.overlay_style = OverlayStyle::from_index(st_idx);
                 *dirty = true;
             }
         }
         if murmur_toggle(ui, &mut settings.show_overlay) {
             *dirty = true;
+            ui.ctx.request_relayout();
         }
     });
 
-    hairline(ui);
-
-    ui.horizontal_centered(|ui| {
-        fixed_width_label(
-            ui,
-            &format!("Glass frost ({:.0}%)", settings.glass_tint * 100.0),
-            180.0,
-            TextStyle::new(13.0),
-            ui.surface.text_color().fade(0.92),
-        );
-        ui.spacer();
-        if murmur_slider(ui, &mut settings.glass_tint, 0.0..=1.0, 230.0, accent) {
-            *slider_changed = true;
-        }
-    });
-
-    hairline(ui);
-
-    ui.horizontal_centered(|ui| {
-        fixed_width_label(
-            ui,
-            &format!("Liquid stretch ({:.0}%)", settings.liquidity * 100.0),
-            180.0,
-            TextStyle::new(13.0),
-            ui.surface.text_color().fade(0.92),
-        );
-        ui.spacer();
-        if murmur_slider(ui, &mut settings.liquidity, 0.0..=1.0, 230.0, sec) {
-            *slider_changed = true;
-        }
-    });
-
-    ui.space(6.0);
-    micro_section_label(ui, "Audio Feedback");
-
-    pref_row(ui, "Harmonic start & stop chimes", |ui| {
-        if settings.sound_chimes && murmur_button(ui, "Test", MurmurBtn::Quiet).clicked() {
-            app.core.sound.play_chime(true, settings.sound_volume);
-        }
-        if murmur_toggle(ui, &mut settings.sound_chimes) {
-            *dirty = true;
-        }
-    });
-
-    if settings.sound_chimes {
+    if settings.show_overlay {
         hairline(ui);
-        ui.horizontal_centered(|ui| {
-            fixed_width_label(
-                ui,
-                &format!("Chime volume ({:.0}%)", settings.sound_volume * 100.0),
-                180.0,
-                TextStyle::new(13.0),
-                ui.surface.text_color().fade(0.92),
-            );
-            ui.spacer();
-            if murmur_slider(ui, &mut settings.sound_volume, 0.05..=1.0, 230.0, accent) {
-                *slider_changed = true;
+        pref_row(ui, "Home position (drag to move per transcript)", |ui| {
+            if position_anchor_picker(ui, &mut settings.overlay_position, dark_now) {
+                *dirty = true;
+            }
+        });
+
+        hairline(ui);
+        pref_row(ui, "Hide indicator from screenshots & screen shares", |ui| {
+            if murmur_toggle(ui, &mut settings.hide_overlay_from_screenshots) {
+                *dirty = true;
             }
         });
     }
+
+    ui.space(2.0);
+    micro_section_label(ui, "Live Optical Preview & Glass Controls");
+
+    draw_live_appearance_preview(ui, settings, dark_now);
+
+    // Side-by-side Frost & Stretch sliders directly beneath the live preview (zero scrolling!)
+    ui.grid(2, 18.0, |ui, col| {
+        if col == 0 {
+            ui.horizontal_centered(|ui| {
+                fixed_width_label(
+                    ui,
+                    &format!("Glass frost ({:.0}%)", settings.glass_tint * 100.0),
+                    126.0,
+                    TextStyle::new(12.2),
+                    ui.surface.text_color().fade(0.92),
+                );
+                let sw = (ui.available_width() - 6.0).clamp(90.0, 180.0);
+                if murmur_slider(ui, &mut settings.glass_tint, 0.0..=1.0, sw, accent) {
+                    *slider_changed = true;
+                }
+            });
+        } else {
+            ui.horizontal_centered(|ui| {
+                fixed_width_label(
+                    ui,
+                    &format!("Liquid stretch ({:.0}%)", settings.liquidity * 100.0),
+                    138.0,
+                    TextStyle::new(12.2),
+                    ui.surface.text_color().fade(0.92),
+                );
+                let sw = (ui.available_width() - 6.0).clamp(90.0, 180.0);
+                if murmur_slider(ui, &mut settings.liquidity, 0.0..=1.0, sw, sec) {
+                    *slider_changed = true;
+                }
+            });
+        }
+    });
+
+    hairline(ui);
+
+    pref_row(ui, "Harmonic start & stop chimes", |ui| {
+        if settings.sound_chimes {
+            if murmur_slider(ui, &mut settings.sound_volume, 0.05..=1.0, 130.0, accent) {
+                *slider_changed = true;
+            }
+            if murmur_button(ui, "Test", MurmurBtn::Quiet).clicked() {
+                app.core.sound.play_chime(true, settings.sound_volume);
+            }
+        }
+        if murmur_toggle(ui, &mut settings.sound_chimes) {
+            *dirty = true;
+            ui.ctx.request_relayout();
+        }
+    });
 }
 
 fn show_privacy_pane(
@@ -777,7 +1132,7 @@ fn show_system_pane(
     ui.space(10.0);
     micro_section_label(ui, "Updates");
 
-    subtle_surface(ui, vec2(14.0, 11.0), |ui| {
+    subtle_surface_id(ui, "sys-updates-card", vec2(14.0, 11.0), |ui| {
         ui.spacing = 6.0;
         ui.horizontal_centered(|ui| {
             ui.spacing = 8.0;

@@ -7,10 +7,13 @@
 
 use crate::catalog::{EngineKind, find_model};
 use crate::ui::{
-    MurmurApp, MurmurBtn, fixed_width_label, glass_toggle_chip, hairline, micro_section_label,
-    murmur_button, murmur_segment, murmur_slider, murmur_toggle, subtle_surface,
+    MurmurApp, MurmurBtn, accent_secondary, fixed_width_label, glass_toggle_chip, hairline,
+    micro_section_label, murmur_button, murmur_segment, murmur_slider, murmur_toggle,
+    subtle_surface_id,
 };
-use crate::vocab::{ReplacementRule, STARTER_TEMPLATES, VocabPack};
+use crate::vocab::{
+    BUILTIN_PACKS, ReplacementRule, STARTER_TEMPLATES, VocabPack, builtin_pack_data,
+};
 use rust_glass::context::{Cursor, Sense};
 use rust_glass::prelude::*;
 
@@ -18,82 +21,256 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
     let mut settings = app.core.settings.lock().clone();
     let mut dirty = false;
     let mut slider_changed = false;
+    let dark = ui.ctx.theme.dark;
 
-    let active_engine = app
-        .core
-        .engines
-        .effective_model_id(&settings)
-        .as_deref()
-        .and_then(find_model)
-        .map(|s| s.engine);
+    let eff_model_id = app.core.engines.effective_model_id(&settings);
+    let active_engine_banner = match eff_model_id.as_deref() {
+        Some(id) if id.starts_with("api:") => {
+            "API mode: top-64 terms in prompt + 100% local O(N) & phonetic rescue"
+        }
+        Some(id) => match find_model(id).map(|s| s.engine) {
+            Some(EngineKind::TinyAsr) => {
+                "TinyASR: top-64 ContextGraph biasing + 100% local O(N) & phonetic rescue"
+            }
+            _ => "Local model: top-64 vocabulary hint + 100% local O(N) & phonetic rescue",
+        },
+        None => "100% local O(N) phrase rules, canonical casing & phonetic rescue",
+    };
 
-    // 1. User Vocabulary Packs Quick-Toggle Strip + Crystal-Clear In-App Explanation!
+    let (active_terms, active_rules) = settings.vocab.active_counts();
+    let all_builtins_on = settings.vocab.all_builtins_enabled();
+
+    // 1. Massive Built-In Domain & Multilingual Packs (toggle individually or Enable All at once!)
     ui.horizontal_centered(|ui| {
-        micro_section_label(ui, "Vocabulary Packs");
-        ui.spacer();
+        ui.spacing = 10.0;
+        micro_section_label(ui, "Built-in Domain & Language Packs");
         ui.styled_text(
-            if active_engine == Some(EngineKind::TinyAsr) {
-                "Active engine: native ContextGraph hotword biasing + exact rules"
-            } else {
-                "Active engine: vocabulary hint + exact post-processing rules"
-            },
-            TextStyle::new(11.0),
-            ui.surface.secondary_color().fade(0.68),
+            &format!("{active_terms} active terms · {active_rules} rules"),
+            TextStyle::new(11.2).weight(Weight::Medium),
+            accent_secondary(ui.ctx),
         );
+        ui.spacer();
+        let all_lbl = if all_builtins_on {
+            "Disable All Built-in"
+        } else {
+            "Enable All Built-in"
+        };
+        if murmur_button(
+            ui,
+            all_lbl,
+            if all_builtins_on {
+                MurmurBtn::Quiet
+            } else {
+                MurmurBtn::Primary
+            },
+        )
+        .clicked()
+        {
+            settings.vocab.set_all_builtins(!all_builtins_on);
+            dirty = true;
+            ui.ctx.request_relayout();
+        }
     });
 
     ui.styled_text(
-        "A Vocabulary Pack is a toggleable bundle of Hotwords (names, acronyms, or domain terms the decoder listens harder for) and Replacements (exact spoken → written fixes like \"cube control\" → \"kubectl\"). Unlike Language Packs in Models, they don't add new languages — they tailor spelling for your workflow.",
-        TextStyle::new(11.2),
+        &format!(
+            "Enable any combination — or all packs together — with zero lag. {active_engine_banner}."
+        ),
+        TextStyle::new(11.1),
         ui.surface.secondary_color().fade(0.68),
     );
 
-    ui.horizontal(|ui| {
+    // Responsive 3-column (or 2-column on narrow windows) grid for the 6 massive built-in packs
+    let pack_cols = if ui.available_width() < 760.0 { 2 } else { 3 };
+    ui.grid(pack_cols, 8.0, |ui, col| {
         ui.spacing = 8.0;
-        for (i, pack) in settings.vocab.packs.iter_mut().enumerate() {
-            let meta = format!("{}w · {}r", pack.terms.len(), pack.replacements.len());
-            if glass_toggle_chip(ui, &format!("upack-{i}"), &pack.name, &meta, &mut pack.enabled) {
-                dirty = true;
+        for (i, spec) in BUILTIN_PACKS.iter().enumerate() {
+            if i % pack_cols != col {
+                continue;
             }
-        }
-        if murmur_button(ui, "+ New Vocab Pack", MurmurBtn::Quiet).clicked() {
-            app.vocab_tab = 2;
-            app.vocab_creating_pack = true;
-        }
-        if settings.vocab.packs.is_empty() {
-            ui.styled_text(
-                "No vocabulary packs yet — create one or pick an optional starter template.",
-                TextStyle::new(11.5),
-                ui.surface.secondary_color().fade(0.62),
-            );
+            let data = builtin_pack_data(spec.id);
+            let (t_cnt, r_cnt) = data
+                .map(|d| (d.terms.len(), d.replacements.len()))
+                .unwrap_or((0, 0));
+            let mut on = settings.vocab.is_builtin_enabled(spec.id);
+            let inspecting = app.vocab_inspect_builtin == Some(spec.id);
+
+            subtle_surface_id(ui, ("builtin-pack", spec.id), vec2(11.0, 9.0), |ui| {
+                ui.spacing = 5.0;
+                ui.horizontal_centered(|ui| {
+                    ui.spacing = 6.0;
+                    ui.styled_text(
+                        spec.name,
+                        TextStyle::new(12.2).weight(Weight::Semibold),
+                        ui.surface.text_color(),
+                    );
+                    ui.spacer();
+                    if murmur_toggle(ui, &mut on) {
+                        settings.vocab.set_builtin_enabled(spec.id, on);
+                        dirty = true;
+                    }
+                });
+                ui.styled_text(
+                    spec.description,
+                    TextStyle::new(10.5),
+                    ui.surface.secondary_color().fade(0.64),
+                );
+                ui.horizontal_centered(|ui| {
+                    ui.styled_text(
+                        &format!("{t_cnt} terms · {r_cnt} rules"),
+                        TextStyle::new(10.6).weight(Weight::Medium),
+                        if on {
+                            accent_secondary(ui.ctx)
+                        } else {
+                            ui.surface.secondary_color().fade(0.58)
+                        },
+                    );
+                    ui.spacer();
+                    let insp_lbl = if inspecting { "Hide ▴" } else { "Browse ▾" };
+                    if murmur_button(ui, insp_lbl, MurmurBtn::Quiet).clicked() {
+                        app.vocab_inspect_builtin = if inspecting { None } else { Some(spec.id) };
+                        ui.ctx.request_relayout();
+                    }
+                });
+            });
         }
     });
 
-    // 2. Compact Bias & Filler Strip (fixed-width label prevents slider jitter while dragging!)
-    subtle_surface(ui, vec2(14.0, 10.0), |ui| {
+    // Optional built-in pack inspector drawer (browse/search terms & rules inside any built-in pack!)
+    if let Some(insp_id) = app.vocab_inspect_builtin
+        && let Some(spec) = BUILTIN_PACKS.iter().find(|s| s.id == insp_id)
+        && let Some(data) = builtin_pack_data(insp_id)
+    {
+        let q_insp = app.vocab_search.trim().to_ascii_lowercase();
+        subtle_surface_id(ui, "builtin-pack-inspector", vec2(14.0, 11.0), |ui| {
+            ui.spacing = 7.0;
+            ui.horizontal_centered(|ui| {
+                ui.styled_text(
+                    &format!("{} — Dictionary Preview", spec.name),
+                    TextStyle::new(12.8).weight(Weight::Semibold),
+                    ui.surface.text_color(),
+                );
+                ui.styled_text(
+                    &format!(
+                        "{} terms · {} spoken→written rules",
+                        data.terms.len(),
+                        data.replacements.len()
+                    ),
+                    TextStyle::new(11.0),
+                    ui.surface.secondary_color().fade(0.68),
+                );
+                ui.spacer();
+                if murmur_button(ui, "Close", MurmurBtn::Quiet).clicked() {
+                    app.vocab_inspect_builtin = None;
+                    ui.ctx.request_relayout();
+                }
+            });
+
+            let matched_terms: Vec<&str> = data
+                .terms
+                .iter()
+                .filter(|t| q_insp.is_empty() || t.to_ascii_lowercase().contains(&q_insp))
+                .map(|s| s.as_str())
+                .collect();
+            let sample_terms: String = matched_terms
+                .iter()
+                .take(42)
+                .copied()
+                .collect::<Vec<_>>()
+                .join("  ·  ");
+            let suffix = if matched_terms.len() > 42 {
+                format!("  (+{} more — use Filter below to search all)", matched_terms.len() - 42)
+            } else {
+                String::new()
+            };
+            ui.styled_text(
+                &format!("Terms: {sample_terms}{suffix}"),
+                TextStyle::new(11.0).wrap(ui.available_width().max(220.0)),
+                ui.surface.text_color().fade(0.84),
+            );
+
+            if !data.replacements.is_empty() {
+                let matched_rules: Vec<String> = data
+                    .replacements
+                    .iter()
+                    .filter(|r| {
+                        q_insp.is_empty()
+                            || r.spoken.to_ascii_lowercase().contains(&q_insp)
+                            || r.written.to_ascii_lowercase().contains(&q_insp)
+                    })
+                    .take(12)
+                    .map(|r| format!("{} → {}", r.spoken, r.written))
+                    .collect();
+                if !matched_rules.is_empty() {
+                    ui.styled_text(
+                        &format!("Sample rules: {}", matched_rules.join("  ·  ")),
+                        TextStyle::new(10.8).wrap(ui.available_width().max(220.0)),
+                        ui.surface.secondary_color().fade(0.74),
+                    );
+                }
+            }
+        });
+    }
+
+    // 2. Custom User Packs Quick-Toggle Strip
+    ui.horizontal_centered(|ui| {
+        micro_section_label(ui, "Your Custom Packs");
+        ui.spacer();
+        if murmur_button(ui, "+ New Vocab Pack", MurmurBtn::Quiet).clicked() {
+            app.vocab_tab = 2;
+            app.vocab_creating_pack = true;
+            ui.ctx.request_relayout();
+        }
+    });
+
+    if !settings.vocab.packs.is_empty() {
+        ui.horizontal(|ui| {
+            ui.spacing = 8.0;
+            for (i, pack) in settings.vocab.packs.iter_mut().enumerate() {
+                let meta = format!("{}w · {}r", pack.terms.len(), pack.replacements.len());
+                if glass_toggle_chip(ui, &format!("upack-{i}"), &pack.name, &meta, &mut pack.enabled)
+                {
+                    dirty = true;
+                }
+            }
+        });
+    }
+
+    // 3. Compact Bias, Phonetic Rescue & Filler Strip
+    subtle_surface_id(ui, "vocab-bias-bar", vec2(14.0, 10.0), |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing = 10.0;
             fixed_width_label(
                 ui,
-                &format!("Bias strength {:.1}", settings.vocab.context_bias_score),
-                116.0,
-                TextStyle::new(12.5).weight(Weight::Medium),
+                &format!("Bias {:.1}", settings.vocab.context_bias_score),
+                72.0,
+                TextStyle::new(12.2).weight(Weight::Medium),
                 ui.surface.text_color().fade(0.88),
             );
             let accent = ui.ctx.theme.accent;
+            let slider_w = if ui.available_width() < 680.0 { 108.0 } else { 136.0 };
             if murmur_slider(
                 ui,
                 &mut settings.vocab.context_bias_score,
                 0.5..=4.0,
-                160.0,
+                slider_w,
                 accent,
             ) {
                 slider_changed = true;
             }
             ui.spacer();
             ui.styled_text(
-                "Strip fillers (um, uh, erm)",
-                TextStyle::new(12.5),
+                "Phonetic rescue",
+                TextStyle::new(12.0),
+                ui.surface.secondary_color(),
+            );
+            if murmur_toggle(ui, &mut settings.vocab.phonetic_rescue) {
+                dirty = true;
+            }
+            ui.space(6.0);
+            ui.styled_text(
+                "Strip fillers",
+                TextStyle::new(12.0),
                 ui.surface.secondary_color(),
             );
             if murmur_toggle(ui, &mut settings.vocab.remove_fillers) {
@@ -105,27 +282,27 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
     ui.space(2.0);
     hairline(ui);
 
-    // 3. Unified Searchable Lexicon Bar: Replacements | Hotwords | Vocab Packs + Filter
+    // 4. Unified Searchable Lexicon Bar: Replacements | Hotwords | Custom Packs + Filter
     let rep_label = format!("Replacements ({})", settings.vocab.replacements.len());
     let hw_label = format!("Hotwords ({})", settings.vocab.custom_terms.len());
-    let pk_label = format!("Vocab Packs ({})", settings.vocab.packs.len());
+    let pk_label = format!("Custom Packs ({})", settings.vocab.packs.len());
 
     ui.horizontal_centered(|ui| {
         ui.spacing = 10.0;
         let tabs = [rep_label.as_str(), hw_label.as_str(), pk_label.as_str()];
-        murmur_segment(ui, &mut app.vocab_tab, &tabs, 412.0);
+        let seg_w = if ui.available_width() < 680.0 { 360.0 } else { 412.0 };
+        murmur_segment(ui, &mut app.vocab_tab, &tabs, seg_w);
         ui.spacer();
-        let fw = ui.available_width().clamp(150.0, 250.0);
+        let fw = ui.available_width().clamp(140.0, 250.0);
         ui.add(
             TextEdit::new(&mut app.vocab_search)
                 .search()
-                .hint("Filter...")
+                .hint("Filter terms & rules...")
                 .width(fw),
         );
     });
 
     let q = app.vocab_search.trim().to_ascii_lowercase();
-    let dark = ui.ctx.theme.dark;
 
     match app.vocab_tab {
         0 => {
@@ -200,7 +377,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
             // 2: Transparent Pack Inspector & Creator!
             // Show creator strip when creating OR when no packs exist yet.
             if app.vocab_creating_pack || settings.vocab.packs.is_empty() {
-                subtle_surface(ui, vec2(14.0, 12.0), |ui| {
+                subtle_surface_id(ui, "vocab-create-pack", vec2(14.0, 12.0), |ui| {
                     ui.spacing = 8.0;
                     ui.horizontal_centered(|ui| {
                         ui.styled_text(
@@ -213,6 +390,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                             && murmur_button(ui, "Close", MurmurBtn::Quiet).clicked()
                         {
                             app.vocab_creating_pack = false;
+                            ui.ctx.request_relayout();
                         }
                     });
 
@@ -312,7 +490,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                 });
 
                 if let Some(pack) = settings.vocab.packs.get_mut(app.selected_pack_idx) {
-                    subtle_surface(ui, vec2(14.0, 12.0), |ui| {
+                    subtle_surface_id(ui, ("vocab-edit-pack", app.selected_pack_idx), vec2(14.0, 12.0), |ui| {
                         ui.spacing = 10.0;
 
                         // Pack header + live status explanation

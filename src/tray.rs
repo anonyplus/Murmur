@@ -108,9 +108,10 @@ impl TrayController {
                     }
                 };
 
-                // Build TrayIcon WITHOUT the legacy default Win32 menu so right-click opens
-                // our theme-matched Liquid Glass popup menu instead!
+                // Build TrayIcon with a clean explicit ID so Windows 11 doesn't reuse a stale
+                // cached legacy icon, and open our theme-matched Liquid Glass menu on right-click!
                 let tray = match TrayIconBuilder::new()
+                    .with_id("murmur.studio.tray.v2")
                     .with_tooltip("Murmur — Local Liquid Glass Dictation")
                     .with_icon(img_idle.clone())
                     .build()
@@ -492,12 +493,12 @@ fn render_menu_chrome_bgra(
         0.95,
     );
 
-    // Row 1: Recording dot (red when recording, amber when transcribing, soft sky when idle)
+    // Row 1: Recording dot (crimson when recording, cool cyan when transcribing, neutral when idle)
     let (rx1, ry1_0, _, ry1_1) = menu_row_rect(1);
     let cy1 = (ry1_0 + ry1_1) as f32 * 0.5;
     let rec_col = match state.status {
         TrayStatus::Recording => (1.00, 0.35, 0.37),
-        TrayStatus::Transcribing => (0.96, 0.62, 0.04),
+        TrayStatus::Transcribing => (0.32, 0.84, 0.96),
         TrayStatus::Idle => {
             if dark {
                 (0.62, 0.70, 0.80)
@@ -1363,20 +1364,15 @@ pub fn force_show_main_window(_hwnd: isize) {}
 
 #[inline]
 fn icon_spectrum(t: f32) -> (f32, f32, f32) {
-    let h = t.rem_euclid(1.0) * 6.0;
-    let x = 1.0 - (h % 2.0 - 1.0).abs();
-    match h as u32 {
-        0 => (1.0, x, 0.25),
-        1 => (x, 1.0, 0.45),
-        2 => (0.20, 1.0, 0.72 + 0.28 * x),
-        3 => (0.22, 0.55 + 0.45 * x, 1.0),
-        4 => (0.55 + 0.45 * x, 0.30, 1.0),
-        _ => (1.0, 0.26, 0.48 + 0.52 * x),
-    }
+    let a = std::f32::consts::TAU * t;
+    let r = (0.54 + 0.46 * a.cos()).clamp(0.0, 1.0);
+    let g = (0.54 + 0.46 * (a - 2.094_395_2).cos()).clamp(0.0, 1.0);
+    let b = (0.54 + 0.46 * (a - 4.188_790_3).cos()).clamp(0.0, 1.0);
+    (r, g, b)
 }
 
 /// Generate Murmur's signature **Liquid Glass Rainbow Capsule Wave** emblem (4×4 MSAA SDF,
-/// matching `build.rs` PE icon pixel-for-pixel in Idle, with live status cues in tray!).
+/// matching `build.rs` PE icon pixel-for-pixel in Idle, with zero muddy orange tint or halo!).
 pub fn render_orb_rgba(size: u32, status: TrayStatus) -> Vec<u8> {
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let half = size as f32 * 0.5;
@@ -1403,13 +1399,13 @@ pub fn render_orb_rgba(size: u32, status: TrayStatus) -> Vec<u8> {
                     let fx = x as f32 + (sx as f32 + 0.5) / SUB as f32;
                     let dx = (fx - half) / scale;
 
-                    // Optional glowing live red dot at top-right when actively recording
+                    // Optional glowing live crimson dot at top-right when actively recording
                     if status == TrayStatus::Recording {
                         let dot_d = (dx - 0.74).hypot(dy + 0.62);
                         if dot_d < 0.22 {
                             acc_r += 1.0;
-                            acc_g += 0.28;
-                            acc_b += 0.30;
+                            acc_g += 0.24;
+                            acc_b += 0.34;
                             acc_a += 1.0;
                             continue;
                         }
@@ -1419,22 +1415,17 @@ pub fn render_orb_rgba(size: u32, status: TrayStatus) -> Vec<u8> {
                     let qy = dy.abs();
                     let d = qx.hypot(qy) - r_cap;
 
+                    // Crisp clean cutout outside capsule (zero muddy gray fringe on 16/32 px tray icons!)
                     if d > 0.0 {
-                        let sh_d =
-                            (dx.abs() - straight_x).max(0.0).hypot((dy - 0.06).abs()) - r_cap;
-                        if sh_d > 0.0 && sh_d < 0.16 {
-                            let sa = (1.0 - sh_d / 0.16).powf(2.2) * 0.34;
-                            acc_a += sa;
-                        }
                         continue;
                     }
 
                     let top_grad = ((-dy / hh + 1.0) * 0.5).clamp(0.0, 1.0);
                     let dome =
                         (1.0 - (dx * dx * 0.48 + (dy + 0.12) * (dy + 0.12) * 1.1)).max(0.0);
-                    let mut cr = 0.052 + 0.062 * top_grad + 0.032 * dome;
-                    let mut cg = 0.060 + 0.072 * top_grad + 0.038 * dome;
-                    let mut cb = 0.095 + 0.095 * top_grad + 0.055 * dome;
+                    let mut cr = 0.048 + 0.056 * top_grad + 0.028 * dome;
+                    let mut cg = 0.056 + 0.066 * top_grad + 0.036 * dome;
+                    let mut cb = 0.092 + 0.094 * top_grad + 0.058 * dome;
 
                     let top_shadow = ((-d) / 0.18).clamp(0.0, 1.0);
                     let top_tint = (1.0 - top_shadow) * ((-dy / hh).max(0.0));
@@ -1452,24 +1443,24 @@ pub fn render_orb_rgba(size: u32, status: TrayStatus) -> Vec<u8> {
                     let d3 = (dy - y3).abs();
 
                     let (r1, g1, b1) = match status {
-                        TrayStatus::Idle => icon_spectrum(0.46 + dx * 0.28),
-                        TrayStatus::Recording => (1.0, 0.34, 0.38),
-                        TrayStatus::Transcribing => (0.24, 0.90, 0.82),
+                        TrayStatus::Idle => icon_spectrum(0.48 + dx * 0.26),
+                        TrayStatus::Recording => (1.0, 0.26, 0.44),
+                        TrayStatus::Transcribing => (0.24, 0.90, 0.88),
                     };
                     let (r2, g2, b2) = match status {
-                        TrayStatus::Idle => icon_spectrum(0.76 + dx * 0.26),
-                        TrayStatus::Recording => (1.0, 0.62, 0.30),
-                        TrayStatus::Transcribing => (0.36, 0.72, 1.0),
+                        TrayStatus::Idle => icon_spectrum(0.74 + dx * 0.24),
+                        TrayStatus::Recording => (0.94, 0.36, 0.92),
+                        TrayStatus::Transcribing => (0.46, 0.64, 1.0),
                     };
 
                     let glow1 = (-(d1 * d1) / 0.032).exp() * 0.56 * env;
                     let core1 = (-(d1 * d1) / 0.0042).exp() * 0.92 * env;
                     let glow2 = (-(d2 * d2) / 0.032).exp() * 0.54 * env;
                     let core2 = (-(d2 * d2) / 0.0042).exp() * 0.88 * env;
-                    let core3 = (-(d3 * d3) / 0.0034).exp() * 0.72 * env;
+                    let core3 = (-(d3 * d3) / 0.0034).exp() * 0.74 * env;
 
-                    cr += r1 * (glow1 + core1) + r2 * (glow2 + core2) + core3 * 0.95;
-                    cg += g1 * (glow1 + core1) + g2 * (glow2 + core2) + core3 * 0.97;
+                    cr += r1 * (glow1 + core1) + r2 * (glow2 + core2) + core3 * 0.96;
+                    cg += g1 * (glow1 + core1) + g2 * (glow2 + core2) + core3 * 0.98;
                     cb += b1 * (glow1 + core1) + b2 * (glow2 + core2) + core3 * 1.00;
 
                     let cross = (core1 * core2 * 2.2).min(0.65);
@@ -1481,22 +1472,22 @@ pub fn render_orb_rgba(size: u32, status: TrayStatus) -> Vec<u8> {
                     let rim = (1.0 - (edge_in / 0.14).clamp(0.0, 1.0)).powf(2.2);
                     let angle = dy.atan2(dx) / std::f32::consts::TAU;
                     let (rr, rg, rb) = match status {
-                        TrayStatus::Idle => icon_spectrum(angle + 0.15),
-                        TrayStatus::Recording => (1.0, 0.38, 0.42),
-                        TrayStatus::Transcribing => (0.30, 0.88, 0.86),
+                        TrayStatus::Idle => icon_spectrum(angle + 0.55),
+                        TrayStatus::Recording => (1.0, 0.32, 0.52),
+                        TrayStatus::Transcribing => (0.30, 0.88, 0.96),
                     };
                     let top_arc = ((-dy / hh - 0.12).max(0.0) * 1.35).min(1.0);
-                    let rim_prism = rim * 0.50;
-                    let rim_spec = rim * (0.20 + 0.62 * top_arc);
+                    let rim_prism = rim * 0.48;
+                    let rim_spec = rim * (0.18 + 0.58 * top_arc);
                     cr += rr * rim_prism + rim_spec;
                     cg += rg * rim_prism + rim_spec;
                     cb += rb * rim_prism + rim_spec;
 
                     // Crisp 1 px smoked outer bevel so the capsule pops sharply on light taskbars too
-                    let outer_bevel = (1.0 - (edge_in / 0.032).clamp(0.0, 1.0)).powf(1.8);
-                    cr *= 1.0 - 0.38 * outer_bevel;
-                    cg *= 1.0 - 0.36 * outer_bevel;
-                    cb *= 1.0 - 0.32 * outer_bevel;
+                    let outer_bevel = (1.0 - (edge_in / 0.036).clamp(0.0, 1.0)).powf(1.8);
+                    cr *= 1.0 - 0.36 * outer_bevel;
+                    cg *= 1.0 - 0.34 * outer_bevel;
+                    cb *= 1.0 - 0.30 * outer_bevel;
 
                     let hl_y = dy + hh * 0.64;
                     let hl_env = (1.0 - (dx / 0.66).powi(2)).max(0.0);
@@ -1514,7 +1505,7 @@ pub fn render_orb_rgba(size: u32, status: TrayStatus) -> Vec<u8> {
 
             let a = (acc_a * INV_N).clamp(0.0, 1.0);
             let idx = ((y * size + x) * 4) as usize;
-            if a > 0.002 {
+            if a > 0.04 {
                 let inv_a = 1.0 / (acc_a * INV_N);
                 rgba[idx] = ((acc_r * INV_N * inv_a).clamp(0.0, 1.0) * 255.0) as u8;
                 rgba[idx + 1] = ((acc_g * INV_N * inv_a).clamp(0.0, 1.0) * 255.0) as u8;

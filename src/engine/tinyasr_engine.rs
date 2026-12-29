@@ -77,7 +77,7 @@ impl LoadedTinyAsr {
         let mut tr = Transcription::new(&self.models, lang, tinyasr::DEFAULT_BEAM)
             .map_err(|e| anyhow::anyhow!("TinyASR session failed: {e}"))?;
 
-        let phrases = vocab.active_phrases();
+        let phrases = vocab.decoder_priority_phrases(64);
         if !phrases.is_empty() {
             let refs: Vec<&str> = phrases.iter().map(|s| s.as_str()).collect();
             tr.set_context_phrases(&refs, vocab.context_bias_score.clamp(0.5, 4.0));
@@ -117,7 +117,7 @@ impl LoadedTinyAsr {
         let mut session = Session::new(&self.models, lang, opts)
             .map_err(|e| anyhow::anyhow!("TinyASR live session failed: {e}"))?;
 
-        let phrases = vocab.active_phrases();
+        let phrases = vocab.decoder_priority_phrases(64);
         if !phrases.is_empty() {
             let refs: Vec<&str> = phrases.iter().map(|s| s.as_str()).collect();
             session.set_context_phrases(&refs, vocab.context_bias_score.clamp(0.5, 4.0));

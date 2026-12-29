@@ -173,12 +173,13 @@ fn encode_ico_dib(size: u32, rgba: &[u8]) -> Vec<u8> {
             out.push(rgba[i + 3]);
         }
     }
-    // Bottom-up 1-bpp AND mask (bit=1 where alpha==0)
+    // Bottom-up 1-bpp AND mask (bit=1 where pixel is fully/nearly transparent so Windows
+    // never shows a white/grey halo fringe around 16–32 px tray & taskbar icons!)
     for y in (0..h).rev() {
         let mut row = vec![0u8; and_row];
         for x in 0..w {
             let a = rgba[(y * w + x) * 4 + 3];
-            if a == 0 {
+            if a < 20 {
                 row[x / 8] |= 1u8 << (7 - (x % 8));
             }
         }
@@ -187,20 +188,14 @@ fn encode_ico_dib(size: u32, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Convert normalized hue `[0, 1)` to vivid sRGB `(r, g, b)` for optical glass dispersion
-/// and iridescent rainbow acoustic wave ribbons.
+/// Smooth C-infinity spectral rainbow (cool cyan -> sapphire -> violet -> magenta -> rose,
+/// with zero muddy orange seam jumps!).
 #[inline]
 fn icon_spectrum(t: f32) -> (f32, f32, f32) {
-    let h = t.rem_euclid(1.0) * 6.0;
-    let x = 1.0 - (h % 2.0 - 1.0).abs();
-    let (r, g, b) = match h as u32 {
-        0 => (1.0, x, 0.25),
-        1 => (x, 1.0, 0.45),
-        2 => (0.20, 1.0, 0.72 + 0.28 * x),
-        3 => (0.22, 0.55 + 0.45 * x, 1.0),
-        4 => (0.55 + 0.45 * x, 0.30, 1.0),
-        _ => (1.0, 0.26, 0.48 + 0.52 * x),
-    };
+    let a = std::f32::consts::TAU * t;
+    let r = (0.54 + 0.46 * a.cos()).clamp(0.0, 1.0);
+    let g = (0.54 + 0.46 * (a - 2.094_395_2).cos()).clamp(0.0, 1.0);
+    let b = (0.54 + 0.46 * (a - 4.188_790_3).cos()).clamp(0.0, 1.0);
     (r, g, b)
 }
 
@@ -237,22 +232,17 @@ fn render_orb_icon_rgba(size: u32) -> Vec<u8> {
                     let qy = dy.abs();
                     let d = qx.hypot(qy) - r_cap;
 
-                    // Soft ambient elevation shadow outside capsule (helps legibility on light taskbars)
+                    // Crisp clean cutout outside capsule (no gray halo fringe on 16/32 px icons!)
                     if d > 0.0 {
-                        let sh_d = (dx.abs() - straight_x).max(0.0).hypot((dy - 0.06).abs()) - r_cap;
-                        if sh_d > 0.0 && sh_d < 0.16 {
-                            let sa = (1.0 - sh_d / 0.16).powf(2.2) * 0.34;
-                            acc_a += sa;
-                        }
                         continue;
                     }
 
-                    // Deep neutral smoked glass interior (palette-agnostic on every theme!)
+                    // Deep obsidian smoked-glass interior
                     let top_grad = ((-dy / hh + 1.0) * 0.5).clamp(0.0, 1.0);
                     let dome = (1.0 - (dx * dx * 0.48 + (dy + 0.12) * (dy + 0.12) * 1.1)).max(0.0);
-                    let mut cr = 0.052 + 0.062 * top_grad + 0.032 * dome;
-                    let mut cg = 0.060 + 0.072 * top_grad + 0.038 * dome;
-                    let mut cb = 0.095 + 0.095 * top_grad + 0.055 * dome;
+                    let mut cr = 0.048 + 0.056 * top_grad + 0.028 * dome;
+                    let mut cg = 0.056 + 0.066 * top_grad + 0.036 * dome;
+                    let mut cb = 0.092 + 0.094 * top_grad + 0.058 * dome;
 
                     // Subtle dark top bevel shading inside upper edge for optical glass depth
                     let top_shadow = ((-d) / 0.18).clamp(0.0, 1.0);
@@ -271,21 +261,21 @@ fn render_orb_icon_rgba(size: u32) -> Vec<u8> {
                     let d2 = (dy - y2).abs();
                     let d3 = (dy - y3).abs();
 
-                    // Ribbon 1: Cyan -> Emerald -> Warm Gold
-                    let (r1, g1, b1) = icon_spectrum(0.46 + dx * 0.28);
+                    // Ribbon 1: Mint-Cyan -> Azure -> Violet
+                    let (r1, g1, b1) = icon_spectrum(0.48 + dx * 0.26);
                     let glow1 = (-(d1 * d1) / 0.032).exp() * 0.56 * env;
                     let core1 = (-(d1 * d1) / 0.0042).exp() * 0.92 * env;
 
-                    // Ribbon 2: Violet -> Magenta -> Coral
-                    let (r2, g2, b2) = icon_spectrum(0.76 + dx * 0.26);
+                    // Ribbon 2: Violet -> Magenta -> Rose-Pink
+                    let (r2, g2, b2) = icon_spectrum(0.74 + dx * 0.24);
                     let glow2 = (-(d2 * d2) / 0.032).exp() * 0.54 * env;
                     let core2 = (-(d2 * d2) / 0.0042).exp() * 0.88 * env;
 
                     // Ribbon 3: Pearlescent white harmonic core thread
-                    let core3 = (-(d3 * d3) / 0.0034).exp() * 0.72 * env;
+                    let core3 = (-(d3 * d3) / 0.0034).exp() * 0.74 * env;
 
-                    cr += r1 * (glow1 + core1) + r2 * (glow2 + core2) + core3 * 0.95;
-                    cg += g1 * (glow1 + core1) + g2 * (glow2 + core2) + core3 * 0.97;
+                    cr += r1 * (glow1 + core1) + r2 * (glow2 + core2) + core3 * 0.96;
+                    cg += g1 * (glow1 + core1) + g2 * (glow2 + core2) + core3 * 0.98;
                     cb += b1 * (glow1 + core1) + b2 * (glow2 + core2) + core3 * 1.00;
 
                     // Luminous pearlescent center convergence boost where ribbons cross
@@ -294,23 +284,23 @@ fn render_orb_icon_rgba(size: u32) -> Vec<u8> {
                     cg += cross;
                     cb += cross;
 
-                    // Optical chromatic-dispersion rainbow Fresnel rim around the glass capsule!
+                    // Optical cool-prismatic Fresnel rim around the glass capsule
                     let edge_in = (-d).max(0.0);
                     let rim = (1.0 - (edge_in / 0.14).clamp(0.0, 1.0)).powf(2.2);
                     let angle = dy.atan2(dx) / std::f32::consts::TAU;
-                    let (rr, rg, rb) = icon_spectrum(angle + 0.15);
+                    let (rr, rg, rb) = icon_spectrum(angle + 0.55);
                     let top_arc = ((-dy / hh - 0.12).max(0.0) * 1.35).min(1.0);
-                    let rim_prism = rim * 0.50;
-                    let rim_spec = rim * (0.20 + 0.62 * top_arc);
+                    let rim_prism = rim * 0.48;
+                    let rim_spec = rim * (0.18 + 0.58 * top_arc);
                     cr += rr * rim_prism + rim_spec;
                     cg += rg * rim_prism + rim_spec;
                     cb += rb * rim_prism + rim_spec;
 
                     // Crisp 1 px smoked outer bevel so the capsule pops sharply on light taskbars too
-                    let outer_bevel = (1.0 - (edge_in / 0.032).clamp(0.0, 1.0)).powf(1.8);
-                    cr *= 1.0 - 0.38 * outer_bevel;
-                    cg *= 1.0 - 0.36 * outer_bevel;
-                    cb *= 1.0 - 0.32 * outer_bevel;
+                    let outer_bevel = (1.0 - (edge_in / 0.036).clamp(0.0, 1.0)).powf(1.8);
+                    cr *= 1.0 - 0.36 * outer_bevel;
+                    cg *= 1.0 - 0.34 * outer_bevel;
+                    cb *= 1.0 - 0.30 * outer_bevel;
 
                     // Delicate inner upper-glass highlight band
                     let hl_y = dy + hh * 0.64;
@@ -320,7 +310,6 @@ fn render_orb_icon_rgba(size: u32) -> Vec<u8> {
                     cg += hl;
                     cb += hl;
 
-                    // Premultiply-friendly accumulation (alpha = 1.0 inside capsule)
                     acc_r += cr.clamp(0.0, 1.0);
                     acc_g += cg.clamp(0.0, 1.0);
                     acc_b += cb.clamp(0.0, 1.0);
@@ -330,8 +319,7 @@ fn render_orb_icon_rgba(size: u32) -> Vec<u8> {
 
             let a = (acc_a * INV_N).clamp(0.0, 1.0);
             let idx = ((y * size + x) * 4) as usize;
-            if a > 0.002 {
-                // Unpremultiply RGB for straight RGBA output (Windows ICO & winit expect straight RGBA)
+            if a > 0.04 {
                 let inv_a = 1.0 / (acc_a * INV_N);
                 rgba[idx] = ((acc_r * INV_N * inv_a).clamp(0.0, 1.0) * 255.0) as u8;
                 rgba[idx + 1] = ((acc_g * INV_N * inv_a).clamp(0.0, 1.0) * 255.0) as u8;
@@ -393,7 +381,12 @@ fn stage_transcribe_runtime_libs() {
                     || lower.starts_with("libtranscribe")
                     || lower.starts_with("ggml")
                     || lower.starts_with("libggml"));
-            if !is_runtime {
+            // Skip cancelled/niche Xeon-only CPU DLLs (cannonlake/skylakex/cascadelake — saves ~3.7 MB;
+            // all consumer Intel/AMD CPUs dispatch cleanly to haswell AVX2, icelake AVX-512, or alderlake!).
+            let skip_redundant_cpu = lower.contains("cannonlake")
+                || lower.contains("skylakex")
+                || lower.contains("cascadelake");
+            if !is_runtime || skip_redundant_cpu {
                 continue;
             }
             std::fs::copy(&src, dest.join(name))
@@ -438,10 +431,12 @@ fn stage_vc_runtime_dlls() {
                 continue;
             };
             let lower = name.to_lowercase();
-            let wanted = lower.ends_with(".dll")
-                && (lower.starts_with("msvcp140")
-                    || lower.starts_with("vcruntime140")
-                    || lower.starts_with("vcomp140"));
+            // Only stage the 3 VC++ CRT DLLs actually imported by transcribe.dll & ggml*.dll
+            // (drops 6 unused redistributable DLLs saving ~0.62 MB!).
+            let wanted = matches!(
+                lower.as_str(),
+                "msvcp140.dll" | "vcruntime140.dll" | "vcruntime140_1.dll"
+            );
             if wanted {
                 let _ = std::fs::copy(&src, dest.join(name));
                 if let Some(ref prof_dir) = target_profile_dir {

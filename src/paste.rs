@@ -1,14 +1,14 @@
-//! Serialized, fail-safe clipboard & text injection engine.
+//! Serialized, fail-safe clipboard & pure-Win32 text injection engine (zero `enigo` dependency!).
 //!
 //! Preserves existing clipboard **text OR screenshots/images**, waits for held
 //! hotkey modifiers (`Ctrl`/`Alt`/`Shift`/`Win`) to release so `Ctrl+V` never
-//! collides with the activation shortcut, and always restores the user's prior
-//! clipboard — even on paste errors.
+//! collides with the activation shortcut, stamps `MURMUR_EXTRA_INFO` onto every
+//! synthetic `SendInput` event, and always restores the user's prior clipboard.
 
+use crate::live_typer::MURMUR_EXTRA_INFO;
 use crate::settings::PasteMethod;
 use anyhow::{Result, anyhow};
 use arboard::{Clipboard, ImageData};
-use enigo::{Direction, Enigo, Key, Keyboard, Settings as EnigoSettings};
 use parking_lot::Mutex;
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
@@ -56,12 +56,7 @@ pub fn deliver_text(
         }
         PasteMethod::DirectType => {
             wait_for_modifiers_release(Duration::from_millis(450));
-            let mut enigo =
-                Enigo::new(&EnigoSettings::default()).map_err(|e| anyhow!("Enigo init: {e}"))?;
-            enigo
-                .text(trimmed)
-                .map_err(|e| anyhow!("Direct typing failed: {e}"))?;
-            Ok(())
+            send_unicode_text(trimmed)
         }
         PasteMethod::CtrlV | PasteMethod::CtrlShiftV => {
             let mut cb = Clipboard::new().map_err(|e| anyhow!("Clipboard open failed: {e}"))?;
@@ -92,7 +87,7 @@ pub fn deliver_text(
             wait_for_modifiers_release(Duration::from_millis(450));
             std::thread::sleep(Duration::from_millis(25));
 
-            // 4. Send synthetic paste keystroke.
+            // 4. Send synthetic paste keystroke via pure Win32 SendInput.
             let paste_res = send_paste_chord(method == PasteMethod::CtrlShiftV);
 
             // 5. Restore original clipboard (even if paste keystroke failed!).
@@ -124,24 +119,146 @@ pub fn deliver_text(
     }
 }
 
+#[cfg(windows)]
 fn send_paste_chord(with_shift: bool) -> Result<()> {
-    let mut enigo =
-        Enigo::new(&EnigoSettings::default()).map_err(|e| anyhow!("Enigo init failed: {e}"))?;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_CONTROL,
+        VK_SHIFT,
+    };
 
-    enigo
-        .key(Key::Control, Direction::Press)
-        .map_err(|e| anyhow!("Ctrl press failed: {e}"))?;
-    if with_shift {
-        let _ = enigo.key(Key::Shift, Direction::Press);
-    }
-    let v_res = enigo.key(Key::Unicode('v'), Direction::Click);
-    if with_shift {
-        let _ = enigo.key(Key::Shift, Direction::Release);
-    }
-    let _ = enigo.key(Key::Control, Direction::Release);
+    let vk_event = |vk: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: MURMUR_EXTRA_INFO,
+            },
+        },
+    };
 
-    v_res.map_err(|e| anyhow!("Paste keystroke failed: {e}"))?;
+    let mut inputs = Vec::with_capacity(6);
+    inputs.push(vk_event(VK_CONTROL, false));
+    if with_shift {
+        inputs.push(vk_event(VK_SHIFT, false));
+    }
+    inputs.push(vk_event(b'V' as u16, false));
+    inputs.push(vk_event(b'V' as u16, true));
+    if with_shift {
+        inputs.push(vk_event(VK_SHIFT, true));
+    }
+    inputs.push(vk_event(VK_CONTROL, true));
+
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        )
+    };
+    if sent as usize != inputs.len() {
+        return Err(anyhow!("SendInput paste chord blocked (sent {sent}/{})", inputs.len()));
+    }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn send_paste_chord(_with_shift: bool) -> Result<()> {
+    Err(anyhow!("Synthetic paste chord not implemented on this platform"))
+}
+
+#[cfg(windows)]
+fn send_unicode_text(text: &str) -> Result<()> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput,
+        VK_RETURN,
+    };
+
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    if utf16.is_empty() {
+        return Ok(());
+    }
+    let mut inputs = Vec::with_capacity(utf16.len() * 2);
+    for &unit in &utf16 {
+        if unit == b'\r' as u16 {
+            continue;
+        }
+        if unit == b'\n' as u16 {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_RETURN,
+                        wScan: 0,
+                        dwFlags: 0,
+                        time: 0,
+                        dwExtraInfo: MURMUR_EXTRA_INFO,
+                    },
+                },
+            });
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_RETURN,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: MURMUR_EXTRA_INFO,
+                    },
+                },
+            });
+            continue;
+        }
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    time: 0,
+                    dwExtraInfo: MURMUR_EXTRA_INFO,
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: MURMUR_EXTRA_INFO,
+                },
+            },
+        });
+    }
+
+    for chunk in inputs.chunks(64) {
+        let sent = unsafe {
+            SendInput(
+                chunk.len() as u32,
+                chunk.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+        if sent as usize != chunk.len() {
+            return Err(anyhow!("Direct Unicode typing blocked"));
+        }
+        if inputs.len() > 64 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn send_unicode_text(_text: &str) -> Result<()> {
+    Err(anyhow!("Direct Unicode typing not implemented on this platform"))
 }
 
 /// Wait up to `max_wait` for physical modifier keys (`Ctrl`, `Alt`, `Shift`, `Win`)

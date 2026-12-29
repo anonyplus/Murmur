@@ -178,9 +178,9 @@ impl LoadedGguf {
             transcript_style,
             ..Default::default()
         };
-        let phrases = vocab.active_phrases();
+        let phrases = vocab.decoder_priority_phrases(64);
         if !phrases.is_empty() {
-            ro.vocabulary = phrases.into_iter().take(64).collect();
+            ro.vocabulary = phrases;
         }
         ro
     }
