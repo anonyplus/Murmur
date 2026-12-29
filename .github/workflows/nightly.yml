@@ -1,0 +1,168 @@
+name: Nightly Build (Rolling Prerelease)
+
+on:
+  schedule:
+    # Daily at 03:00 UTC (skips cleanly if no new commits since the last nightly build)
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: murmur-nightly
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  nightly-windows-x64:
+    name: Build Windows x64 Nightly
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whether main has new commits since last nightly
+        id: check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $sha = (git rev-parse --short=7 HEAD).Trim()
+          $date = (Get-Date -Format "yyyy-MM-dd")
+          $pkgVer = (Select-String -Path .\Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          Write-Output "sha=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Output "date=$date" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Output "version=$pkgVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          $shouldBuild = "true"
+          if ("${{ github.event_name }}" -eq "schedule") {
+            $body = gh release view nightly --json body --jq ".body" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $body -match "commit:\s*$sha\b") {
+              Write-Host "Nightly already up to date at commit $sha — skipping scheduled rebuild."
+              $shouldBuild = "false"
+            }
+          }
+          Write-Output "should_build=$shouldBuild" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Set up Visual Studio MSVC x64 developer environment
+        if: steps.check.outputs.should_build == 'true'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Ninja is on PATH
+        if: steps.check.outputs.should_build == 'true'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vs = (& $vswhere -latest -products * -property installationPath).Trim()
+            $ninjaDir = Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+            if (Test-Path $ninjaDir) {
+              Add-Content -Path $env:GITHUB_PATH -Value $ninjaDir
+            }
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "CMAKE_GENERATOR=Ninja"
+
+      - name: Install Rust stable toolchain
+        if: steps.check.outputs.should_build == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        if: steps.check.outputs.should_build == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Nightly Portable bundle and ZIP
+        if: steps.check.outputs.should_build == 'true'
+        shell: pwsh
+        env:
+          MURMUR_BUILD_CHANNEL: nightly
+          MURMUR_BUILD_SHA: ${{ steps.check.outputs.sha }}
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\build-portable.ps1 `
+            -OutDir ".\dist\Murmur-Portable" `
+            -ZipPath ".\dist\Murmur-nightly-windows-x64-portable.zip"
+
+      - name: Build Nightly Inno Setup Windows installer (.exe)
+        if: steps.check.outputs.should_build == 'true'
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.check.outputs.version }}"
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            foreach ($p in @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $p) { $iscc = $p; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=$ver" "/DBundleDir=..\dist\Murmur-Portable" "/DOutputName=Murmur-nightly-windows-x64-setup" "installer\Murmur.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Generate Nightly SHA256SUMS.txt
+        if: steps.check.outputs.should_build == 'true'
+        shell: pwsh
+        run: |
+          $zip = ".\dist\Murmur-nightly-windows-x64-portable.zip"
+          $exe = ".\dist\Murmur-nightly-windows-x64-setup.exe"
+          $zipSha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToUpperInvariant()
+          $exeSha = (Get-FileHash $exe -Algorithm SHA256).Hash.ToUpperInvariant()
+          $sums = @(
+            "$exeSha  Murmur-nightly-windows-x64-setup.exe",
+            "$zipSha  Murmur-nightly-windows-x64-portable.zip"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText((Resolve-Path ".\dist").Path + "\SHA256SUMS.txt", $sums + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Publish rolling Nightly Prerelease
+        if: steps.check.outputs.should_build == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $sha = "${{ steps.check.outputs.sha }}"
+          $date = "${{ steps.check.outputs.date }}"
+          $recent = (git log --oneline -n 10) -join "`n- "
+          $notes = @(
+            "## Murmur Nightly ($date)",
+            "",
+            "Automated rolling prerelease built from `main`.",
+            "",
+            "commit: $sha",
+            "",
+            "> Switch **Settings -> Release channel -> Nightly** inside Murmur to receive nightly builds with automatic SHA-256 verification.",
+            "",
+            "### Recent Commits",
+            "- $recent"
+          ) -join "`n"
+          $notesFile = ".\dist\nightly-notes.md"
+          [System.IO.File]::WriteAllText($notesFile, $notes, (New-Object System.Text.UTF8Encoding($false)))
+
+          # Move rolling `nightly` tag to current HEAD cleanly
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f nightly HEAD
+          git push -f origin nightly
+
+          $assets = @(
+            ".\dist\Murmur-nightly-windows-x64-setup.exe",
+            ".\dist\Murmur-nightly-windows-x64-portable.zip",
+            ".\dist\SHA256SUMS.txt"
+          )
+          gh release view nightly 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit nightly --title "Murmur Nightly (commit: $sha)" --notes-file $notesFile --prerelease
+            gh release upload nightly @assets --clobber
+          } else {
+            gh release create nightly @assets --title "Murmur Nightly (commit: $sha)" --notes-file $notesFile --prerelease
+          }

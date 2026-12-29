@@ -47,6 +47,8 @@ flowchart LR
 | `src/paste.rs` | Clipboard copy (`arboard`) + clipboard-restore paste (`enigo` `Ctrl+V` / direct typing). | `arboard` + `wl-copy`/`xclip` fallback + `enigo`/`wtype`. | `arboard` + `Cmd+V` (`enigo`). |
 | `src/overlay.rs` & `src/pill_capture.rs` | Borderless topmost `WS_EX_NOACTIVATE` layered Win32 window + DXGI Desktop Duplication (`IDXGIOutputDuplication`) for real-time desktop refraction behind the pill, 120 Hz `CreateWaitableTimerExW` pacing, and `WDA_EXCLUDEFROMCAPTURE` screenshot bypass. | Wayland `zwlr_layer_shell_v1` (`smithay-client-toolkit` / `gtk4-layer-shell`) or X11 override-redirect `ARGB32` window with optional compositor blur (`_KDE_NET_WM_BLUR_BEHIND_REGION` / translucent fallback without screen-capture permissions). | `NSPanel` (`nonactivatingPanel`, `floating` level) + `NSVisualEffectView` / Metal shader. |
 | `src/tray.rs` | Dedicated Win32 message thread + `tray-icon` + custom layered Liquid Glass popup menu synced to Dark/Light theme. | `ksni` (StatusNotifierItem / AppIndicator) or `tray-icon` on GTK/AppIndicator. | `tray-icon` (`NSStatusItem` + `NSMenu`). |
+| `src/startup.rs` | Pure Win32 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` toggle (`"<exe>" --tray`, zero admin required). | Write/remove `~/.config/autostart/murmur.desktop` (XDG Autostart). | Write/remove `~/Library/LaunchAgents/io.github.anonyplus.murmur.plist`. |
+| `src/updater.rs` | GitHub Releases API (`Stable` / `Nightly`), `SHA256SUMS.txt` verification, Inno Setup silent upgrade / `Data/`-preserving Portable ZIP swap. | Verify `.tar.gz`/AppImage against `SHA256SUMS.txt` and atomic-replace binary. | Sparkle or `.dmg`/`.app` bundle swap. |
 
 ---
 

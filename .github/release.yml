@@ -1,0 +1,30 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+  categories:
+    - title: Features
+      labels:
+        - enhancement
+        - updater
+    - title: Bug Fixes
+      labels:
+        - bug
+    - title: Linux & macOS Platform Support
+      labels:
+        - platform:linux
+        - platform:macos
+    - title: Speech Models & Vocabulary
+      labels:
+        - models
+    - title: Performance & Liquid Glass UI
+      labels:
+        - performance
+        - ui
+    - title: Packaging & Dependencies
+      labels:
+        - packaging
+        - dependencies
+    - title: Other Changes
+      labels:
+        - "*"

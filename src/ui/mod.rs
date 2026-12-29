@@ -759,6 +759,16 @@ impl MurmurApp {
         let tray_slot: Arc<Mutex<Option<TrayController>>> = Arc::new(Mutex::new(None));
 
         {
+            let hq = Arc::clone(&host_queue);
+            let wk = Arc::clone(&waker_slot);
+            core.set_exit_callback(Arc::new(move || {
+                hq.lock().push_back(HostRequest::Quit);
+                if let Some(ref w) = *wk.lock() {
+                    w.wake();
+                }
+            }));
+        }
+        {
             let tr_slot = Arc::clone(&tray_slot);
             core.set_tray_callback(Arc::new(move |status, tip| {
                 if let Some(ref t) = *tr_slot.lock() {

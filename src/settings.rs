@@ -134,6 +134,51 @@ impl RetentionPolicy {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateChannel {
+    Stable,
+    Nightly,
+}
+
+impl UpdateChannel {
+    pub fn index(self) -> usize {
+        match self {
+            Self::Stable => 0,
+            Self::Nightly => 1,
+        }
+    }
+    pub fn from_index(i: usize) -> Self {
+        if i == 1 { Self::Nightly } else { Self::Stable }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutoUpdateMode {
+    /// Manual update checks only (zero background network checks).
+    Off,
+    /// Quietly check GitHub Releases on launch and show an in-app install button.
+    Notify,
+    /// Quietly check, verify SHA-256, and apply updates automatically when idle.
+    Auto,
+}
+
+impl AutoUpdateMode {
+    pub fn index(self) -> usize {
+        match self {
+            Self::Off => 0,
+            Self::Notify => 1,
+            Self::Auto => 2,
+        }
+    }
+    pub fn from_index(i: usize) -> Self {
+        match i {
+            0 => Self::Off,
+            2 => Self::Auto,
+            _ => Self::Notify,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OverlayPosition {
     TopCenter,
     BottomCenter,
@@ -231,7 +276,13 @@ pub struct AppSettings {
     pub retention: RetentionPolicy,
     /// Unload speech model weights from RAM after N idle minutes (`0` = keep loaded).
     pub idle_unload_minutes: u32,
-    /// Minimize to tray instead of exiting when clicking the window close (`×`) button.
+    /// Launch Murmur silently in the system tray at Windows sign-in (`HKCU\...\Run`).
+    pub launch_at_startup: bool,
+    /// GitHub Releases update track (`Stable` vs `Nightly` prereleases).
+    pub update_channel: UpdateChannel,
+    /// Background update behavior (`Off` = manual only, `Notify`, or `Auto` install).
+    pub auto_update_mode: AutoUpdateMode,
+    /// Close to tray instead of exiting when clicking the window close (`×`) button.
     pub close_to_tray: bool,
     /// Start hidden in the system tray (for silent background startup).
     pub start_in_tray: bool,
@@ -280,6 +331,13 @@ impl Default for AppSettings {
             audio_storage: AudioStorageMode::CompactAdpcm,
             retention: RetentionPolicy::KeepLast(30),
             idle_unload_minutes: 10,
+            launch_at_startup: false,
+            update_channel: if env!("MURMUR_BUILD_CHANNEL") == "nightly" {
+                UpdateChannel::Nightly
+            } else {
+                UpdateChannel::Stable
+            },
+            auto_update_mode: AutoUpdateMode::Notify,
             close_to_tray: true,
             start_in_tray: false,
             appearance_mode: 2,

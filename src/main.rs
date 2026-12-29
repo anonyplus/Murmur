@@ -21,9 +21,11 @@ mod paste;
 mod pill_capture;
 mod portable;
 mod settings;
+mod startup;
 mod storage_audio;
 mod tray;
 mod ui;
+mod updater;
 mod vocab;
 
 use crate::coordinator::AppCore;
@@ -88,7 +90,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("Murmur {}", env!("CARGO_PKG_VERSION"));
+        println!("Murmur {}", updater::current_build_label());
         return;
     }
 

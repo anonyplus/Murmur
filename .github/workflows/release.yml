@@ -65,8 +65,11 @@ jobs:
 
       - name: Build Portable bundle and clean Portable ZIP
         shell: pwsh
+        env:
+          MURMUR_BUILD_CHANNEL: stable
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
+          $env:MURMUR_BUILD_SHA = (git rev-parse --short=7 HEAD).Trim()
           powershell -NoProfile -ExecutionPolicy Bypass -File .\build-portable.ps1 `
             -OutDir ".\dist\Murmur-Portable" `
             -ZipPath ".\dist\Murmur-$tag-windows-x64-portable.zip"

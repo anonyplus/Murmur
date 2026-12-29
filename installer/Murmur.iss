@@ -2,10 +2,13 @@
 ; Build via: iscc /DAppVersion=0.1.0 /DBundleDir=..\dist\Murmur-Portable installer\Murmur.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.2.0"
 #endif
 #ifndef BundleDir
   #define BundleDir "..\dist\Murmur-Portable"
+#endif
+#ifndef OutputName
+  #define OutputName "Murmur-v" + AppVersion + "-windows-x64-setup"
 #endif
 
 [Setup]
@@ -22,7 +25,7 @@ DefaultGroupName=Murmur
 DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
 OutputDir=..\dist
-OutputBaseFilename=Murmur-v{#AppVersion}-windows-x64-setup
+OutputBaseFilename={#OutputName}
 Compression=lzma2/ultra64
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
@@ -32,6 +35,7 @@ PrivilegesRequiredOverridesAllowed=dialog commandline
 WizardStyle=modern
 UninstallDisplayIcon={app}\murmur.exe
 CloseApplications=force
+RestartApplications=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

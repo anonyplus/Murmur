@@ -5,11 +5,14 @@
 use crate::audio;
 use crate::portable::format_bytes;
 use crate::settings::{
-    ActivationMode, AudioStorageMode, OverlayPosition, PasteMethod, RetentionPolicy,
+    ActivationMode, AudioStorageMode, AutoUpdateMode, OverlayPosition, PasteMethod,
+    RetentionPolicy, UpdateChannel,
 };
+use crate::startup;
 use crate::ui::{
     MurmurApp, HostRequest, fixed_width_label, hairline, micro_section_label, pref_row,
 };
+use crate::updater::{UpdateStatus, current_build_label};
 use rust_glass::prelude::*;
 use std::sync::Arc;
 
@@ -219,6 +222,97 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                     }
                 });
             }
+
+            ui.space(2.0);
+            micro_section_label(ui, "Startup & Updates");
+
+            pref_row(ui, "Launch at Windows sign-in", |ui| {
+                if ui.add(Toggle::new(&mut settings.launch_at_startup)).changed() {
+                    match startup::set_startup_enabled(settings.launch_at_startup) {
+                        Ok(()) => {
+                            dirty = true;
+                            let msg = if settings.launch_at_startup {
+                                "Will launch silently in tray at sign-in"
+                            } else {
+                                "Removed from Windows startup"
+                            };
+                            ui.ctx.toast(Some(Icon::Check), msg);
+                        }
+                        Err(e) => {
+                            settings.launch_at_startup = !settings.launch_at_startup;
+                            ui.ctx.toast(Some(Icon::Warning), e.to_string());
+                        }
+                    }
+                }
+            });
+
+            pref_row(ui, "Release channel", |ui| {
+                let mut idx = settings.update_channel.index();
+                if ui
+                    .add(Segmented::new(&mut idx, &["Stable", "Nightly"]).width(174.0))
+                    .changed()
+                {
+                    settings.update_channel = UpdateChannel::from_index(idx);
+                    app.core.updater.reset_if_channel_changed();
+                    dirty = true;
+                }
+            });
+
+            pref_row(ui, "Auto-updates", |ui| {
+                let mut idx = settings.auto_update_mode.index();
+                if ui
+                    .add(Segmented::new(&mut idx, &["Off", "Notify", "Auto"]).width(174.0))
+                    .changed()
+                {
+                    settings.auto_update_mode = AutoUpdateMode::from_index(idx);
+                    dirty = true;
+                }
+            });
+
+            let upd_status = app.core.updater.status();
+            let build_lbl = current_build_label();
+            let status_text = match &upd_status {
+                UpdateStatus::Idle => format!("{build_lbl} · ready"),
+                UpdateStatus::Checking => format!("{build_lbl} · checking..."),
+                UpdateStatus::UpToDate { checked_at } => {
+                    format!("{build_lbl} · up to date ({checked_at})")
+                }
+                UpdateStatus::Available(av) => format!("Ready: {}", av.display_label),
+                UpdateStatus::Downloading { tag, progress } => {
+                    format!("Downloading {tag} ({:.0}%)", progress * 100.0)
+                }
+                UpdateStatus::Installing { tag } => format!("Installing {tag}..."),
+                UpdateStatus::Error(err) => format!("Check failed: {err}"),
+            };
+            pref_row(ui, &status_text, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing = 6.0;
+                    match &upd_status {
+                        UpdateStatus::Available(av) => {
+                            if !av.release_url.is_empty()
+                                && ui.add(Button::new("Notes").clear().small()).clicked()
+                            {
+                                let _ = std::process::Command::new("cmd")
+                                    .args(["/C", "start", "", &av.release_url])
+                                    .spawn();
+                            }
+                            if ui.add(Button::new("Install").prominent().small()).clicked() {
+                                app.core.install_available_update(av.clone());
+                            }
+                        }
+                        UpdateStatus::Checking
+                        | UpdateStatus::Downloading { .. }
+                        | UpdateStatus::Installing { .. } => {
+                            let _ = ui.add(Button::new("Working...").clear().small());
+                        }
+                        _ => {
+                            if ui.add(Button::new("Check").clear().small()).clicked() {
+                                app.core.check_for_updates(false);
+                            }
+                        }
+                    }
+                });
+            });
         } else {
             // RIGHT COLUMN: Storage, Privacy, Memory, Overlay & Liquid Glass
             micro_section_label(ui, "Storage & Privacy");

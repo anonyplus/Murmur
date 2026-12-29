@@ -51,6 +51,7 @@
 - **60 FPS Refractive Top-Edge Siri Pill:** Buds organically out of the top monitor edge via metaball `smin`, refracts live scrolling desktop content behind the capsule via pill-only DXGI Desktop Duplication (`0%` idle CPU/GPU when hidden), stays visible in screenshots (`Win+Shift+S` / `PrintScreen`), blooms from pearlescent white into voice-reactive rainbow waves, and reveals symmetric **`■` Stop** and **`×` Discard** controls only on hover.
 - **7 Modular Offline Speech Engine Families (47 Verified Models/Packs):** Run tiny `~30–37 MB` pure-Rust streaming models (`TinyASR` + `TinyLID` automatic language switching) or download heavier AVX2 GGUF engines (`NVIDIA Parakeet`, `Cohere Transcribe`, `NVIDIA Canary`, `NVIDIA Nemotron`, `Moonshine Streaming`, `OpenAI Whisper`) on demand with SHA-256 verification.
 - **Custom Open-Source Vocabulary Packs:** Bundle domain hotwords and exact `spoken → written` replacements (with optional *Engineering*, *Medical*, and *Finance & Legal* starter templates) — wired directly into TinyASR's Aho-Corasick BPE `ContextGraph` decoder and post-processor.
+- **In-App Auto-Updater (`Stable` & `Nightly`) + Launch at Sign-In:** Choose **Stable** releases or rolling **Nightly** prereleases right inside **Settings**, toggle **`Off` / `Notify` / `Auto`** background update behavior, and apply updates with 1 click — cryptographically verified against `SHA256SUMS.txt` before touching a single file (runs Inno Setup silent upgrade when installed, or swaps binaries while preserving `.\Data\` when portable). Also includes a pure-Win32 **`Launch at Windows sign-in`** toggle (zero admin required).
 - **Granular Storage & Privacy Toggles:** Every feature can be turned on or off cleanly in **Settings** — disable **Save history** for zero-trace dictation, disable **Save audio recordings** to keep text-only transcripts (`~0.2 KB/item`) without saving audio clips, or enable compact 4:1 IMA-ADPCM WAV (`~486 KB/min`) with starred-safe automatic retention policies. You can also independently toggle live textbox streaming, clipboard preservation, chimes, the floating pill, tray behavior, and reduced motion.
 
 ---
@@ -63,8 +64,9 @@ Download **`Murmur-vX.Y.Z-windows-x64-setup.exe`** from [GitHub Releases](https:
 - Stores settings, downloaded models, and history safely in `%LOCALAPPDATA%\Murmur\Data` so upgrades never touch your data.
 
 ### Option 2: Portable ZIP (Zero Install / USB Friendly)
-Download **`Murmur-vX.Y.Z-windows-x64-portable.zip`** from [GitHub Releases](https://github.com/anonyplus/Murmur/releases/latest), extract anywhere, and run `murmur.exe`.
-- Includes `portable.mode`, keeping 100% of settings, SQLite history, models, and audio strictly inside `.\Data\` beside `murmur.exe` (zero `%APPDATA%` or registry writes).
+Download **`Murmur-vX.Y.Z-windows-x64-portable.zip`** (or the rolling **`nightly`** prerelease) from [GitHub Releases](https://github.com/anonyplus/Murmur/releases), extract anywhere, and run `murmur.exe`.
+- Includes `portable.mode`, keeping 100% of settings, SQLite history, models, and audio strictly inside `.\Data\` beside `murmur.exe` (zero `%APPDATA%` or registry writes unless you enable **Launch at Windows sign-in**).
+- Both Installer and Portable builds support **1-click in-app updates** across **Stable** and **Nightly** channels.
 
 ### Option 3: Microsoft WinGet
 Every GitHub Release automatically builds and attaches validated WinGet 1.9.0 manifests (`Murmur-vX.Y.Z-winget-manifests.zip`).

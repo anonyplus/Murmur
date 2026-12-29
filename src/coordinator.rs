@@ -17,9 +17,10 @@ use crate::live_typer::{LiveTyper, combine_live_text};
 use crate::overlay::SiriOverlay;
 use crate::paste;
 use crate::portable::PortablePaths;
-use crate::settings::{ActivationMode, AppSettings};
+use crate::settings::{ActivationMode, AppSettings, AutoUpdateMode};
 use crate::storage_audio;
 use crate::tray::TrayStatus;
+use crate::updater::{AppUpdater, AvailableUpdate, UpdateCallbacks};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
@@ -220,6 +221,7 @@ pub struct AppCore {
     pub downloads: Arc<DownloadManager>,
     pub engines: Arc<EngineManager>,
     pub sound: Arc<SoundPlayer>,
+    pub updater: Arc<AppUpdater>,
     pub overlay: SiriOverlay,
     pub main_hwnd: Arc<AtomicIsize>,
     hotkeys: Mutex<Option<Arc<GlobalHotkeyService>>>,
@@ -230,6 +232,7 @@ pub struct AppCore {
     ui_state: Mutex<UiSnapshot>,
     ui_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     tray_cb: Mutex<Option<TrayCallback>>,
+    exit_cb: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     history_dirty: AtomicBool,
 }
 
@@ -239,11 +242,16 @@ impl AppCore {
     }
 
     pub fn new_with_overlay(paths: PortablePaths, spawn_overlay: bool) -> anyhow::Result<Arc<Self>> {
-        let settings = AppSettings::load(&paths.settings_path);
+        let mut settings = AppSettings::load(&paths.settings_path);
+        // Sync launch_at_startup toggle with actual OS Registry / Startup state.
+        if spawn_overlay {
+            settings.launch_at_startup = crate::startup::is_startup_enabled();
+        }
         let history = Arc::new(HistoryStore::open(paths.clone())?);
         let downloads = Arc::new(DownloadManager::new(paths.clone()));
         let engines = Arc::new(EngineManager::new(paths.clone()));
         let sound = Arc::new(SoundPlayer::new());
+        let updater = Arc::new(AppUpdater::new());
 
         // Apply retention off the startup critical path so the window opens faster!
         {
@@ -290,6 +298,7 @@ impl AppCore {
             downloads,
             engines,
             sound,
+            updater,
             overlay,
             main_hwnd: Arc::new(AtomicIsize::new(0)),
             hotkeys: Mutex::new(None),
@@ -300,6 +309,7 @@ impl AppCore {
             ui_state: Mutex::new(UiSnapshot::default()),
             ui_wake: Mutex::new(None),
             tray_cb: Mutex::new(None),
+            exit_cb: Mutex::new(None),
             history_dirty: AtomicBool::new(true),
         });
         *core_weak.lock() = Some(Arc::downgrade(&core));
@@ -322,6 +332,22 @@ impl AppCore {
                         }
                     if c.engines.bilingual_auto_ready(&s) {
                         let _ = c.engines.ensure_lid();
+                    }
+                })
+                .ok();
+
+            // Quiet delayed GitHub Releases check (6 s after launch — zero startup delay!).
+            let upd_weak = Arc::downgrade(&core);
+            std::thread::Builder::new()
+                .name("update-autocheck".into())
+                .spawn(move || {
+                    std::thread::sleep(Duration::from_secs(6));
+                    let Some(c) = upd_weak.upgrade() else {
+                        return;
+                    };
+                    let mode = c.settings.lock().auto_update_mode;
+                    if mode != AutoUpdateMode::Off {
+                        c.check_for_updates(mode == AutoUpdateMode::Auto);
                     }
                 })
                 .ok();
@@ -374,6 +400,41 @@ impl AppCore {
 
     pub fn set_ui_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
         *self.ui_wake.lock() = Some(waker);
+    }
+
+    pub fn set_exit_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.exit_cb.lock() = Some(cb);
+    }
+
+    fn update_callbacks(self: &Arc<Self>) -> UpdateCallbacks {
+        let c1 = Arc::clone(self);
+        let c2 = Arc::clone(self);
+        let c3 = Arc::clone(self);
+        let c4 = Arc::clone(self);
+        UpdateCallbacks {
+            wake_ui: Arc::new(move || c1.wake_ui()),
+            on_notice: Arc::new(move |msg, is_err| c2.set_notice(msg, is_err)),
+            can_auto_install: Arc::new(move || {
+                c3.ui_state.lock().stage == CoordinatorStage::Idle
+            }),
+            on_request_exit: Arc::new(move || {
+                if let Some(cb) = c4.exit_cb.lock().clone() {
+                    cb();
+                }
+            }),
+        }
+    }
+
+    pub fn check_for_updates(self: &Arc<Self>, allow_auto_install: bool) {
+        let channel = self.settings.lock().update_channel;
+        let cb = self.update_callbacks();
+        self.updater
+            .check_async(channel, self.paths.clone(), allow_auto_install, cb);
+    }
+
+    pub fn install_available_update(self: &Arc<Self>, avail: AvailableUpdate) {
+        let cb = self.update_callbacks();
+        self.updater.install_async(avail, self.paths.clone(), cb);
     }
 
     pub fn set_tray_callback(&self, cb: Arc<dyn Fn(TrayStatus, String) + Send + Sync>) {

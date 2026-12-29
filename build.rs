@@ -4,9 +4,38 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    emit_build_metadata();
     stage_transcribe_runtime_libs();
     stage_vc_runtime_dlls();
     embed_windows_app_icon();
+}
+
+/// Expose compile-time channel (`stable` | `nightly`) and short Git SHA for the in-app updater.
+fn emit_build_metadata() {
+    println!("cargo:rerun-if-env-changed=MURMUR_BUILD_CHANNEL");
+    println!("cargo:rerun-if-env-changed=MURMUR_BUILD_SHA");
+
+    let channel = std::env::var("MURMUR_BUILD_CHANNEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "stable".to_string());
+    let sha = std::env::var("MURMUR_BUILD_SHA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            Command::new("git")
+                .args(["rev-parse", "--short=7", "HEAD"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "local".to_string());
+
+    println!("cargo:rustc-env=MURMUR_BUILD_CHANNEL={channel}");
+    println!("cargo:rustc-env=MURMUR_BUILD_SHA={sha}");
 }
 
 /// Generate a crisp multi-resolution Liquid Glass orb `.ico` (`16`, `32`, `48`, `256`)
