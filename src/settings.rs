@@ -99,13 +99,13 @@ pub enum RetentionPolicy {
 impl RetentionPolicy {
     pub fn presets() -> &'static [(Self, &'static str)] {
         &[
-            (Self::KeepLast(30), "Last 30 recordings"),
-            (Self::KeepLast(50), "Last 50 recordings"),
-            (Self::KeepLast(100), "Last 100 recordings"),
-            (Self::KeepDays(7), "Last 7 days"),
-            (Self::KeepDays(14), "Last 14 days"),
+            (Self::KeepForever, "Unlimited (Keep all)"),
             (Self::KeepDays(30), "Last 30 days"),
-            (Self::KeepForever, "Keep forever"),
+            (Self::KeepDays(14), "Last 14 days"),
+            (Self::KeepDays(7), "Last 7 days"),
+            (Self::KeepLast(100), "Last 100 recordings"),
+            (Self::KeepLast(50), "Last 50 recordings"),
+            (Self::KeepLast(30), "Last 30 recordings"),
         ]
     }
 
@@ -120,15 +120,15 @@ impl RetentionPolicy {
         Self::presets()
             .get(i)
             .map(|(p, _)| *p)
-            .unwrap_or(Self::KeepLast(30))
+            .unwrap_or(Self::KeepForever)
     }
 
     #[allow(dead_code)]
     pub fn describe(self) -> String {
         match self {
-            Self::KeepLast(n) => format!("Last {n} recordings (starred protected)"),
-            Self::KeepDays(d) => format!("Last {d} days (starred protected)"),
-            Self::KeepForever => "Keep forever".into(),
+            Self::KeepLast(n) => format!("Last {n} recordings (starred always protected)"),
+            Self::KeepDays(d) => format!("Last {d} days (starred always protected)"),
+            Self::KeepForever => "Unlimited (starred always protected)".into(),
         }
     }
 }
@@ -470,6 +470,8 @@ pub struct AppSettings {
     pub live_streaming_preview: bool,
     /// Global shortcut string parsed by `handy-keys` (e.g. `Ctrl+Space`, `Alt+Space`, `F9`).
     pub hotkey: String,
+    /// Global shortcut string for Quick Note scratchpad dictation (default `Ctrl+Alt+Space`).
+    pub note_hotkey: String,
     /// Activation mode for the global hotkey.
     pub activation_mode: ActivationMode,
     /// Input microphone device name (`None` = system default).
@@ -494,6 +496,9 @@ pub struct AppSettings {
     pub audio_storage: AudioStorageMode,
     /// Automatic history retention policy (starred items are NEVER deleted).
     pub retention: RetentionPolicy,
+    /// Soft storage warning threshold in MB (`0` = disabled, default `500` MB). When history +
+    /// recordings exceed this size, Murmur gently recommends cleanup rules while protecting starred items.
+    pub storage_warning_mb: u32,
     /// Unload speech model weights from RAM after N idle minutes (`0` = keep loaded).
     pub idle_unload_minutes: u32,
     /// Launch Murmur silently in the system tray at Windows sign-in (`HKCU\...\Run`).
@@ -545,13 +550,14 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            config_version: 3,
+            config_version: 5,
             active_model_id: "tinyasr-en".into(),
             auto_bilingual_en_ar: true,
             lid_arabic_threshold: 0.58,
             live_stream_to_textbox: true,
             live_streaming_preview: true,
             hotkey: "Ctrl+Space".into(),
+            note_hotkey: "Ctrl+Alt+Space".into(),
             activation_mode: ActivationMode::HoldOrToggle,
             mic_device: None,
             min_duration_ms: 260,
@@ -563,7 +569,8 @@ impl Default for AppSettings {
             sound_volume: 0.65,
             save_history: true,
             audio_storage: AudioStorageMode::CompactAdpcm,
-            retention: RetentionPolicy::KeepLast(30),
+            retention: RetentionPolicy::KeepForever,
+            storage_warning_mb: 500,
             idle_unload_minutes: 10,
             launch_at_startup: false,
             update_channel: if env!("MURMUR_BUILD_CHANNEL") == "nightly" {
@@ -611,7 +618,7 @@ impl AppSettings {
                     log::warn!("Settings JSON invalid ({e}); falling back to defaults");
                     Self::default()
                 });
-                if s.config_version < 4 {
+                if s.config_version < 5 {
                     if s.config_version < 3 {
                         if s.glass_tint > 0.70 || s.glass_tint < 0.05 {
                             s.glass_tint = 0.30;
@@ -628,7 +635,15 @@ impl AppSettings {
                             ThemeMode::Light
                         };
                     }
-                    s.config_version = 4;
+                    // v5: default to Unlimited storage (with gentle 500 MB cleanup notice) when
+                    // migrating from the old default 30-item cap so users never lose notes unexpectedly!
+                    if s.config_version < 5 && s.retention == RetentionPolicy::KeepLast(30) {
+                        s.retention = RetentionPolicy::KeepForever;
+                    }
+                    if s.note_hotkey.trim().is_empty() {
+                        s.note_hotkey = "Ctrl+Alt+Space".into();
+                    }
+                    s.config_version = 5;
                     let _ = s.save(path);
                 }
                 s

@@ -16,8 +16,8 @@ use crate::settings::{
 use crate::startup;
 use crate::ui::{
     HostRequest, MurmurApp, MurmurBtn, accent_secondary, active_palette, fixed_width_label,
-    hairline, micro_section_label, murmur_button, murmur_segment, murmur_slider, murmur_toggle,
-    palette, pref_row, subtle_surface_id,
+    hairline, micro_section_label, murmur_button, murmur_picker, murmur_segment, murmur_slider,
+    murmur_toggle, palette, pref_row, subtle_surface_id,
 };
 use crate::updater::{BUILD_CHANNEL, UpdateStatus, current_build_label};
 use rust_glass::context::{Cursor, Sense};
@@ -185,9 +185,9 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
         + app.storage_stats.models_bytes
         + app.storage_stats.db_bytes;
 
-    // Responsive centered architectural workspace (adapts smoothly from 760 px up to 1680 px!).
+    // Responsive centered architectural workspace (adapts smoothly from 760 px up to full-window!).
     let avail_w = ui.available_width();
-    let total_w = avail_w.min(1040.0);
+    let total_w = avail_w.min(1120.0);
     let side_pad = ((avail_w - total_w) * 0.5).max(0.0);
     let rail_w = if total_w < 780.0 { 164.0f32 } else { 196.0f32 };
     let gutter = if total_w < 780.0 { 20.0f32 } else { 28.0f32 };
@@ -304,7 +304,8 @@ fn show_dictation_pane(
     micro_section_label(ui, "Trigger & Input");
 
     pref_row(ui, "Global shortcut", |ui| {
-        let lbl = if is_capturing {
+        let capturing_main = is_capturing && !app.capturing_note_hotkey;
+        let lbl = if capturing_main {
             "Press keys...".to_string()
         } else {
             settings.hotkey.clone()
@@ -313,6 +314,7 @@ fn show_dictation_pane(
             && !is_capturing
             && let Some(hk) = app.core.hotkeys()
         {
+            app.capturing_note_hotkey = false;
             let core = Arc::clone(&app.core);
             let hk_clone = Arc::clone(&hk);
             hk.capture_next_hotkey(Arc::new(move |captured| {
@@ -349,6 +351,59 @@ fn show_dictation_pane(
 
     hairline(ui);
 
+    pref_row(ui, "Quick Note shortcut", |ui| {
+        let capturing_note = is_capturing && app.capturing_note_hotkey;
+        let lbl = if capturing_note {
+            "Press keys...".to_string()
+        } else {
+            settings.note_hotkey.clone()
+        };
+        if murmur_button(ui, &lbl, MurmurBtn::Primary).clicked()
+            && !is_capturing
+            && let Some(hk) = app.core.hotkeys()
+        {
+            app.capturing_note_hotkey = true;
+            let core = Arc::clone(&app.core);
+            let hk_clone = Arc::clone(&hk);
+            hk.capture_next_hotkey(Arc::new(move |captured| {
+                if let Some(combo) = captured {
+                    match hk_clone.set_note_hotkey(&combo) {
+                        Ok(()) => {
+                            core.settings.lock().note_hotkey = combo.clone();
+                            core.save_settings();
+                            core.set_notice(format!("Quick Note hotkey: {combo}"), false);
+                        }
+                        Err(e) => core.set_notice(e.to_string(), true),
+                    }
+                } else {
+                    core.wake_ui();
+                }
+            }));
+        }
+        for preset in ["Ctrl+Alt+Space", "Alt+Shift+Space", "F10"] {
+            if preset != settings.note_hotkey
+                && murmur_button(ui, preset, MurmurBtn::Quiet).clicked()
+                && let Some(hk) = app.core.hotkeys()
+            {
+                match hk.set_note_hotkey(preset) {
+                    Ok(()) => {
+                        settings.note_hotkey = preset.to_string();
+                        *dirty = true;
+                        ui.ctx
+                            .toast(Some(Icon::Check), format!("Quick Note hotkey: {preset}"));
+                    }
+                    Err(e) => ui.ctx.toast(Some(Icon::Warning), e.to_string()),
+                }
+            }
+        }
+    });
+    setting_hint(
+        ui,
+        "Opens a draggable floating Quick Note window to dictate, edit (Ctrl+Z/Y), star, and copy without typing into other apps.",
+    );
+
+    hairline(ui);
+
     pref_row(ui, "Trigger mode", |ui| {
         let mut idx = settings.activation_mode.index();
         if murmur_segment(ui, &mut idx, &["Smart", "Hold", "Toggle"], 224.0) {
@@ -382,7 +437,7 @@ fn show_dictation_pane(
             .as_deref()
             .and_then(|name| opts.iter().position(|o| o == name))
             .unwrap_or(0);
-        if ComboBox::new(&mut selected, &refs).width(300.0).show(ui) {
+        if murmur_picker(ui, &mut selected, &refs, 300.0) {
             settings.mic_device = if selected == 0 {
                 None
             } else {
@@ -415,7 +470,7 @@ fn show_dictation_pane(
     pref_row(ui, "Fallback paste method", |ui| {
         let labels = ["Ctrl+V", "Ctrl+Shift+V", "Direct Unicode", "Clipboard Only"];
         let mut idx = settings.paste_method.index();
-        if ComboBox::new(&mut idx, &labels).width(204.0).show(ui) {
+        if murmur_picker(ui, &mut idx, &labels, 204.0) {
             settings.paste_method = PasteMethod::from_index(idx);
             *dirty = true;
         }
@@ -759,83 +814,160 @@ fn draw_live_appearance_preview(
             _ => 0.50f32,
         };
         let ix = right_r.min.x + right_r.width() * horiz;
+        // Faithful miniature positioning: Notch sits FLUSH against the mini-viewport bezel (zero gap!)
         let iy = if is_top {
-            if settings.overlay_style == OverlayStyle::Notch {
-                right_r.min.y + 28.0
-            } else {
-                right_r.min.y + 39.0
+            match settings.overlay_style {
+                OverlayStyle::Notch => right_r.min.y + 11.0,
+                OverlayStyle::EdgeBar => right_r.min.y + 33.0,
+                _ => right_r.min.y + 42.0,
             }
-        } else if settings.overlay_style == OverlayStyle::Notch {
-            right_r.max.y - 16.0
         } else {
-            right_r.max.y - 24.0
+            match settings.overlay_style {
+                OverlayStyle::Notch => right_r.max.y - 11.0,
+                OverlayStyle::EdgeBar => right_r.max.y - 15.0,
+                _ => right_r.max.y - 23.0,
+            }
         };
 
-        let rainbow = [
-            Color::hex(0xFF4270),
-            Color::hex(0xFFCC29),
-            Color::hex(0x2EF5AD),
-            Color::hex(0x2EC2FF),
-            Color::hex(0xAD4DFF),
+        // Exact 5 prism ribbon hues from `src/overlay.rs` (`PRISM_RIBBONS`)!
+        let ribbons: [(Color, f32, f32, f32); 5] = [
+            (Color::hex(0xFF4270), 1.08, 0.00, -1.00), // Rose-Coral
+            (Color::hex(0xFFCC29), 0.94, 0.72, -0.50), // Champagne Gold
+            (Color::hex(0x2EF5AD), 1.00, 1.48, 0.00),  // Mint-Aqua
+            (Color::hex(0x2EC2FF), 1.15, 2.24, 0.50),  // Sky-Cyan
+            (Color::hex(0xAD4DFF), 0.88, 3.05, 1.00),  // Orchid-Violet
         ];
+
+        // Shared helper: draw Murmur's true flowing horizontal 5-ribbon rainbow wave + pearlescent white spine!
+        let draw_prism_wave = |p: &mut rust_glass::Painter,
+                               cx: f32,
+                               cy: f32,
+                               span_w: f32,
+                               amp_h: f32,
+                               stroke_w: f32| {
+            let steps = 22usize;
+            for &(col, fmul, poff, sdir) in &ribbons {
+                let mut prev: Option<Vec2> = None;
+                for s in 0..=steps {
+                    let u = s as f32 / steps as f32;
+                    let wx = u * 2.0 - 1.0;
+                    let env = (1.0 - wx * wx * 0.94).max(0.0).powf(1.25);
+                    let x = cx + wx * span_w * 0.5;
+                    let y_off = ((wx * 3.6 * fmul - t * (3.2 + fmul * 0.7) + poff).sin() * 0.65
+                        + sdir * 0.30 * (wx * 2.2 - t * 2.2 + poff).cos())
+                        * amp_h
+                        * env;
+                    let pt = vec2(x, cy + y_off);
+                    if let Some(p0) = prev {
+                        p.line(p0, pt, stroke_w * 2.2, col.alpha(0.24 * env));
+                        p.line(p0, pt, stroke_w, col.alpha(0.88 * env));
+                    }
+                    prev = Some(pt);
+                }
+            }
+            // Luminous pearlescent white center spine matching `overlay.rs`!
+            let mut prev: Option<Vec2> = None;
+            for s in 0..=steps {
+                let u = s as f32 / steps as f32;
+                let wx = u * 2.0 - 1.0;
+                let env = (1.0 - wx * wx * 0.94).max(0.0).powf(1.3);
+                let x = cx + wx * span_w * 0.5;
+                let y_off = ((wx * 3.6 - t * 3.6).sin() * 0.48
+                    + (wx * 7.2 + t * 2.6).cos() * 0.14)
+                    * amp_h
+                    * env;
+                let pt = vec2(x, cy + y_off);
+                if let Some(p0) = prev {
+                    p.line(p0, pt, (stroke_w * 1.15).max(1.2), Color::WHITE.alpha(0.86 * env));
+                }
+                prev = Some(pt);
+            }
+        };
 
         match settings.overlay_style {
             OverlayStyle::Pill => {
-                let pr = Rect::from_center_size(vec2(ix, iy), vec2(112.0, 32.0));
-                p.shadow(pr.expand(2.0), Corner::Capsule, 12.0, Color::BLACK.alpha(0.32));
-                p.fill(pr, Corner::Capsule, Color::hex(0x0F1218).alpha(0.76));
-                p.stroke(pr, Corner::Capsule, 1.2, Color::WHITE.alpha(0.32));
-                // Animated rainbow wave ribbons inside capsule
-                for i in 0..9 {
-                    let u = i as f32 / 8.0;
-                    let bx = pr.min.x + 16.0 + u * (pr.width() - 32.0);
-                    let env = (1.0 - (u * 2.0 - 1.0).powi(2)).max(0.15);
-                    let bh = (5.0 + 13.0 * env * (0.55 + 0.45 * (t * 4.5 + i as f32 * 0.7).sin()))
-                        .clamp(4.0, 19.0);
-                    let br = Rect::from_center_size(vec2(bx, pr.center().y), vec2(3.2, bh));
-                    p.fill(br, Corner::Capsule, rainbow[i % rainbow.len()].alpha(0.92));
-                }
+                // 1:1 miniature of the actual floating refractive Crystal Capsule!
+                let pr = Rect::from_center_size(vec2(ix, iy), vec2(118.0, 34.0));
+                p.shadow(pr.expand(2.0), Corner::Capsule, 12.0, Color::BLACK.alpha(0.36));
+                // Translucent crystal body with dark upper meniscus gradient
+                p.gradient(
+                    pr,
+                    Corner::Capsule,
+                    Color::hex(0x0B0E16).alpha(0.80),
+                    Color::hex(0x192030).alpha(0.58),
+                    vec2(0.0, 1.0),
+                );
+                // Prismatic edge dispersion glow (subtle cyan/violet outer optical fringe)
+                p.stroke(pr.expand(0.6), Corner::Capsule, 1.4, Color::hex(0x4CC9FF).alpha(0.24));
+                p.stroke(pr, Corner::Capsule, 1.15, Color::WHITE.alpha(0.46));
+                // Top Fresnel catchlight sheen
+                let sheen = Rect::from_center_size(
+                    vec2(pr.center().x, pr.min.y + 3.0),
+                    vec2(pr.width() - 26.0, 1.5),
+                );
+                p.fill(sheen, Corner::Capsule, Color::WHITE.alpha(0.34));
+                draw_prism_wave(&mut p, pr.center().x, pr.center().y, pr.width() - 24.0, 9.5, 1.35);
             }
             OverlayStyle::EdgeBar => {
-                let pr = Rect::from_center_size(vec2(ix, iy), vec2(116.0, 11.0));
+                // Ultra-slim translucent glass spectrum bar with flowing rainbow wave!
+                let pr = Rect::from_center_size(vec2(ix, iy), vec2(116.0, 12.0));
                 p.shadow(pr.expand(2.0), Corner::Capsule, 9.0, Color::BLACK.alpha(0.30));
-                p.fill(pr, Corner::Capsule, Color::hex(0x0F1218).alpha(0.80));
-                p.stroke(pr, Corner::Capsule, 1.0, Color::WHITE.alpha(0.30));
-                // Luminous flowing spectrum strip
-                for i in 0..10 {
-                    let u = i as f32 / 9.0;
-                    let sx = pr.min.x + 9.0 + u * (pr.width() - 18.0);
-                    let sw = 6.5 + 2.0 * (t * 4.0 + i as f32 * 0.6).sin();
-                    let sr = Rect::from_center_size(vec2(sx, pr.center().y), vec2(sw, 3.5));
-                    p.fill(sr, Corner::Capsule, rainbow[i % rainbow.len()].alpha(0.95));
-                }
+                p.gradient(
+                    pr,
+                    Corner::Capsule,
+                    Color::hex(0x0B0E16).alpha(0.82),
+                    Color::hex(0x182030).alpha(0.64),
+                    vec2(0.0, 1.0),
+                );
+                p.stroke(pr, Corner::Capsule, 1.0, Color::WHITE.alpha(0.38));
+                draw_prism_wave(&mut p, pr.center().x, pr.center().y, pr.width() - 16.0, 3.2, 1.1);
             }
             OverlayStyle::Notch => {
-                let nr = Rect::from_center_size(vec2(ix, iy), vec2(96.0, 22.0));
-                p.shadow(nr.expand(1.5), 10.0, 10.0, Color::BLACK.alpha(0.34));
-                p.fill(nr, 10.0, Color::hex(0x0A0C10).alpha(0.88));
-                p.stroke(nr, 10.0, 1.1, Color::WHITE.alpha(0.26));
-                // Tight acoustic pulse wave inside compact bezel notch
-                for i in 0..7 {
-                    let u = i as f32 / 6.0;
-                    let bx = nr.min.x + 16.0 + u * (nr.width() - 32.0);
-                    let env = (1.0 - (u * 2.0 - 1.0).powi(2)).max(0.2);
-                    let bh = (4.0 + 9.0 * env * (0.55 + 0.45 * (t * 5.0 + i as f32 * 0.85).sin()))
-                        .clamp(3.5, 13.0);
-                    let br = Rect::from_center_size(vec2(bx, nr.center().y), vec2(2.8, bh));
-                    p.fill(br, Corner::Capsule, rainbow[i % rainbow.len()].alpha(0.92));
-                }
+                // True bezel-welded hardware Notch fused flush against top/bottom viewport edge!
+                let nw = 104.0f32;
+                let nh = 23.0f32;
+                let nr = if is_top {
+                    Rect::from_min_size(vec2(ix - nw * 0.5, right_r.min.y), vec2(nw, nh))
+                } else {
+                    Rect::from_min_size(vec2(ix - nw * 0.5, right_r.max.y - nh), vec2(nw, nh))
+                };
+                // Flared bezel shoulder base right along the edge so it clearly buds off the bezel!
+                let ear_bar = if is_top {
+                    Rect::from_min_size(vec2(nr.min.x - 8.0, right_r.min.y), vec2(nw + 16.0, 6.0))
+                } else {
+                    Rect::from_min_size(vec2(nr.min.x - 8.0, right_r.max.y - 6.0), vec2(nw + 16.0, 6.0))
+                };
+                p.shadow(nr.expand(1.5), 10.0, 10.0, Color::BLACK.alpha(0.36));
+                p.fill(ear_bar, 2.0, Color::hex(0x090C12).alpha(0.92));
+                p.fill(nr, 10.0, Color::hex(0x090C12).alpha(0.92));
+                // Square off the bezel-contact half so top (or bottom) is flush with the display edge!
+                let cap_flush = if is_top {
+                    Rect::from_min_size(nr.min, vec2(nw, nh * 0.5))
+                } else {
+                    Rect::from_min_size(vec2(nr.min.x, nr.center().y), vec2(nw, nh * 0.5))
+                };
+                p.fill(cap_flush, 0.0, Color::hex(0x090C12).alpha(0.92));
+                // Bottom (or top) Fresnel glass edge highlight
+                let rim_y = if is_top { nr.max.y - 1.2 } else { nr.min.y + 1.2 };
+                p.line(
+                    vec2(nr.min.x + 12.0, rim_y),
+                    vec2(nr.max.x - 12.0, rim_y),
+                    1.1,
+                    Color::WHITE.alpha(0.38),
+                );
+                draw_prism_wave(&mut p, nr.center().x, nr.center().y, nw - 22.0, 6.5, 1.2);
             }
             OverlayStyle::CompactOrb => {
+                // Luminous crystal glass sphere with spectral halo + pearlescent core!
                 let pulse = 1.0 + 0.08 * (t * 3.8).sin();
                 let or = Rect::from_center_size(vec2(ix, iy), vec2(32.0 * pulse, 32.0 * pulse));
                 p.shadow(or.expand(4.0), Corner::Capsule, 14.0, Color::hex(0x2EC2FF).alpha(0.45));
-                p.fill(or, Corner::Capsule, Color::hex(0x0F131B).alpha(0.82));
-                p.stroke(or, Corner::Capsule, 1.4, Color::WHITE.alpha(0.42));
-                let core = Rect::from_center_size(vec2(ix, iy), vec2(15.0, 15.0));
-                p.fill(core, Corner::Capsule, Color::hex(0x2EF5AD).alpha(0.65));
-                let spec = Rect::from_center_size(vec2(ix - 3.0, iy - 3.5), vec2(7.0, 7.0));
-                p.fill(spec, Corner::Capsule, Color::WHITE.alpha(0.85));
+                p.fill(or, Corner::Capsule, Color::hex(0x0F131B).alpha(0.84));
+                p.stroke(or, Corner::Capsule, 1.4, Color::WHITE.alpha(0.44));
+                let halo = Rect::from_center_size(vec2(ix, iy), vec2(18.0 * pulse, 18.0 * pulse));
+                p.stroke(halo, Corner::Capsule, 2.2, Color::hex(0x2EF5AD).alpha(0.70));
+                let core = Rect::from_center_size(vec2(ix, iy), vec2(10.0, 10.0));
+                p.fill(core, Corner::Capsule, Color::WHITE.alpha(0.92));
             }
         }
     }
@@ -1020,7 +1152,7 @@ fn show_privacy_pane(
                 .map(|(_, l)| *l)
                 .collect();
             let mut idx = settings.retention.preset_index();
-            if ComboBox::new(&mut idx, &labels).width(210.0).show(ui) {
+            if murmur_picker(ui, &mut idx, &labels, 210.0) {
                 settings.retention = RetentionPolicy::from_preset_index(idx);
                 let _ = app.core.history.apply_retention(settings.retention);
                 app.refresh_history();
@@ -1029,7 +1161,25 @@ fn show_privacy_pane(
         });
         setting_hint(
             ui,
-            "Automatically trims older unstarred entries. Starred items are always protected.",
+            "Unlimited keeps every recording. Any cleanup rule only removes unstarred entries — starred notes ALWAYS stay.",
+        );
+
+        hairline(ui);
+        pref_row(ui, "Storage alert threshold", |ui| {
+            const MB_OPTS: [u32; 5] = [0, 250, 500, 1024, 2048];
+            let mut idx = MB_OPTS
+                .iter()
+                .position(|&m| m == settings.storage_warning_mb)
+                .unwrap_or(2);
+            if murmur_segment(ui, &mut idx, &["Off", "250 MB", "500 MB", "1 GB", "2 GB"], 292.0) {
+                settings.storage_warning_mb = MB_OPTS[idx];
+                app.storage_warning_dismissed = false;
+                *dirty = true;
+            }
+        });
+        setting_hint(
+            ui,
+            "When history + audio exceeds this size, Murmur recommends cleaning unstarred items older than 30 days.",
         );
     }
 
@@ -1093,13 +1243,13 @@ fn show_system_pane(
 
     micro_section_label(ui, "Startup & Tray");
 
-    pref_row(ui, "Launch at Windows sign-in", |ui| {
+    pref_row(ui, "Launch on Windows startup (in tray)", |ui| {
         if murmur_toggle(ui, &mut settings.launch_at_startup) {
             match startup::set_startup_enabled(settings.launch_at_startup) {
                 Ok(()) => {
                     *dirty = true;
                     let msg = if settings.launch_at_startup {
-                        "Murmur will launch silently in tray at sign-in"
+                        "Murmur will launch silently in tray at startup"
                     } else {
                         "Removed from Windows startup"
                     };
@@ -1112,6 +1262,10 @@ fn show_system_pane(
             }
         }
     });
+    setting_hint(
+        ui,
+        "Starts Murmur silently in the system tray at login so your shortcut is always ready (zero admin rights; also toggleable from the tray menu).",
+    );
 
     hairline(ui);
 
@@ -1120,6 +1274,10 @@ fn show_system_pane(
             *dirty = true;
         }
     });
+    setting_hint(
+        ui,
+        "Clicking × hides the dashboard to the tray instead of quitting so global dictation stays active.",
+    );
 
     hairline(ui);
 
@@ -1128,6 +1286,10 @@ fn show_system_pane(
             *dirty = true;
         }
     });
+    setting_hint(
+        ui,
+        "Also launch straight into the tray whenever you open Murmur manually.",
+    );
 
     ui.space(10.0);
     micro_section_label(ui, "Updates");

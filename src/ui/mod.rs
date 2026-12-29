@@ -180,6 +180,16 @@ pub fn active_palette(ctx: &Context) -> PaletteSpec {
     palette(active_color_theme(), ctx.theme.dark)
 }
 
+/// Exact RGB triplet of the active palette accent (for native Win32 windows like Quick Note).
+pub fn palette_accent_rgb(theme: ColorTheme, dark: bool) -> (u8, u8, u8) {
+    let c = palette(theme, dark).accent;
+    (
+        (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
 /// Hairline horizontal divider tuned for whisper-quiet editorial hierarchy.
 pub fn hairline(ui: &mut Ui) {
     let w = ui.available_width();
@@ -640,6 +650,427 @@ pub fn murmur_segment(ui: &mut Ui, selected: &mut usize, labels: &[&str], width:
     changed
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PickerMotion {
+    open_t: Spring,
+    highlight_y: Spring,
+    scroll: Spring,
+    scroll_target: f32,
+    initialized: bool,
+    opened_frame: u64,
+    kb_idx: usize,
+}
+
+/// Signature Murmur **Top-Nav-Style Gliding Liquid Glass Picker** (replaces sluggish iOS
+/// `ComboBox` bubbles!).
+///
+/// Features the exact same architectural smoked-glass deck & critically-damped gliding
+/// `Material::BLOB` crystal prism highlight (with glowing accent rail) as `top_glass_nav`:
+/// - Crisp `6 px` chamfered trigger bay with zero idle fullscreen GPU copies
+/// - Smooth critically-damped `140 ms` spring open/close on `Order::Popup`
+/// - Gliding Liquid Glass highlight bar following pointer hover & Up/Down keys
+/// - Built-in zero-scrollbar wheel scroll for long lists (e.g. 18 TinyASR language packs!)
+pub fn murmur_picker(
+    ui: &mut Ui,
+    selected: &mut usize,
+    options: &[&str],
+    width: f32,
+) -> bool {
+    if options.is_empty() {
+        return false;
+    }
+    if *selected >= options.len() {
+        *selected = 0;
+    }
+
+    let id = ui.next_id();
+    let h = 30.0f32;
+    let rect = ui.allocate_fixed(vec2(width, h));
+    let r = ui.interact(id, rect, Sense::Click);
+    if r.hovered || r.held {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+
+    let mut is_open = ui.ctx.popup_open(id);
+    let mut st: PickerMotion = ui.ctx.get(id.with("motion"));
+    if !st.initialized {
+        st.open_t = Spring::new(0.0);
+        st.highlight_y = Spring::new(*selected as f32 * 30.0);
+        st.scroll = Spring::new(0.0);
+        st.scroll_target = 0.0;
+        st.kb_idx = *selected;
+        st.initialized = true;
+    }
+
+    if r.clicked {
+        is_open = !is_open;
+        ui.ctx.set_popup(id, is_open);
+        if is_open {
+            st.opened_frame = ui.ctx.frame;
+            st.kb_idx = *selected;
+            let row_h = 30.0f32;
+            let target_row_y = *selected as f32 * row_h;
+            st.highlight_y = Spring::new(target_row_y);
+            let max_vis = 240.0f32;
+            let total_h = options.len() as f32 * row_h;
+            if total_h > max_vis {
+                let centered = (target_row_y - max_vis * 0.4).clamp(0.0, total_h - max_vis);
+                st.scroll_target = centered;
+                st.scroll = Spring::new(centered);
+            } else {
+                st.scroll_target = 0.0;
+                st.scroll = Spring::new(0.0);
+            }
+        }
+    }
+
+    let hov = ui
+        .ctx
+        .animate_bool(id.with("h"), r.hovered || is_open, Tuning::new(0.11, 1.0));
+    let dark = ui.ctx.theme.dark;
+    let pal = active_palette(ui.ctx);
+    let accent = pal.accent;
+
+    // Trigger bay (chamfered architectural Studio Glass matching murmur_segment & top_glass_nav!)
+    let sel_text = options[*selected];
+    let txt_style = TextStyle::new(12.2)
+        .weight(Weight::Medium)
+        .truncate((width - 36.0).max(24.0));
+    let txt_layout = ui.layout_text(sel_text, &txt_style);
+    let txt_col = ui.surface.text_color().fade(0.90 + 0.10 * hov);
+    let chev_col = ui.surface.secondary_color().lerp(accent, if is_open { 0.85 } else { 0.25 * hov });
+
+    {
+        let mut p = ui.painter();
+        let fill = pal.surface_tint.alpha(if dark {
+            0.048 + 0.036 * hov + if is_open { 0.025 } else { 0.0 }
+        } else {
+            0.042 + 0.030 * hov + if is_open { 0.020 } else { 0.0 }
+        });
+        let border = if is_open {
+            accent.alpha(0.54)
+        } else {
+            pal.border_tint.alpha(if dark {
+                0.11 + 0.09 * hov
+            } else {
+                0.12 + 0.09 * hov
+            })
+        };
+        p.fill(rect, 6.0, fill);
+        p.stroke(rect, 6.0, 1.0, border);
+        let spec = Rect::from_min_size(
+            vec2(rect.min.x + 8.0, rect.min.y + 0.6),
+            vec2((rect.width() - 16.0).max(0.0), 1.0),
+        );
+        p.fill(spec, 0.0, pal.spec_tint.alpha(if dark { 0.12 } else { 0.62 }));
+        p.text(
+            vec2(rect.min.x + 11.0, rect.center().y - txt_layout.size.y * 0.5),
+            &txt_layout,
+            txt_col,
+        );
+        p.icon(
+            vec2(rect.max.x - 14.0, rect.center().y),
+            12.0,
+            if is_open {
+                Icon::ChevronUp
+            } else {
+                Icon::ChevronDown
+            },
+            chev_col,
+        );
+    }
+
+    // Animate smooth spring open/close (zero sluggish iOS pinch/pour!)
+    let dt = ui.ctx.dt;
+    let target_open = if is_open { 1.0 } else { 0.0 };
+    if st
+        .open_t
+        .step_within(target_open, Tuning::new(0.13, 1.0), dt, 0.005)
+    {
+        ui.ctx.request_repaint();
+    }
+    let open_v = st.open_t.value.clamp(0.0, 1.0);
+    let mut changed = false;
+
+    if is_open || open_v > 0.02 {
+        let row_h = 30.0f32;
+        let pad = 5.0f32;
+        let total_rows_h = options.len() as f32 * row_h;
+        let max_list_h = 240.0f32;
+        let list_h = total_rows_h.min(max_list_h);
+        let full_h = list_h + pad * 2.0;
+        let panel_w = width.max(200.0).min(ui.ctx.screen.width() - 24.0);
+
+        let room_below = ui.ctx.screen.max.y - rect.max.y - 12.0;
+        let open_above = room_below < full_h && rect.min.y > full_h + 16.0;
+
+        let panel_x = rect
+            .min
+            .x
+            .clamp(ui.ctx.screen.min.x + 10.0, (ui.ctx.screen.max.x - panel_w - 10.0).max(10.0));
+        let anim_h = (full_h * (0.72 + 0.28 * open_v)).max(24.0);
+        let panel_y = if open_above {
+            rect.min.y - 5.0 - anim_h
+        } else {
+            rect.max.y + 5.0
+        };
+        let panel_rect = Rect::from_min_size(vec2(panel_x, panel_y), vec2(panel_w, anim_h));
+        let list_rect = Rect::from_min_size(
+            vec2(panel_rect.min.x + pad, panel_rect.min.y + pad),
+            vec2(panel_w - pad * 2.0, (anim_h - pad * 2.0).max(1.0)),
+        );
+
+        let pop_layer = ui.ctx.layer(id.with("picker-pop"), rust_glass::context::Order::Popup);
+
+        // Dismiss on Escape or click outside trigger + panel (after opening frame!)
+        if is_open && ui.ctx.frame > st.opened_frame {
+            let outside_click = ui.ctx.pressed_outside(panel_rect)
+                && !ui.ctx.input.pointer.is_some_and(|pt| rect.contains(pt));
+            if ui.ctx.input.take_key(rust_glass::input::Key::Escape) || outside_click {
+                is_open = false;
+                ui.ctx.set_popup(id, false);
+            } else if ui.ctx.input.take_key(rust_glass::input::Key::Down) {
+                st.kb_idx = (st.kb_idx + 1).min(options.len() - 1);
+                let row_y = st.kb_idx as f32 * row_h;
+                if row_y + row_h > st.scroll_target + list_h {
+                    st.scroll_target = (row_y + row_h - list_h).max(0.0);
+                }
+                ui.ctx.request_repaint();
+            } else if ui.ctx.input.take_key(rust_glass::input::Key::Up) {
+                st.kb_idx = st.kb_idx.saturating_sub(1);
+                let row_y = st.kb_idx as f32 * row_h;
+                if row_y < st.scroll_target {
+                    st.scroll_target = row_y;
+                }
+                ui.ctx.request_repaint();
+            } else if ui.ctx.input.take_key(rust_glass::input::Key::Enter) {
+                if *selected != st.kb_idx {
+                    *selected = st.kb_idx;
+                    changed = true;
+                }
+                is_open = false;
+                ui.ctx.set_popup(id, false);
+            }
+        }
+
+        // Smooth wheel scrolling inside long picker lists (e.g. 18 TinyASR language packs)
+        let max_scroll = (total_rows_h - list_h).max(0.0);
+        if is_open && max_scroll > 0.5 {
+            let wheel = ui.ctx.scroll_area_axes(
+                id.with("picker-scroll"),
+                panel_rect,
+                pop_layer,
+                false,
+                true,
+            );
+            if wheel.y != 0.0 {
+                st.scroll_target = (st.scroll_target - wheel.y).clamp(0.0, max_scroll);
+                ui.ctx.request_repaint();
+            }
+        }
+        st.scroll_target = st.scroll_target.clamp(0.0, max_scroll);
+        if st
+            .scroll
+            .step_within(st.scroll_target, Tuning::new(0.14, 1.0), dt, 0.25)
+        {
+            ui.ctx.request_repaint();
+        }
+        let scroll_y = st.scroll.value;
+
+        // Register panel hit blocker + per-row interactive hits on Order::Popup layer
+        let mut hovered_row: Option<usize> = None;
+        let mut clicked_row: Option<usize> = None;
+        if is_open && open_v > 0.35 {
+            for idx in 0..options.len() {
+                let ry = list_rect.min.y + idx as f32 * row_h - scroll_y;
+                if ry + row_h < list_rect.min.y - 2.0 || ry > list_rect.max.y + 2.0 {
+                    continue;
+                }
+                let row_r = Rect::from_min_size(vec2(list_rect.min.x, ry), vec2(list_rect.width(), row_h));
+                let row_resp = ui.ctx.interact(
+                    id.with(("row", idx)),
+                    row_r,
+                    list_rect,
+                    pop_layer,
+                    Sense::Click,
+                );
+                if row_resp.hovered {
+                    hovered_row = Some(idx);
+                    st.kb_idx = idx;
+                    ui.ctx.cursor = Cursor::Pointer;
+                }
+                if row_resp.clicked {
+                    clicked_row = Some(idx);
+                }
+            }
+            // Catch stray clicks inside panel frame without leaking through to widgets underneath
+            let _ = ui.ctx.interact(
+                id.with("panel-catch"),
+                panel_rect,
+                ui.ctx.screen,
+                pop_layer,
+                Sense::Hover,
+            );
+        }
+
+        if let Some(pick) = clicked_row {
+            if *selected != pick {
+                *selected = pick;
+                changed = true;
+            }
+            ui.ctx.set_popup(id, false);
+        }
+
+        // Gliding Liquid Glass highlight bar (exact same critically-damped glide as top_glass_nav!)
+        let focus_idx = hovered_row.unwrap_or(st.kb_idx.min(options.len() - 1));
+        let target_hy = focus_idx as f32 * row_h;
+        if st
+            .highlight_y
+            .step_within(target_hy, Tuning::new(0.11, 1.0), dt, 0.25)
+        {
+            ui.ctx.request_repaint();
+        }
+
+        let panel_mat = Material {
+            refraction: 18.0,
+            depth: 10.0,
+            dispersion: 0.42,
+            blur: 8.0,
+            haze: 0.16,
+            rim: 0.84,
+            rim_width: 0.95,
+            shadow: 0.22,
+            shadow_radius: 18.0,
+            shadow_y: 8.0,
+            tint: Some(if dark {
+                pal.bg_top.alpha(0.84)
+            } else {
+                Color::WHITE.alpha(0.88)
+            }),
+            ..Material::CLEAR
+        };
+        let mut panel_glass = Glass::new(panel_rect, 8.0, panel_mat);
+        panel_glass.darkness = Some(if dark { 1.0 } else { 0.0 });
+
+        let hi_y = list_rect.min.y + st.highlight_y.value - scroll_y;
+        let hi_rect = Rect::from_min_size(vec2(list_rect.min.x, hi_y), vec2(list_rect.width(), row_h));
+        let hi_mat = Material {
+            refraction: 20.0,
+            depth: 9.0,
+            dispersion: 0.85,
+            across_dispersion: 0.45,
+            blur: 2.0,
+            haze: 0.0,
+            rim: 0.88,
+            rim_width: 0.9,
+            shadow: 0.10,
+            shadow_radius: 8.0,
+            shadow_y: 2.0,
+            tint: Some(if dark {
+                pal.surface_tint.alpha(0.11)
+            } else {
+                Color::WHITE.alpha(0.76)
+            }),
+            ..Material::CLEAR
+        };
+        let mut hi_glass = Glass::new(hi_rect, 6.0, hi_mat);
+        hi_glass.darkness = Some(if dark { 1.0 } else { 0.0 });
+
+        // Pre-layout only visible rows for crisp 120 FPS performance
+        let row_layouts: Vec<(usize, Rect, _)> = (0..options.len())
+            .filter_map(|idx| {
+                let ry = list_rect.min.y + idx as f32 * row_h - scroll_y;
+                if ry + row_h < list_rect.min.y - 2.0 || ry > list_rect.max.y + 2.0 {
+                    return None;
+                }
+                let row_r = Rect::from_min_size(vec2(list_rect.min.x, ry), vec2(list_rect.width(), row_h));
+                let l_style = TextStyle::new(12.0)
+                    .weight(if idx == *selected || idx == focus_idx {
+                        Weight::Semibold
+                    } else {
+                        Weight::Regular
+                    })
+                    .truncate((list_rect.width() - 34.0).max(24.0));
+                let layout = ui.layout_text(options[idx], &l_style);
+                Some((idx, row_r, layout))
+            })
+            .collect();
+
+        let text_primary = ui.surface.text_color();
+        let text_quiet = ui.surface.secondary_color().fade(0.84);
+        let screen = ui.ctx.screen;
+
+        // Paint floating glass dropdown + gliding prism highlight on Order::Popup
+        {
+            let mut p = ui.ctx.painter(pop_layer, screen);
+            p.opacity = open_v;
+            p.shadow(
+                panel_rect.expand(1.0),
+                8.0,
+                16.0,
+                Color::BLACK.alpha(if dark { 0.48 } else { 0.16 }),
+            );
+            p.glass(&panel_glass);
+            p.stroke(
+                panel_rect,
+                8.0,
+                1.0,
+                pal.border_tint.alpha(if dark { 0.16 } else { 0.14 }),
+            );
+            let spec = Rect::from_min_size(
+                vec2(panel_rect.min.x + 12.0, panel_rect.min.y + 0.6),
+                vec2((panel_rect.width() - 24.0).max(0.0), 1.0),
+            );
+            p.fill(spec, 0.0, pal.spec_tint.alpha(if dark { 0.22 } else { 0.90 }));
+        }
+
+        // Clipped list interior with gliding Liquid Glass prism + glowing left accent rail!
+        {
+            let mut p = ui.ctx.painter(pop_layer, list_rect);
+            p.opacity = open_v;
+
+            if hi_rect.max.y >= list_rect.min.y && hi_rect.min.y <= list_rect.max.y {
+                p.glass(&hi_glass);
+                p.stroke(hi_rect, 6.0, 0.9, accent.alpha(0.38));
+                let rail = Rect::from_center_size(
+                    vec2(hi_rect.min.x + 3.0, hi_rect.center().y),
+                    vec2(2.4, 15.0),
+                );
+                p.shadow(rail.expand(1.5), Corner::Capsule, 5.0, accent.alpha(0.55));
+                p.fill(rail, Corner::Capsule, accent);
+            }
+
+            for (idx, row_r, layout) in &row_layouts {
+                let is_sel = *idx == *selected;
+                let is_hi = *idx == focus_idx;
+                let col = if is_sel || is_hi {
+                    text_primary
+                } else {
+                    text_quiet
+                };
+                p.text(
+                    vec2(row_r.min.x + 12.0, row_r.center().y - layout.size.y * 0.5),
+                    layout,
+                    col,
+                );
+                if is_sel {
+                    p.icon(
+                        vec2(row_r.max.x - 14.0, row_r.center().y),
+                        12.0,
+                        Icon::Check,
+                        accent,
+                    );
+                }
+            }
+        }
+    }
+
+    ui.ctx.set(id.with("motion"), st);
+    if changed {
+        ui.ctx.request_relayout();
+    }
+    changed
+}
 /// Restrained uppercase tracked section micro-heading with warm studio amber signature.
 pub fn micro_section_label(ui: &mut Ui, text: &str) {
     let style = TextStyle::new(10.5).weight(Weight::Semibold);
@@ -691,41 +1122,46 @@ pub fn subtle_surface_id<R>(
 
 fn subtle_surface_inner<R>(ui: &mut Ui, id: Id, pad: Vec2, f: impl FnOnce(&mut Ui) -> R) -> R {
     let w = ui.available_width();
-    let cursor_y0 = ui.cursor.y;
-    let default_y_off = if ui.used().height() > 0.0 {
+    let gap = if ui.used().height() > 0.0 {
         ui.spacing
     } else {
         0.0
     };
-    let (prev_y_off, prev_h) = ui
+    let start = vec2(ui.cursor.x, ui.cursor.y + gap);
+    let inner_max = Rect {
+        min: start + pad,
+        max: vec2((start.x + w - pad.x).max(start.x + pad.x + 1.0), start.y + 1.0e5),
+    };
+    // Lay out content FIRST so we know the 100% exact card height on this very pass —
+    // zero stale cached height, zero 1-frame border pop, and zero extra relayout pass!
+    let (out, used) = ui.in_rect_sized(id.with("body"), inner_max, f);
+    let total_h = (used.y + pad.y * 2.0).max(20.0);
+    let bg_rect = ui.allocate_min(vec2(w, total_h), vec2(w.min(120.0), total_h));
+
+    let bg_layer = ui
         .ctx
-        .try_get::<(f32, f32)>(id.with("geom"))
-        .unwrap_or((default_y_off, 44.0));
-    let bg_rect = Rect::from_min_size(
-        vec2(ui.cursor.x, cursor_y0 + prev_y_off),
-        vec2(w, prev_h.max(20.0)),
-    );
+        .layer(Id::new("page-card-backings"), rust_glass::context::Order::Background);
     let dark = ui.ctx.theme.dark;
     let pal = active_palette(ui.ctx);
     let fill_col = pal.surface_tint.alpha(if dark { 0.032 } else { 0.028 });
     let stroke_col = pal.border_tint.alpha(if dark { 0.082 } else { 0.080 });
     let top_spec = pal.spec_tint.alpha(if dark { 0.11 } else { 0.55 });
+    let clip = ui.clip;
+    let mask = ui.mask;
+    let opacity = ui.opacity;
     {
-        let mut p = ui.painter();
-        p.fill(bg_rect, 10.0, fill_col);
-        p.stroke(bg_rect, 10.0, 1.0, stroke_col);
-        // Subtle architectural top specular catchlight
-        let spec_r = Rect::from_min_size(
-            vec2(bg_rect.min.x + 12.0, bg_rect.min.y + 0.5),
-            vec2((bg_rect.width() - 24.0).max(0.0), 1.0),
-        );
-        p.fill(spec_r, 0.0, top_spec);
-    }
-    let (out, rect) = ui.scope_id(id.with("body"), |ui| ui.padded(pad, f));
-    let actual_y_off = rect.min.y - cursor_y0;
-    if (rect.height() - prev_h).abs() > 0.5 || (actual_y_off - prev_y_off).abs() > 0.5 {
-        ui.ctx.set(id.with("geom"), (actual_y_off, rect.height()));
-        ui.ctx.request_relayout();
+        let mut p = ui.ctx.painter(bg_layer, clip);
+        p.opacity = opacity;
+        p.with_mask(mask, |p| {
+            p.fill(bg_rect, 10.0, fill_col);
+            p.stroke(bg_rect, 10.0, 1.0, stroke_col);
+            // Subtle architectural top specular catchlight
+            let spec_r = Rect::from_min_size(
+                vec2(bg_rect.min.x + 12.0, bg_rect.min.y + 0.5),
+                vec2((bg_rect.width() - 24.0).max(0.0), 1.0),
+            );
+            p.fill(spec_r, 0.0, top_spec);
+        });
     }
     out
 }
@@ -1360,14 +1796,15 @@ fn apply_native_taskbar_icon(_hwnd: isize) {}
 fn install_frameless_resize_subclass(hwnd: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_STYLE, GWLP_WNDPROC, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_MINIMIZEBOX, WS_THICKFRAME,
+        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+        WS_THICKFRAME,
     };
     if hwnd == 0 || ORIG_MAIN_WNDPROC.load(Ordering::Acquire) != 0 {
         return;
     }
     unsafe {
         let style = GetWindowLongPtrW(hwnd as _, GWL_STYLE);
-        let next_style = style | (WS_THICKFRAME | WS_MINIMIZEBOX) as isize;
+        let next_style = style | (WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX) as isize;
         SetWindowLongPtrW(hwnd as _, GWL_STYLE, next_style);
         let prev = SetWindowLongPtrW(
             hwnd as _,
@@ -1397,28 +1834,47 @@ unsafe extern "system" fn frameless_main_wndproc(
     lparam: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, DefWindowProcW, GWL_STYLE, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
         HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, MINMAXINFO,
-        STYLESTRUCT, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCHITTEST, WM_SETTINGCHANGE,
-        WM_STYLECHANGING, WNDPROC, WS_MINIMIZEBOX, WS_THICKFRAME,
+        NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, STYLESTRUCT, WM_GETMINMAXINFO, WM_NCCALCSIZE,
+        WM_NCHITTEST, WM_SETTINGCHANGE, WM_SIZE, WM_STYLECHANGING, WNDPROC, WS_MAXIMIZEBOX,
+        WS_MINIMIZEBOX, WS_THICKFRAME,
     };
 
     match msg {
         WM_STYLECHANGING if wparam == GWL_STYLE as usize => {
-            // Keep WS_THICKFRAME | WS_MINIMIZEBOX intact even when winit reapplies
-            // undecorated styles on show/min_size updates, enabling native 8-edge resize!
+            // Keep WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX intact even when winit
+            // reapplies undecorated styles, enabling native 8-edge resize + full-window maximize!
             let ss = lparam as *mut STYLESTRUCT;
             if !ss.is_null() {
                 unsafe {
-                    (*ss).styleNew |= WS_THICKFRAME | WS_MINIMIZEBOX;
+                    (*ss).styleNew |= WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
                 }
             }
         }
         WM_NCCALCSIZE if wparam != 0 => {
-            // Suppress Windows non-client frame completely while keeping WS_THICKFRAME resizing
-            // and Windows 11 native DWM rounded corners + shadow!
+            // Suppress Windows non-client frame completely; when maximized, clamp client rect
+            // cleanly to the active monitor's work area so nothing bleeds off-screen or under
+            // the taskbar!
+            if unsafe { IsZoomed(hwnd) } != 0 {
+                let params = lparam as *mut NCCALCSIZE_PARAMS;
+                if !params.is_null() {
+                    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+                    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                    if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
+                        unsafe {
+                            (*params).rgrc[0] = mi.rcWork;
+                        }
+                    }
+                }
+            }
             return 0;
         }
         WM_GETMINMAXINFO => {
@@ -1429,10 +1885,31 @@ unsafe extern "system" fn frameless_main_wndproc(
                 unsafe {
                     (*mmi).ptMinTrackSize.x = (760.0 * scale).round() as i32;
                     (*mmi).ptMinTrackSize.y = (520.0 * scale).round() as i32;
-                    (*mmi).ptMaxTrackSize.x = (1680.0 * scale).round() as i32;
-                    (*mmi).ptMaxTrackSize.y = (1140.0 * scale).round() as i32;
+                }
+                let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
+                    unsafe {
+                        (*mmi).ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                        (*mmi).ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+                        (*mmi).ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+                        (*mmi).ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+                    }
                 }
                 return 0;
+            }
+        }
+        WM_SIZE => {
+            // Square corners when maximized (full-window) and restore Win11 rounded corners when normal.
+            let pref: u32 = if wparam == SIZE_MAXIMIZED as usize { 1 } else { 2 };
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd as _,
+                    33,
+                    &pref as *const u32 as *const _,
+                    std::mem::size_of::<u32>() as u32,
+                );
             }
         }
         WM_NCHITTEST if unsafe { IsZoomed(hwnd) } == 0 => {
@@ -1577,6 +2054,157 @@ pub fn spawn_pick_local_model_dialog(
 ) {
 }
 
+/// Open a native Windows file picker for importing a `.json` vocabulary preset.
+#[cfg(windows)]
+pub fn spawn_pick_vocab_import_dialog(
+    owner_hwnd: isize,
+    initial_dir: PathBuf,
+    result_slot: Arc<Mutex<Option<PathBuf>>>,
+    waker_slot: Arc<Mutex<Option<Waker>>>,
+) {
+    std::thread::Builder::new()
+        .name("murmur-vocab-import-picker".into())
+        .spawn(move || {
+            use windows_sys::Win32::UI::Controls::Dialogs::{
+                GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+                OPENFILENAMEW,
+            };
+            let filter: Vec<u16> =
+                "Murmur Vocabulary Presets (*.json)\0*.json\0All Files (*.*)\0*.*\0\0"
+                    .encode_utf16()
+                    .collect();
+            let title: Vec<u16> = "Import Vocabulary Preset (.json)\0"
+                .encode_utf16()
+                .collect();
+            let init_dir_w: Vec<u16> = initial_dir
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut file_buf = vec![0u16; 4096];
+
+            let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+            ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+            ofn.hwndOwner = owner_hwnd as _;
+            ofn.lpstrFilter = filter.as_ptr();
+            ofn.nFilterIndex = 1;
+            ofn.lpstrFile = file_buf.as_mut_ptr();
+            ofn.nMaxFile = file_buf.len() as u32;
+            ofn.lpstrInitialDir = init_dir_w.as_ptr();
+            ofn.lpstrTitle = title.as_ptr();
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+            let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+            if ok != 0 {
+                let len = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                if len > 0 {
+                    let chosen = PathBuf::from(String::from_utf16_lossy(&file_buf[..len]));
+                    *result_slot.lock() = Some(chosen);
+                    if let Some(ref w) = *waker_slot.lock() {
+                        w.wake();
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+#[cfg(not(windows))]
+pub fn spawn_pick_vocab_import_dialog(
+    _owner_hwnd: isize,
+    _initial_dir: PathBuf,
+    _result_slot: Arc<Mutex<Option<PathBuf>>>,
+    _waker_slot: Arc<Mutex<Option<Waker>>>,
+) {
+}
+
+/// Export target metadata paired with the chosen save path from the native Save dialog.
+#[derive(Clone, Debug)]
+pub struct VocabExportRequest {
+    pub builtin_id: Option<String>,
+    pub custom_pack_idx: Option<usize>,
+    pub path: PathBuf,
+}
+
+/// Open a native Windows Save dialog for exporting any built-in or custom vocabulary preset as JSON.
+#[cfg(windows)]
+pub fn spawn_pick_vocab_export_dialog(
+    owner_hwnd: isize,
+    initial_dir: PathBuf,
+    suggested_name: String,
+    builtin_id: Option<String>,
+    custom_pack_idx: Option<usize>,
+    result_slot: Arc<Mutex<Option<VocabExportRequest>>>,
+    waker_slot: Arc<Mutex<Option<Waker>>>,
+) {
+    std::thread::Builder::new()
+        .name("murmur-vocab-export-picker".into())
+        .spawn(move || {
+            use windows_sys::Win32::UI::Controls::Dialogs::{
+                GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+                OPENFILENAMEW,
+            };
+            let filter: Vec<u16> =
+                "Murmur Vocabulary Preset (*.json)\0*.json\0All Files (*.*)\0*.*\0\0"
+                    .encode_utf16()
+                    .collect();
+            let def_ext: Vec<u16> = "json\0".encode_utf16().collect();
+            let title: Vec<u16> = "Export Vocabulary Preset (.json)\0"
+                .encode_utf16()
+                .collect();
+            let init_dir_w: Vec<u16> = initial_dir
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut file_buf = vec![0u16; 4096];
+            for (i, ch) in suggested_name.encode_utf16().take(240).enumerate() {
+                file_buf[i] = ch;
+            }
+
+            let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+            ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+            ofn.hwndOwner = owner_hwnd as _;
+            ofn.lpstrFilter = filter.as_ptr();
+            ofn.nFilterIndex = 1;
+            ofn.lpstrDefExt = def_ext.as_ptr();
+            ofn.lpstrFile = file_buf.as_mut_ptr();
+            ofn.nMaxFile = file_buf.len() as u32;
+            ofn.lpstrInitialDir = init_dir_w.as_ptr();
+            ofn.lpstrTitle = title.as_ptr();
+            ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+            let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+            if ok != 0 {
+                let len = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                if len > 0 {
+                    let chosen = PathBuf::from(String::from_utf16_lossy(&file_buf[..len]));
+                    *result_slot.lock() = Some(VocabExportRequest {
+                        builtin_id,
+                        custom_pack_idx,
+                        path: chosen,
+                    });
+                    if let Some(ref w) = *waker_slot.lock() {
+                        w.wake();
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+#[cfg(not(windows))]
+pub fn spawn_pick_vocab_export_dialog(
+    _owner_hwnd: isize,
+    _initial_dir: PathBuf,
+    _suggested_name: String,
+    _builtin_id: Option<String>,
+    _custom_pack_idx: Option<usize>,
+    _result_slot: Arc<Mutex<Option<VocabExportRequest>>>,
+    _waker_slot: Arc<Mutex<Option<Waker>>>,
+) {
+}
+
 #[cfg(windows)]
 fn begin_native_window_drag(hwnd: isize) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
@@ -1606,6 +2234,40 @@ fn minimize_native_window(hwnd: isize) {
 
 #[cfg(not(windows))]
 fn minimize_native_window(_hwnd: isize) {}
+
+#[cfg(windows)]
+fn is_native_window_maximized(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd as _) != 0 }
+}
+
+#[cfg(not(windows))]
+fn is_native_window_maximized(_hwnd: isize) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn toggle_maximize_native_window(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsZoomed, SW_MAXIMIZE, SW_RESTORE, ShowWindow,
+    };
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let cmd = if IsZoomed(hwnd as _) != 0 {
+            SW_RESTORE
+        } else {
+            SW_MAXIMIZE
+        };
+        ShowWindow(hwnd as _, cmd);
+    }
+}
+
+#[cfg(not(windows))]
+fn toggle_maximize_native_window(_hwnd: isize) {}
 
 // ---------- Pages & App State ----------
 
@@ -1655,15 +2317,28 @@ pub struct MurmurApp {
     pub history_search: String,
     pub history_filter: usize,
     pub expanded_history_ids: HashSet<i64>,
+    pub editing_history_id: Option<i64>,
+    pub editing_history_buf: String,
+    pub editing_history_undo: Vec<String>,
+    pub editing_history_redo: Vec<String>,
+    pub editing_history_last_snap: String,
+    pub storage_warning_dismissed: bool,
+    pub old_unstarred_30d: (usize, u64),
     pub mic_devices: Vec<String>,
     mic_devices_loaded: bool,
 
     // Vocabulary, Settings & Models UI state
     pub settings_tab: usize, // 0 = Dictation, 1 = Appearance, 2 = Privacy, 3 = System
+    pub capturing_note_hotkey: bool,
     pub vocab_tab: usize,    // 0 = Replacements, 1 = Hotwords, 2 = Vocab Packs
     pub vocab_search: String,
     pub vocab_creating_pack: bool,
     pub vocab_inspect_builtin: Option<&'static str>,
+    pub vocab_builtin_new_term: String,
+    pub vocab_builtin_new_spoken: String,
+    pub vocab_builtin_new_written: String,
+    pub vocab_import_path: Arc<Mutex<Option<PathBuf>>>,
+    pub vocab_export_req: Arc<Mutex<Option<VocabExportRequest>>>,
     pub selected_pack_idx: usize,
     pub new_pack_name: String,
     pub pack_new_term: String,
@@ -1693,8 +2368,9 @@ pub struct MurmurApp {
 
 impl MurmurApp {
     pub fn new(core: Arc<AppCore>, enable_tray: bool, initially_visible: bool) -> Self {
-        let history_items = core.history.list("", false, 80);
+        let history_items = core.history.list("", false, 2000);
         let storage_stats = core.history.stats();
+        let old_unstarred_30d = core.history.count_unstarred_older_than_days(30);
         let host_queue = Arc::new(Mutex::new(VecDeque::new()));
         let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
         let tray_slot: Arc<Mutex<Option<TrayController>>> = Arc::new(Mutex::new(None));
@@ -1749,13 +2425,26 @@ impl MurmurApp {
                 history_search: String::new(),
                 history_filter: 0,
                 expanded_history_ids: HashSet::new(),
+                editing_history_id: None,
+                editing_history_buf: String::new(),
+                editing_history_undo: Vec::new(),
+                editing_history_redo: Vec::new(),
+                editing_history_last_snap: String::new(),
+                storage_warning_dismissed: false,
+                old_unstarred_30d,
                 mic_devices: Vec::new(),
                 mic_devices_loaded: false,
                 settings_tab: 0,
+                capturing_note_hotkey: false,
                 vocab_tab: 0,
                 vocab_search: String::new(),
                 vocab_creating_pack: false,
                 vocab_inspect_builtin: None,
+                vocab_builtin_new_term: String::new(),
+                vocab_builtin_new_spoken: String::new(),
+                vocab_builtin_new_written: String::new(),
+                vocab_import_path: Arc::new(Mutex::new(None)),
+                vocab_export_req: Arc::new(Mutex::new(None)),
                 selected_pack_idx: 0,
                 new_pack_name: String::new(),
                 pack_new_term: String::new(),
@@ -1810,6 +2499,7 @@ impl MurmurApp {
                 dark_mode: dark_now,
                 color_theme: s.color_theme,
                 auto_lid_enabled: s.auto_bilingual_en_ar,
+                launch_at_startup: s.launch_at_startup,
                 status,
                 hotkey: s.hotkey.clone(),
             });
@@ -1831,8 +2521,9 @@ impl MurmurApp {
 
     pub fn refresh_history(&mut self) {
         let starred_only = self.history_filter == 1;
-        self.history_items = self.core.history.list(&self.history_search, starred_only, 200);
+        self.history_items = self.core.history.list(&self.history_search, starred_only, 2000);
         self.storage_stats = self.core.history.stats();
+        self.old_unstarred_30d = self.core.history.count_unstarred_older_than_days(30);
     }
 
     pub fn ensure_mic_devices(&mut self) {
@@ -1919,6 +2610,9 @@ impl MurmurApp {
             if self.main_hwnd != 0 {
                 apply_frameless_dwm_style(self.main_hwnd, dark_mode, color_theme);
             }
+            self.core
+                .quick_note
+                .apply_theme(dark_mode, palette_accent_rgb(color_theme, dark_mode));
             self.sync_tray_menu_state();
         }
     }
@@ -1929,44 +2623,52 @@ impl MurmurApp {
     fn draw_canvas(&self, ctx: &mut Context) {
         let screen = ctx.screen.expand(48.0);
         let pal = active_palette(ctx);
-        let mut bg = ctx.background();
+        {
+            let mut bg = ctx.background();
 
-        bg.gradient(screen, 0.0, pal.bg_top, pal.bg_bot, vec2(0.25, 1.0));
-        // Upper ambient optical refraction pool beneath the floating glass nav deck
-        bg.shadow(
-            Rect::from_center_size(
-                vec2(screen.min.x + screen.width() * 0.50, screen.min.y + 38.0),
-                vec2(screen.width() * 0.42, 140.0),
-            ),
-            Corner::Capsule,
-            140.0,
-            pal.pool_top,
-        );
-        // Secondary depth pool (lower right)
-        bg.shadow(
-            Rect::from_center_size(
-                vec2(
-                    screen.min.x + screen.width() * 0.84,
-                    screen.min.y + screen.height() * 0.80,
+            bg.gradient(screen, 0.0, pal.bg_top, pal.bg_bot, vec2(0.25, 1.0));
+            // Upper ambient optical refraction pool beneath the floating glass nav deck
+            bg.shadow(
+                Rect::from_center_size(
+                    vec2(screen.min.x + screen.width() * 0.50, screen.min.y + 38.0),
+                    vec2(screen.width() * 0.42, 140.0),
                 ),
-                vec2(screen.width() * 0.36, screen.height() * 0.32),
-            ),
-            Corner::Capsule,
-            165.0,
-            pal.pool_br,
-        );
-        // Subtle grounding warmth/mineral pool (lower left)
-        bg.shadow(
-            Rect::from_center_size(
-                vec2(
-                    screen.min.x + screen.width() * 0.14,
-                    screen.min.y + screen.height() * 0.84,
+                Corner::Capsule,
+                140.0,
+                pal.pool_top,
+            );
+            // Secondary depth pool (lower right)
+            bg.shadow(
+                Rect::from_center_size(
+                    vec2(
+                        screen.min.x + screen.width() * 0.84,
+                        screen.min.y + screen.height() * 0.80,
+                    ),
+                    vec2(screen.width() * 0.36, screen.height() * 0.32),
                 ),
-                vec2(screen.width() * 0.30, screen.height() * 0.28),
-            ),
-            Corner::Capsule,
-            150.0,
-            pal.pool_bl,
+                Corner::Capsule,
+                165.0,
+                pal.pool_br,
+            );
+            // Subtle grounding warmth/mineral pool (lower left)
+            bg.shadow(
+                Rect::from_center_size(
+                    vec2(
+                        screen.min.x + screen.width() * 0.14,
+                        screen.min.y + screen.height() * 0.84,
+                    ),
+                    vec2(screen.width() * 0.30, screen.height() * 0.28),
+                ),
+                Corner::Capsule,
+                150.0,
+                pal.pool_bl,
+            );
+        }
+        // Keep card-backing layer permanently stacked right above the canvas gradient
+        // and strictly behind Order::Content so cards NEVER flash stale heights!
+        let _ = ctx.layer(
+            Id::new("page-card-backings"),
+            rust_glass::context::Order::Background,
         );
     }
 
@@ -1997,9 +2699,11 @@ impl MurmurApp {
                 }
                 HostRequest::Quit => {
                     self.allow_exit.store(true, Ordering::SeqCst);
+                    self.core.history.checkpoint();
                     if let Some(hk) = self.core.hotkeys() {
                         hk.shutdown();
                     }
+                    self.core.quick_note.destroy();
                     self.core.overlay.hide();
                     if let Some(ref tray) = *self.tray.lock() {
                         tray.destroy_now();
@@ -2021,8 +2725,10 @@ impl MurmurApp {
         let mut theme_toggled = false;
         let mut want_toggle_rec = false;
         let mut want_minimize = false;
+        let mut want_toggle_maximize = false;
         let mut want_close = false;
         let mut next_page = self.page;
+        let is_maximized = is_native_window_maximized(self.main_hwnd);
 
         // Subtle drag layer underneath the interactive controls in the top bar!
         let drag_id = Id::new("frameless-topbar-drag");
@@ -2030,8 +2736,11 @@ impl MurmurApp {
 
         region(ctx, "top-bar", bar_rect, |ui| {
             // 1. Register full-bar drag background BEFORE child buttons so buttons win hits!
+            //    Double-click toggles full-window maximize/restore; single press starts OS drag!
             let drag_resp = ui.interact(drag_id, bar_rect, Sense::Press);
-            if drag_resp.pressed && main_hwnd != 0 {
+            if drag_resp.double_clicked && main_hwnd != 0 {
+                want_toggle_maximize = true;
+            } else if drag_resp.pressed && main_hwnd != 0 {
                 begin_native_window_drag(main_hwnd);
             }
 
@@ -2110,8 +2819,8 @@ impl MurmurApp {
                 }
             });
 
-            // 4. RIGHT: Minimal Theme Toggle + Frameless Minimize (`–`) + Close (`×`)
-            let right_w = 104.0;
+            // 4. RIGHT: Minimal Theme Toggle + Frameless Minimize (`–`) + Full-Window Maximize (`□`) + Close (`×`)
+            let right_w = 138.0;
             let right_rect = Rect::from_min_size(
                 vec2(bar_rect.max.x - EDGE_PAD - right_w, cy - 14.0),
                 vec2(right_w, 28.0),
@@ -2182,6 +2891,44 @@ impl MurmurApp {
                     p.fill(bar, Corner::Capsule, mcol);
                 }
 
+                // Maximize / Restore (`□`) micro-button
+                let max_r = ui.allocate_fixed(vec2(28.0, 28.0));
+                let max_id = ui.make_id("btn-max");
+                let xr = ui.interact(max_id, max_r, Sense::Click);
+                if xr.hovered {
+                    ui.ctx.cursor = Cursor::Pointer;
+                }
+                if xr.clicked {
+                    want_toggle_maximize = true;
+                }
+                let xh = ui.ctx.animate_bool(max_id.with("h"), xr.hovered, Tuning::SNAP);
+                let xcol = ui.surface.secondary_color().lerp(ui.surface.text_color(), xh);
+                {
+                    let mut p = ui.painter();
+                    if xh > 0.01 {
+                        p.fill(
+                            max_r,
+                            Corner::Capsule,
+                            if dark {
+                                Color::WHITE.alpha(0.08 * xh)
+                            } else {
+                                Color::BLACK.alpha(0.06 * xh)
+                            },
+                        );
+                    }
+                    let c = max_r.center();
+                    if is_maximized {
+                        // Crisp overlapping restore glyph
+                        let back = Rect::from_center_size(vec2(c.x + 1.5, c.y - 1.5), vec2(7.5, 7.5));
+                        let front = Rect::from_center_size(vec2(c.x - 1.5, c.y + 1.5), vec2(7.5, 7.5));
+                        p.stroke(back, 1.5, 1.2, xcol.fade(0.65));
+                        p.stroke(front, 1.5, 1.3, xcol);
+                    } else {
+                        let sq = Rect::from_center_size(c, vec2(9.2, 9.2));
+                        p.stroke(sq, 1.6, 1.35, xcol);
+                    }
+                }
+
                 // Close / Hide-to-Tray (`×`) micro-button
                 let cls_r = ui.allocate_fixed(vec2(28.0, 28.0));
                 let cls_id = ui.make_id("btn-close");
@@ -2243,6 +2990,9 @@ impl MurmurApp {
         }
         if want_minimize {
             minimize_native_window(self.main_hwnd);
+        }
+        if want_toggle_maximize {
+            toggle_maximize_native_window(self.main_hwnd);
         }
         if want_close {
             if close_to_tray && self.tray.lock().is_some() {
@@ -2322,6 +3072,7 @@ impl App for MurmurApp {
                     dark_mode: s.effective_dark_mode(),
                     color_theme: s.color_theme,
                     auto_lid_enabled: s.auto_bilingual_en_ar,
+                    launch_at_startup: s.launch_at_startup,
                     status: TrayStatus::Idle,
                     hotkey: s.hotkey.clone(),
                 }
@@ -2357,6 +3108,7 @@ impl App for MurmurApp {
                                 dark_mode: s.effective_dark_mode(),
                                 color_theme: s.color_theme,
                                 auto_lid_enabled: s.auto_bilingual_en_ar,
+                                launch_at_startup: s.launch_at_startup,
                                 status: st,
                                 hotkey: s.hotkey.clone(),
                             };
@@ -2384,12 +3136,65 @@ impl App for MurmurApp {
                             }
                         }
                     }
+                    TrayCommand::ToggleStartup => {
+                        let want = !core.settings.lock().launch_at_startup;
+                        let stage = core.ui_snapshot().stage;
+                        let st = match stage {
+                            CoordinatorStage::Recording => TrayStatus::Recording,
+                            CoordinatorStage::Transcribing | CoordinatorStage::Pasting => {
+                                TrayStatus::Transcribing
+                            }
+                            CoordinatorStage::Idle => TrayStatus::Idle,
+                        };
+                        match crate::startup::set_startup_enabled(want) {
+                            Ok(()) => {
+                                let menu_state = {
+                                    let mut s = core.settings.lock();
+                                    s.launch_at_startup = want;
+                                    TrayMenuState {
+                                        dark_mode: s.effective_dark_mode(),
+                                        color_theme: s.color_theme,
+                                        auto_lid_enabled: s.auto_bilingual_en_ar,
+                                        launch_at_startup: s.launch_at_startup,
+                                        status: st,
+                                        hotkey: s.hotkey.clone(),
+                                    }
+                                };
+                                core.save_settings();
+                                if let Some(ref t) = *tray_ref.lock() {
+                                    t.sync_menu_state(menu_state);
+                                }
+                                let msg = if want {
+                                    "Murmur will launch in tray at startup"
+                                } else {
+                                    "Removed from Windows startup"
+                                };
+                                core.overlay.show_toast(msg, false, 1800);
+                                if win_vis.load(Ordering::Acquire) {
+                                    let mut ql = q.lock();
+                                    ql.retain(|e| !matches!(e, HostRequest::Toast(_, _)));
+                                    ql.push_back(HostRequest::Toast(Some(Icon::Check), msg.into()));
+                                    drop(ql);
+                                    if let Some(ref w) = *wk.lock() {
+                                        w.wake();
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                log::warn!("Tray ToggleStartup failed: {e}");
+                                core.overlay
+                                    .show_toast(&format!("Startup toggle failed: {e}"), true, 2400);
+                            }
+                        }
+                    }
                     TrayCommand::Quit => {
                         log::info!("Quitting Murmur cleanly from system tray");
                         allow_exit.store(true, Ordering::SeqCst);
+                        core.history.checkpoint();
                         if let Some(hk) = core.hotkeys() {
                             hk.shutdown();
                         }
+                        core.quick_note.destroy();
                         core.overlay.hide();
                         if let Some(ref t) = *tray_ref.lock() {
                             t.destroy_now();
@@ -2425,9 +3230,11 @@ impl App for MurmurApp {
             }
             false
         } else {
+            self.core.history.checkpoint();
             if let Some(hk) = self.core.hotkeys() {
                 hk.shutdown();
             }
+            self.core.quick_note.destroy();
             self.core.overlay.hide();
             if let Some(ref t) = *self.tray.lock() {
                 t.destroy_now();

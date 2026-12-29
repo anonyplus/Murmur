@@ -36,6 +36,7 @@ pub enum TrayCommand {
     ShowDashboard,
     ToggleDictation,
     ToggleBilingual,
+    ToggleStartup,
     Quit,
 }
 
@@ -44,6 +45,7 @@ pub struct TrayMenuState {
     pub dark_mode: bool,
     pub color_theme: ColorTheme,
     pub auto_lid_enabled: bool,
+    pub launch_at_startup: bool,
     pub status: TrayStatus,
     pub hotkey: String,
 }
@@ -54,6 +56,7 @@ impl Default for TrayMenuState {
             dark_mode: true,
             color_theme: ColorTheme::Monochrome,
             auto_lid_enabled: true,
+            launch_at_startup: false,
             status: TrayStatus::Idle,
             hotkey: "Ctrl+Space".into(),
         }
@@ -250,7 +253,7 @@ const MENU_CARD_W: i32 = 258;
 const MENU_ROW_H: i32 = 34;
 const MENU_PAD_Y: i32 = 8;
 const MENU_SEP_H: i32 = 11;
-const MENU_CARD_H: i32 = MENU_PAD_Y * 2 + MENU_ROW_H * 4 + MENU_SEP_H;
+const MENU_CARD_H: i32 = MENU_PAD_Y * 2 + MENU_ROW_H * 5 + MENU_SEP_H;
 pub const MENU_WIN_W: i32 = MENU_CARD_W + MENU_SHADOW_PAD * 2;
 pub const MENU_WIN_H: i32 = MENU_CARD_H + MENU_SHADOW_PAD * 2;
 
@@ -261,13 +264,14 @@ fn menu_row_rect(idx: usize) -> (i32, i32, i32, i32) {
         0 => MENU_SHADOW_PAD + MENU_PAD_Y,
         1 => MENU_SHADOW_PAD + MENU_PAD_Y + MENU_ROW_H,
         2 => MENU_SHADOW_PAD + MENU_PAD_Y + MENU_ROW_H * 2,
-        _ => MENU_SHADOW_PAD + MENU_PAD_Y + MENU_ROW_H * 3 + MENU_SEP_H,
+        3 => MENU_SHADOW_PAD + MENU_PAD_Y + MENU_ROW_H * 3,
+        _ => MENU_SHADOW_PAD + MENU_PAD_Y + MENU_ROW_H * 4 + MENU_SEP_H,
     };
     (x0, y0, x1, y0 + MENU_ROW_H)
 }
 
 fn hit_test_menu_row(lx: i32, ly: i32) -> Option<usize> {
-    for idx in 0..4 {
+    for idx in 0..5 {
         let (x0, y0, x1, y1) = menu_row_rect(idx);
         if lx >= x0 && lx <= x1 && ly >= y0 && ly < y1 {
             return Some(idx);
@@ -306,7 +310,7 @@ fn render_menu_chrome_bgra(
     let card_hh = MENU_CARD_H as f32 * 0.5;
     let card_r = 14.0f32;
 
-    let sep_y = (MENU_SHADOW_PAD + MENU_PAD_Y + MENU_ROW_H * 3 + MENU_SEP_H / 2) as f32 + 0.5;
+    let sep_y = (MENU_SHADOW_PAD + MENU_PAD_Y + MENU_ROW_H * 4 + MENU_SEP_H / 2) as f32 + 0.5;
     let sep_x0 = (MENU_SHADOW_PAD + 14) as f32;
     let sep_x1 = (MENU_SHADOW_PAD + MENU_CARD_W - 14) as f32;
 
@@ -424,7 +428,7 @@ fn render_menu_chrome_bgra(
                 let hd = sd_rounded_rect(fx - rcx, fy - rcy, rhw, rhh, 8.5);
                 let hc = smoothstep(0.75, -0.75, hd);
                 if hc > 0.002 {
-                    let (hr, hg, hb, ha) = if hi == 3 {
+                    let (hr, hg, hb, ha) = if hi == 4 {
                         // Quit row gets delicate coral glass tint on hover!
                         (0.94, 0.27, 0.30, if dark { 0.22 } else { 0.14 })
                     } else if dark {
@@ -541,18 +545,47 @@ fn render_menu_chrome_bgra(
         );
     }
 
-    // Row 3: Quit subtle coral dot
-    let (rx3, ry3_0, _, ry3_1) = menu_row_rect(3);
+    // Row 3: Launch at Startup (Tray) — LIVE CHECKMARK BADGE on the right!
+    let (rx3, ry3_0, rx3_end, ry3_1) = menu_row_rect(3);
     let cy3 = (ry3_0 + ry3_1) as f32 * 0.5;
+    let boot_col = if state.launch_at_startup {
+        (0.31, 0.80, 0.77)
+    } else if dark {
+        (0.50, 0.48, 0.46)
+    } else {
+        (0.55, 0.53, 0.50)
+    };
+    draw_filled_circle_bgra(out_bgra, w, h, (rx3 + 14) as f32, cy3, 3.2, boot_col, 0.92);
+    let chk3_cx = (rx3_end - 16) as f32;
+    if state.launch_at_startup {
+        draw_filled_circle_bgra(out_bgra, w, h, chk3_cx, cy3, 8.8, (0.31, 0.80, 0.77), 0.22);
+        draw_checkmark_bgra(out_bgra, w, h, chk3_cx, cy3, (0.34, 0.86, 0.82));
+    } else {
+        draw_ring_circle_bgra(
+            out_bgra,
+            w,
+            h,
+            chk3_cx,
+            cy3,
+            6.5,
+            1.3,
+            if dark { (0.65, 0.72, 0.82) } else { (0.35, 0.40, 0.48) },
+            0.35,
+        );
+    }
+
+    // Row 4: Quit subtle coral dot
+    let (rx4, ry4_0, _, ry4_1) = menu_row_rect(4);
+    let cy4 = (ry4_0 + ry4_1) as f32 * 0.5;
     draw_filled_circle_bgra(
         out_bgra,
         w,
         h,
-        (rx3 + 14) as f32,
-        cy3,
+        (rx4 + 14) as f32,
+        cy4,
         3.2,
         (0.95, 0.36, 0.38),
-        if hovered_row == Some(3) { 0.98 } else { 0.68 },
+        if hovered_row == Some(4) { 0.98 } else { 0.68 },
     );
 }
 
@@ -873,7 +906,7 @@ mod win_popup_menu {
         } else {
             (0.38, 0.44, 0.54)
         };
-        let quit_rgb = if hovered_row == Some(3) {
+        let quit_rgb = if hovered_row == Some(4) {
             if dark {
                 (0.99, 0.56, 0.58)
             } else {
@@ -889,11 +922,12 @@ mod win_popup_menu {
             TrayStatus::Idle => "Start Dictation",
         };
 
-        let items: [(usize, &str, (f32, f32, f32)); 4] = [
+        let items: [(usize, &str, (f32, f32, f32)); 5] = [
             (0, "Open Murmur", primary_rgb),
             (1, dictate_label, primary_rgb),
             (2, "Auto Language Detection", primary_rgb),
-            (3, "Quit Murmur", quit_rgb),
+            (3, "Launch on Startup (Tray)", primary_rgb),
+            (4, "Quit Murmur", quit_rgb),
         ];
 
         for (idx, label, col) in items {
@@ -1206,6 +1240,7 @@ mod win_popup_menu {
                         0 => TrayCommand::ShowDashboard,
                         1 => TrayCommand::ToggleDictation,
                         2 => TrayCommand::ToggleBilingual,
+                        3 => TrayCommand::ToggleStartup,
                         _ => TrayCommand::Quit,
                     };
                     log::info!("Liquid tray menu clicked: {cmd:?}");

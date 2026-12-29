@@ -20,6 +20,7 @@ mod overlay;
 mod paste;
 mod pill_capture;
 mod portable;
+mod quick_note;
 mod settings;
 mod startup;
 mod storage_audio;
@@ -164,14 +165,20 @@ fn main() {
 
     let core = AppCore::new(paths).expect("AppCore init failed");
 
-    let initial_hotkey = core.settings.lock().hotkey.clone();
+    let (initial_hotkey, initial_note_hotkey) = {
+        let s = core.settings.lock();
+        (s.hotkey.clone(), s.note_hotkey.clone())
+    };
     let hk_core = Arc::clone(&core);
     let passive_core = Arc::clone(&core);
     match GlobalHotkeyService::start(
         &initial_hotkey,
+        &initial_note_hotkey,
         Arc::new(move |action| match action {
             HotkeyAction::DictationPressed(at) => hk_core.handle_hotkey_pressed(at),
             HotkeyAction::DictationReleased(at) => hk_core.handle_hotkey_released(at),
+            HotkeyAction::NoteDictationPressed(at) => hk_core.handle_note_hotkey_pressed(at),
+            HotkeyAction::NoteDictationReleased(at) => hk_core.handle_note_hotkey_released(at),
             HotkeyAction::CancelPressed => hk_core.cancel_active("Discarded (Esc)"),
         }),
         Arc::new(move |ev| match ev {
@@ -229,9 +236,12 @@ fn main() {
         title_bar_colors: Some([Color::hex(0xF5F6F8), Color::hex(0x08090B)]),
     };
 
+    let exit_core = Arc::clone(&core);
     if let Err(e) = rust_glass::run(options, app) {
         log::error!("rust-glass exited with error: {e}");
     }
+    exit_core.quick_note.destroy();
+    exit_core.history.checkpoint();
 }
 
 /// Verify TinyASR live streaming (feeding an existing WAV chunk-by-chunk if present),
@@ -593,6 +603,7 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
             dark_mode: dark_m,
             color_theme: theme_p,
             auto_lid_enabled: lid_on,
+            launch_at_startup: true,
             status: TrayStatus::Idle,
             hotkey: "Ctrl+Space".into(),
         };
