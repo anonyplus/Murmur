@@ -1,6 +1,6 @@
 [package]
 name = "murmur"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/anonyplus/Murmur"
@@ -9,10 +9,10 @@ documentation = "https://github.com/anonyplus/Murmur#readme"
 readme = "README.md"
 keywords = ["speech-to-text", "dictation", "asr", "whisper", "tinyasr"]
 categories = ["multimedia::audio", "gui"]
-description = "Pure-Rust local Windows Liquid Glass dictation studio with TinyASR, 7 modular speech engine families, OpenAI-compatible API mode, and a refractive floating dictation indicator."
+description = "Fast, local-first dictation studio for Windows in pure Rust — 7 offline speech engine families, BYOM, OpenAI-compatible API mode, domain vocabulary packs, and a floating dictation indicator."
 
 [dependencies]
-# GPU Liquid Glass UI framework (wgpu + winit)
+# Native GPU UI framework (wgpu + winit)
 rust-glass = "0.5.1"
 
 # Pure-Rust zero-dependency AVX2 streaming ASR + Silero VAD + TinyLID + ContextGraph biasing

@@ -87,6 +87,7 @@ impl AppUpdater {
         channel: UpdateChannel,
         paths: PortablePaths,
         auto_install: bool,
+        manual: bool,
         cb: UpdateCallbacks,
     ) {
         {
@@ -106,30 +107,52 @@ impl AppUpdater {
         let this = Arc::clone(self);
         std::thread::Builder::new()
             .name("murmur-update-check".into())
-            .spawn(move || match fetch_update_for_channel(channel, paths.is_portable) {
-                Ok(Some(avail)) => {
-                    let label = avail.display_label.clone();
-                    *this.state.lock() = UpdateStatus::Available(avail.clone());
-                    (cb.wake_ui)();
-                    if auto_install && (cb.can_auto_install)() {
-                        (cb.on_notice)(format!("Auto-updating Murmur to {label}..."), false);
-                        this.install_blocking(avail, paths, cb);
-                    } else {
-                        (cb.on_notice)(
-                            format!("Update ready: {label} (install in Settings)"),
-                            false,
-                        );
+            .spawn(move || {
+                let started = std::time::Instant::now();
+                let res = fetch_update_for_channel(channel, paths.is_portable);
+                if manual {
+                    // Keep the Checking state visible briefly (~320 ms min) so manual checks
+                    // feel deliberate and never flash like a 1-frame UI glitch!
+                    let elapsed = started.elapsed();
+                    if elapsed < Duration::from_millis(320) {
+                        std::thread::sleep(Duration::from_millis(320) - elapsed);
                     }
                 }
-                Ok(None) => {
-                    let now = chrono::Local::now().format("%H:%M").to_string();
-                    *this.state.lock() = UpdateStatus::UpToDate { checked_at: now };
-                    (cb.wake_ui)();
-                }
-                Err(e) => {
-                    log::warn!("Update check failed: {e:#}");
-                    *this.state.lock() = UpdateStatus::Error(short_error(&e.to_string()));
-                    (cb.wake_ui)();
+                match res {
+                    Ok(Some(avail)) => {
+                        let label = avail.display_label.clone();
+                        *this.state.lock() = UpdateStatus::Available(avail.clone());
+                        (cb.wake_ui)();
+                        if auto_install && (cb.can_auto_install)() {
+                            (cb.on_notice)(format!("Auto-updating Murmur to {label}..."), false);
+                            this.install_blocking(avail, paths, cb);
+                        } else {
+                            (cb.on_notice)(
+                                format!("Update ready: {label} (install in Settings)"),
+                                false,
+                            );
+                        }
+                    }
+                    Ok(None) => {
+                        let now = chrono::Local::now().format("%H:%M").to_string();
+                        *this.state.lock() = UpdateStatus::UpToDate { checked_at: now };
+                        if manual {
+                            (cb.on_notice)(
+                                format!("Murmur {} is up to date", current_build_label()),
+                                false,
+                            );
+                        }
+                        (cb.wake_ui)();
+                    }
+                    Err(e) => {
+                        log::warn!("Update check failed: {e:#}");
+                        let err_msg = short_error(&e.to_string());
+                        *this.state.lock() = UpdateStatus::Error(err_msg.clone());
+                        if manual {
+                            (cb.on_notice)(format!("Update check failed: {err_msg}"), true);
+                        }
+                        (cb.wake_ui)();
+                    }
                 }
             })
             .ok();

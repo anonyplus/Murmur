@@ -1,23 +1,23 @@
 //! Murmur Architectural Split-Rail Preferences — Smoked Studio Glass aesthetic.
 //!
-//! Intentionally breaks away from iOS inset-grouped boxes and stacked segmented bars:
 //! - **Left Acoustic Index Rail (`196 px`):** Numbered studio indices (`01 Dictation`,
-//!   `02 Glass & Sound`, `03 Privacy`, `04 System`) with a real `rust-glass` smoked lens
-//!   and warm amber vertical indicator bar, plus cleanly docked app lifecycle controls.
+//!   `02 Appearance`, `03 Privacy`, `04 System`) with a subtle glass indicator and quiet build info.
+//!   (`Hide to Tray` & `Quit` live cleanly in the top-bar `⋯` menu, `×` button, and `Ctrl+Q`.)
 //! - **Right Open Editorial Canvas:** Unboxed typographic preference rows separated by
-//!   hairline rules, warm amber-copper toggles (`murmur_toggle`), and zero vertical scroll.
+//!   hairline rules using single-pass non-wrapping `studio_row` / `pref_row` (zero 1-frame glitches!).
 
 use crate::audio;
 use crate::portable::format_bytes;
 use crate::settings::{
-    ActivationMode, AudioStorageMode, AutoUpdateMode, ColorTheme, OverlayPosition, OverlayStyle,
-    PasteMethod, RetentionPolicy, ThemeMode, UpdateChannel,
+    ActivationMode, AudioStorageMode, AutoUpdateMode, ColorTheme, HistoryLayout, OverlayPosition,
+    OverlayStyle, PasteMethod, QuickNoteCorner, RetentionPolicy, ThemeMode, UpdateChannel,
 };
 use crate::startup;
 use crate::ui::{
-    HostRequest, MurmurApp, MurmurBtn, accent_secondary, active_palette, fixed_width_label,
-    hairline, micro_section_label, murmur_button, murmur_picker, murmur_segment, murmur_slider,
-    murmur_toggle, palette, pref_row, subtle_surface_id,
+    MurmurApp, MurmurBtn, accent_secondary, active_palette, anim_tuning, fixed_width_label,
+    hairline, micro_section_label, murmur_button, murmur_button_min_w, murmur_picker,
+    murmur_segment, murmur_slider, murmur_toggle, palette, pref_row, pref_row_h, studio_row,
+    subtle_surface_id,
 };
 use crate::updater::{BUILD_CHANNEL, UpdateStatus, current_build_label};
 use rust_glass::context::{Cursor, Sense};
@@ -27,7 +27,7 @@ use std::sync::Arc;
 fn setting_hint(ui: &mut Ui, text: &str) {
     ui.styled_text(
         text,
-        TextStyle::new(11.2),
+        TextStyle::new(11.1).wrap(ui.available_width().max(200.0)),
         ui.surface.secondary_color().fade(0.60),
     );
 }
@@ -43,7 +43,7 @@ fn chip_badge(ui: &mut Ui, text: &str, tint: Color) {
 
 fn pane_header(ui: &mut Ui, index_num: &str, title: &str, subtitle: &str) {
     let accent = ui.ctx.theme.accent;
-    ui.horizontal_centered(|ui| {
+    studio_row(ui, 26.0, |ui| {
         ui.spacing = 10.0;
         ui.styled_text(
             index_num,
@@ -59,7 +59,7 @@ fn pane_header(ui: &mut Ui, index_num: &str, title: &str, subtitle: &str) {
     });
     ui.styled_text(
         subtitle,
-        TextStyle::new(11.8),
+        TextStyle::new(11.6).wrap(ui.available_width().max(220.0)),
         ui.surface.secondary_color().fade(0.66),
     );
     ui.space(4.0);
@@ -83,16 +83,17 @@ fn rail_nav_item(
     if resp.hovered {
         ui.ctx.cursor = Cursor::Pointer;
     }
-    if resp.clicked {
+    if resp.clicked && *selected != idx {
         *selected = idx;
+        ui.ctx.request_relayout();
     }
 
     let on_t = ui
         .ctx
-        .animate_bool(id.with("on"), active, Tuning::new(0.14, 1.0));
+        .animate_bool(id.with("on"), active, anim_tuning(0.14));
     let hov_t = ui
         .ctx
-        .animate_bool(id.with("hov"), resp.hovered, Tuning::new(0.12, 1.0));
+        .animate_bool(id.with("hov"), resp.hovered, anim_tuning(0.12));
     let dark = ui.ctx.theme.dark;
     let pal = active_palette(ui.ctx);
     let accent = pal.accent;
@@ -141,7 +142,6 @@ fn rail_nav_item(
     }
     if on_t > 0.04 {
         p.stroke(rect, 8.0, 1.0, accent.alpha(0.32 * on_t));
-        // Signature vertical warm-amber studio index bar on the left edge
         let bar_h = 18.0 * on_t;
         let bar_r = Rect::from_center_size(vec2(rect.min.x + 2.5, rect.center().y), vec2(2.6, bar_h));
         p.shadow(bar_r.expand(2.0), Corner::Capsule, 6.0, accent.alpha(0.55 * on_t));
@@ -185,27 +185,62 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
         + app.storage_stats.models_bytes
         + app.storage_stats.db_bytes;
 
-    // Responsive centered architectural workspace (adapts smoothly from 760 px up to full-window!).
+    // Responsive centered architectural workspace — right canvas sizes naturally so
+    // `main-silent-scroll` scrolls effortlessly on shorter windows with zero clipping!
     let avail_w = ui.available_width();
     let total_w = avail_w.min(1120.0);
     let side_pad = ((avail_w - total_w) * 0.5).max(0.0);
     let rail_w = if total_w < 780.0 { 164.0f32 } else { 196.0f32 };
     let gutter = if total_w < 780.0 { 20.0f32 } else { 28.0f32 };
     let pane_w = (total_w - rail_w - gutter).max(340.0);
-    let pane_h = (ui.ctx.screen.height() - 104.0).max(536.0);
+    let min_h = (ui.ctx.screen.height() - 116.0).max(500.0);
+
+    if app.settings_tab != app.last_settings_tab {
+        app.last_settings_tab = app.settings_tab;
+        app.settings_pane_reveal = Spring::new(0.0);
+    }
+    if app
+        .settings_pane_reveal
+        .step_within(1.0, anim_tuning(0.13), ui.ctx.dt, 0.005)
+    {
+        ui.ctx.request_repaint();
+    }
+    let pane_alpha = 0.65 + 0.35 * app.settings_pane_reveal.value.clamp(0.0, 1.0);
 
     ui.padded(vec2(side_pad, 4.0), |ui| {
         let origin = ui.cursor;
-        let full_rect = ui.allocate_fixed(vec2(total_w, pane_h));
         let pal = active_palette(ui.ctx);
+
+        // Lay out RIGHT editorial canvas FIRST using `in_rect_sized` so we get its exact height!
+        let pane_max = Rect::from_min_size(
+            vec2(origin.x + rail_w + gutter, origin.y),
+            vec2(pane_w, 1.0e5),
+        );
+        let (_, pane_used) = ui.in_rect_sized(ui.make_id("settings-pane-col"), pane_max, |ui| {
+            ui.opacity *= pane_alpha;
+            ui.spacing = 7.0;
+            match app.settings_tab {
+                0 => show_dictation_pane(app, ui, &mut settings, is_capturing, &mut dirty),
+                1 => show_glass_sound_pane(app, ui, &mut settings, &mut dirty, &mut slider_changed),
+                2 => show_privacy_pane(app, ui, &mut settings, total_data_bytes, &mut dirty),
+                _ => show_system_pane(app, ui, &mut settings, &upd_status, &mut dirty),
+            }
+            ui.space(8.0);
+        });
+
+        let workspace_h = pane_used.y.max(min_h);
+        let full_rect = ui.allocate_fixed(vec2(total_w, workspace_h));
 
         // Crisp vertical architectural separator between index rail and right canvas
         let sep_x = origin.x + rail_w + gutter * 0.45;
-        let sep_r = Rect::from_min_size(vec2(sep_x, full_rect.min.y + 4.0), vec2(1.0, pane_h - 8.0));
+        let sep_r = Rect::from_min_size(
+            vec2(sep_x, full_rect.min.y + 4.0),
+            vec2(1.0, (workspace_h - 8.0).max(20.0)),
+        );
         ui.painter().fill(sep_r, 0.0, pal.border_tint.alpha(0.08));
 
-        // LEFT: Acoustic Index Rail + docked lifecycle footer
-        let rail_rect = Rect::from_min_size(full_rect.min, vec2(rail_w, pane_h));
+        // LEFT: Acoustic Index Rail (clean, uncluttered — Hide to Tray & Quit live in top-right ⋯ menu & ×!)
+        let rail_rect = Rect::from_min_size(full_rect.min, vec2(rail_w, workspace_h));
         ui.in_rect("settings-rail-col", rail_rect, |ui| {
             ui.spacing = 6.0;
             micro_section_label(ui, "Preferences");
@@ -216,9 +251,9 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
             rail_nav_item(ui, 2, "03", "Privacy", &mut app.settings_tab, false);
             rail_nav_item(ui, 3, "04", "System", &mut app.settings_tab, has_update);
 
-            ui.spacer();
+            ui.space(18.0);
             hairline(ui);
-            ui.space(4.0);
+            ui.space(6.0);
 
             ui.styled_text(
                 &format!(
@@ -230,50 +265,14 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                         "Installed"
                     }
                 ),
-                TextStyle::new(10.8),
-                ui.surface.secondary_color().fade(0.62),
+                TextStyle::new(10.8).weight(Weight::Medium),
+                ui.surface.secondary_color().fade(0.64),
             );
-            ui.space(2.0);
-            ui.horizontal_centered(|ui| {
-                ui.spacing = 6.0;
-                if murmur_button(ui, "Hide to Tray", MurmurBtn::Quiet).clicked() {
-                    app.window_visible = false;
-                    app.window_visible_atomic
-                        .store(false, std::sync::atomic::Ordering::Release);
-                    ui.ctx.hide_window();
-                }
-                if murmur_button(ui, "Quit", MurmurBtn::Danger).clicked() {
-                    app.push_host_request(HostRequest::Quit);
-                }
-            });
-        });
-
-        if app.settings_tab != app.last_settings_tab {
-            app.last_settings_tab = app.settings_tab;
-            app.settings_pane_reveal = Spring::new(0.0);
-        }
-        if app
-            .settings_pane_reveal
-            .step_within(1.0, Tuning::new(0.13, 1.0), ui.ctx.dt, 0.005)
-        {
-            ui.ctx.request_repaint();
-        }
-        let pane_alpha = 0.65 + 0.35 * app.settings_pane_reveal.value.clamp(0.0, 1.0);
-
-        // RIGHT: Open Unboxed Editorial Canvas
-        let pane_rect = Rect::from_min_size(
-            vec2(full_rect.min.x + rail_w + gutter, full_rect.min.y),
-            vec2(pane_w, pane_h),
-        );
-        ui.in_rect("settings-pane-col", pane_rect, |ui| {
-            ui.opacity *= pane_alpha;
-            ui.spacing = 7.0;
-            match app.settings_tab {
-                0 => show_dictation_pane(app, ui, &mut settings, is_capturing, &mut dirty),
-                1 => show_glass_sound_pane(app, ui, &mut settings, &mut dirty, &mut slider_changed),
-                2 => show_privacy_pane(app, ui, &mut settings, total_data_bytes, &mut dirty),
-                _ => show_system_pane(app, ui, &mut settings, &upd_status, &mut dirty),
-            }
+            ui.styled_text(
+                "Ctrl+Q to quit · ⋯ menu for tray",
+                TextStyle::new(10.2).wrap(rail_w - 4.0),
+                ui.surface.secondary_color().fade(0.46),
+            );
         });
     });
 
@@ -281,10 +280,200 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
         *app.core.settings.lock() = settings;
         app.core.save_settings();
         app.sync_tray_menu_state();
+        ui.ctx.request_relayout();
     } else if slider_changed {
         *app.core.settings.lock() = settings;
         app.schedule_debounced_save(ui.ctx.time);
     }
+}
+
+/// Draw a fixed-width glass keycap readout showing the active shortcut OR live held keys during recording.
+fn draw_shortcut_keycap(ui: &mut Ui, text: &str, recording: bool, disabled: bool) {
+    let dark = ui.ctx.theme.dark;
+    let pal = active_palette(ui.ctx);
+    let accent = pal.accent;
+    let w = 148.0f32;
+    let h = 28.0f32;
+    let rect = ui.allocate_fixed(vec2(w, h));
+    let style = TextStyle::new(12.0)
+        .weight(if disabled {
+            Weight::Regular
+        } else {
+            Weight::Semibold
+        })
+        .truncate(w - 18.0);
+    let layout = ui.layout_text(text, &style);
+    let txt_col = if recording {
+        accent
+    } else if disabled {
+        ui.surface.secondary_color().fade(0.55)
+    } else {
+        ui.surface.text_color()
+    };
+
+    let mut p = ui.painter();
+    let fill = if recording {
+        accent.alpha(if dark { 0.16 } else { 0.12 })
+    } else {
+        pal.surface_tint.alpha(if dark { 0.055 } else { 0.050 })
+    };
+    let border = if recording {
+        accent.alpha(0.75)
+    } else {
+        pal.border_tint.alpha(if dark { 0.14 } else { 0.15 })
+    };
+    p.fill(rect, 6.0, fill);
+    p.stroke(rect, 6.0, if recording { 1.3 } else { 1.0 }, border);
+    let spec = Rect::from_min_size(
+        vec2(rect.min.x + 8.0, rect.min.y + 0.6),
+        vec2(rect.width() - 16.0, 1.0),
+    );
+    p.fill(spec, 0.0, pal.spec_tint.alpha(if dark { 0.14 } else { 0.65 }));
+    p.text_centered(rect, &layout, txt_col, 1.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shortcut_recorder_row(
+    app: &mut MurmurApp,
+    ui: &mut Ui,
+    label: &str,
+    current: &mut String,
+    other_binding: &str,
+    is_note: bool,
+    is_capturing: bool,
+    presets: &[&str],
+    dirty: &mut bool,
+) {
+    let capturing_this = is_capturing && (app.capturing_note_hotkey == is_note);
+    let live_preview = if capturing_this {
+        app.core
+            .hotkeys()
+            .map(|h| h.capture_preview_text())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let keycap_text = if capturing_this {
+        if live_preview.is_empty() {
+            "Press keys... (Esc)".to_string()
+        } else {
+            live_preview
+        }
+    } else if current.trim().is_empty() {
+        "Disabled".to_string()
+    } else {
+        current.clone()
+    };
+
+    pref_row(ui, label, |ui| {
+        ui.spacing = 6.0;
+        draw_shortcut_keycap(
+            ui,
+            &keycap_text,
+            capturing_this,
+            !capturing_this && current.trim().is_empty(),
+        );
+
+        let rec_lbl = if capturing_this { "Cancel" } else { "Record" };
+        let rec_style = if capturing_this {
+            MurmurBtn::Danger
+        } else {
+            MurmurBtn::Primary
+        };
+        if murmur_button_min_w(ui, rec_lbl, rec_style, 74.0).clicked()
+            && let Some(hk) = app.core.hotkeys()
+        {
+            if capturing_this {
+                hk.cancel_capture();
+                ui.ctx.request_repaint();
+            } else if !is_capturing {
+                app.capturing_note_hotkey = is_note;
+                let core = Arc::clone(&app.core);
+                let hk_clone = Arc::clone(&hk);
+                let core_prog = Arc::clone(&app.core);
+                hk.capture_next_hotkey(
+                    Arc::new(move || core_prog.wake_ui()),
+                    Arc::new(move |captured| {
+                        if let Some(combo) = captured {
+                            let conflict = {
+                                let s = core.settings.lock();
+                                let other = if is_note { &s.hotkey } else { &s.note_hotkey };
+                                !other.is_empty() && other.eq_ignore_ascii_case(&combo)
+                            };
+                            if conflict {
+                                core.set_notice(
+                                    format!("{combo} is already assigned to the other shortcut"),
+                                    true,
+                                );
+                                return;
+                            }
+                            let res = if is_note {
+                                hk_clone.set_note_hotkey(&combo)
+                            } else {
+                                hk_clone.set_dictation_hotkey(&combo)
+                            };
+                            match res {
+                                Ok(()) => {
+                                    {
+                                        let mut s = core.settings.lock();
+                                        if is_note {
+                                            s.note_hotkey = combo.clone();
+                                        } else {
+                                            s.hotkey = combo.clone();
+                                        }
+                                    }
+                                    core.save_settings();
+                                    let kind = if is_note { "Quick Note hotkey" } else { "Hotkey" };
+                                    core.set_notice(format!("{kind} set to {combo}"), false);
+                                }
+                                Err(e) => core.set_notice(e.to_string(), true),
+                            }
+                        } else {
+                            core.wake_ui();
+                        }
+                    }),
+                );
+            }
+        }
+
+        // Compact gliding Presets picker (constant width — zero layout shift on selection!)
+        let mut picker_items: Vec<&str> = Vec::with_capacity(presets.len() + 1);
+        picker_items.push("Presets");
+        picker_items.extend_from_slice(presets);
+        let mut sel = 0usize;
+        if murmur_picker(ui, &mut sel, &picker_items, 96.0)
+            && sel > 0
+            && let Some(hk) = app.core.hotkeys()
+        {
+            let chosen = picker_items[sel];
+            let next_val = if chosen == "Disable" { "" } else { chosen };
+            if !next_val.is_empty() && next_val.eq_ignore_ascii_case(other_binding) {
+                ui.ctx.toast(
+                    Some(Icon::Warning),
+                    format!("{next_val} is already used by the other shortcut"),
+                );
+            } else {
+                let res = if is_note {
+                    hk.set_note_hotkey(next_val)
+                } else {
+                    hk.set_dictation_hotkey(next_val)
+                };
+                match res {
+                    Ok(()) => {
+                        *current = next_val.to_string();
+                        *dirty = true;
+                        let msg = if next_val.is_empty() {
+                            "Quick Note shortcut disabled".to_string()
+                        } else {
+                            format!("{label}: {next_val}")
+                        };
+                        ui.ctx.toast(Some(Icon::Check), msg);
+                    }
+                    Err(e) => ui.ctx.toast(Some(Icon::Warning), e.to_string()),
+                }
+            }
+        }
+    });
 }
 
 fn show_dictation_pane(
@@ -298,108 +487,55 @@ fn show_dictation_pane(
         ui,
         "01",
         "Dictation",
-        "Global trigger shortcut, microphone input, and live Unicode textbox delivery.",
+        "Universal custom shortcuts, microphone input, and live Unicode textbox delivery.",
     );
 
     micro_section_label(ui, "Trigger & Input");
 
-    pref_row(ui, "Global shortcut", |ui| {
-        let capturing_main = is_capturing && !app.capturing_note_hotkey;
-        let lbl = if capturing_main {
-            "Press keys...".to_string()
-        } else {
-            settings.hotkey.clone()
-        };
-        if murmur_button(ui, &lbl, MurmurBtn::Primary).clicked()
-            && !is_capturing
-            && let Some(hk) = app.core.hotkeys()
-        {
-            app.capturing_note_hotkey = false;
-            let core = Arc::clone(&app.core);
-            let hk_clone = Arc::clone(&hk);
-            hk.capture_next_hotkey(Arc::new(move |captured| {
-                if let Some(combo) = captured {
-                    match hk_clone.set_dictation_hotkey(&combo) {
-                        Ok(()) => {
-                            core.settings.lock().hotkey = combo.clone();
-                            core.save_settings();
-                            core.set_notice(format!("Hotkey updated to {combo}"), false);
-                        }
-                        Err(e) => core.set_notice(e.to_string(), true),
-                    }
-                } else {
-                    core.wake_ui();
-                }
-            }));
-        }
-        for preset in ["Ctrl+Space", "Alt+Space", "F9"] {
-            if preset != settings.hotkey
-                && murmur_button(ui, preset, MurmurBtn::Quiet).clicked()
-                && let Some(hk) = app.core.hotkeys()
-            {
-                match hk.set_dictation_hotkey(preset) {
-                    Ok(()) => {
-                        settings.hotkey = preset.to_string();
-                        *dirty = true;
-                        ui.ctx.toast(Some(Icon::Check), format!("Hotkey: {preset}"));
-                    }
-                    Err(e) => ui.ctx.toast(Some(Icon::Warning), e.to_string()),
-                }
-            }
-        }
-    });
+    let note_other = settings.note_hotkey.clone();
+    shortcut_recorder_row(
+        app,
+        ui,
+        "Global shortcut",
+        &mut settings.hotkey,
+        &note_other,
+        false,
+        is_capturing,
+        &[
+            "Ctrl+Space",
+            "Alt+Space",
+            "Ctrl+Shift+Space",
+            "Ctrl+Alt+M",
+            "F8",
+            "F9",
+            "RightAlt",
+        ],
+        dirty,
+    );
 
     hairline(ui);
 
-    pref_row(ui, "Quick Note shortcut", |ui| {
-        let capturing_note = is_capturing && app.capturing_note_hotkey;
-        let lbl = if capturing_note {
-            "Press keys...".to_string()
-        } else {
-            settings.note_hotkey.clone()
-        };
-        if murmur_button(ui, &lbl, MurmurBtn::Primary).clicked()
-            && !is_capturing
-            && let Some(hk) = app.core.hotkeys()
-        {
-            app.capturing_note_hotkey = true;
-            let core = Arc::clone(&app.core);
-            let hk_clone = Arc::clone(&hk);
-            hk.capture_next_hotkey(Arc::new(move |captured| {
-                if let Some(combo) = captured {
-                    match hk_clone.set_note_hotkey(&combo) {
-                        Ok(()) => {
-                            core.settings.lock().note_hotkey = combo.clone();
-                            core.save_settings();
-                            core.set_notice(format!("Quick Note hotkey: {combo}"), false);
-                        }
-                        Err(e) => core.set_notice(e.to_string(), true),
-                    }
-                } else {
-                    core.wake_ui();
-                }
-            }));
-        }
-        for preset in ["Ctrl+Alt+Space", "Alt+Shift+Space", "F10"] {
-            if preset != settings.note_hotkey
-                && murmur_button(ui, preset, MurmurBtn::Quiet).clicked()
-                && let Some(hk) = app.core.hotkeys()
-            {
-                match hk.set_note_hotkey(preset) {
-                    Ok(()) => {
-                        settings.note_hotkey = preset.to_string();
-                        *dirty = true;
-                        ui.ctx
-                            .toast(Some(Icon::Check), format!("Quick Note hotkey: {preset}"));
-                    }
-                    Err(e) => ui.ctx.toast(Some(Icon::Warning), e.to_string()),
-                }
-            }
-        }
-    });
+    let main_other = settings.hotkey.clone();
+    shortcut_recorder_row(
+        app,
+        ui,
+        "Quick Note shortcut",
+        &mut settings.note_hotkey,
+        &main_other,
+        true,
+        is_capturing,
+        &[
+            "Ctrl+Alt+Space",
+            "Alt+Shift+Space",
+            "Ctrl+Shift+N",
+            "F10",
+            "Disable",
+        ],
+        dirty,
+    );
     setting_hint(
         ui,
-        "Opens a draggable floating Quick Note window to dictate, edit (Ctrl+Z/Y), star, and copy without typing into other apps.",
+        "Click Record to bind ANY shortcut (multi-modifier + key, F1–F12, or modifier chord like Ctrl+Alt). Press Esc to cancel. Quick Note opens a standalone floating notepad without typing into other apps.",
     );
 
     hairline(ui);
@@ -445,7 +581,7 @@ fn show_dictation_pane(
             };
             *dirty = true;
         }
-        if murmur_button(ui, "↻", MurmurBtn::Quiet).clicked() {
+        if murmur_button_min_w(ui, "↻", MurmurBtn::Quiet, 34.0).clicked() {
             app.mic_devices = audio::list_input_devices();
             ui.ctx.toast(Some(Icon::Check), "Refreshed microphones");
         }
@@ -507,10 +643,10 @@ fn color_palette_picker(ui: &mut Ui, selected: &mut ColorTheme, dark: bool) -> b
         }
         let on_t = ui
             .ctx
-            .animate_bool(id.with("on"), active, Tuning::new(0.13, 1.0));
+            .animate_bool(id.with("on"), active, anim_tuning(0.13));
         let hov = ui
             .ctx
-            .animate_bool(id.with("h"), r.hovered, Tuning::new(0.12, 1.0));
+            .animate_bool(id.with("h"), r.hovered, anim_tuning(0.12));
 
         let mut p = ui.painter();
         if on_t > 0.05 {
@@ -521,7 +657,6 @@ fn color_palette_picker(ui: &mut Ui, selected: &mut ColorTheme, dark: bool) -> b
                 pal.accent.alpha(if dark { 0.30 } else { 0.22 } * on_t),
             );
         }
-        // Background surface tone gradient representing this palette in the active Dark/Light mode
         p.gradient(rect, 6.0, pal.bg_top, pal.bg_bot, vec2(0.2, 1.0));
         let border = pal
             .border_tint
@@ -529,21 +664,18 @@ fn color_palette_picker(ui: &mut Ui, selected: &mut ColorTheme, dark: bool) -> b
             .lerp(pal.accent.alpha(0.92), on_t);
         p.stroke(rect, 6.0, if active { 1.4 } else { 1.0 }, border);
 
-        // Top specular catchlight
         let spec = Rect::from_min_size(
             vec2(rect.min.x + 6.0, rect.min.y + 0.7),
             vec2(rect.width() - 12.0, 1.0),
         );
         p.fill(spec, 0.0, pal.spec_tint.alpha(if dark { 0.20 } else { 0.75 }));
 
-        // Two crisp paired accent dots inside the swatch (primary + secondary)
         let cy = rect.center().y - if active { 1.0 } else { 0.0 };
         let d1 = Rect::from_center_size(vec2(rect.center().x - 7.5, cy), vec2(9.5, 9.5));
         let d2 = Rect::from_center_size(vec2(rect.center().x + 7.5, cy), vec2(7.5, 7.5));
         p.fill(d1, Corner::Capsule, pal.accent);
         p.fill(d2, Corner::Capsule, pal.secondary);
 
-        // Active glowing bottom accent indicator rail
         if on_t > 0.05 {
             let rail = Rect::from_center_size(
                 vec2(rect.center().x, rect.max.y - 2.0),
@@ -555,8 +687,7 @@ fn color_palette_picker(ui: &mut Ui, selected: &mut ColorTheme, dark: bool) -> b
     changed
 }
 
-/// Compact 6-point home anchor grid (`Top Left/Center/Right`, `Bottom Left/Center/Right`)
-/// shaped like a clean miniature monitor frame so picking a default position is effortless!
+/// Compact 6-point home anchor grid (`Top Left/Center/Right`, `Bottom Left/Center/Right`).
 fn position_anchor_picker(ui: &mut Ui, selected: &mut OverlayPosition, dark: bool) -> bool {
     let mut changed = false;
     let box_w = 186.0f32;
@@ -604,10 +735,10 @@ fn position_anchor_picker(ui: &mut Ui, selected: &mut OverlayPosition, dark: boo
         }
         let on_t = ui
             .ctx
-            .animate_bool(id.with("on"), active, Tuning::new(0.12, 1.0));
+            .animate_bool(id.with("on"), active, anim_tuning(0.12));
         let hov = ui
             .ctx
-            .animate_bool(id.with("h"), r.hovered, Tuning::new(0.10, 1.0));
+            .animate_bool(id.with("h"), r.hovered, anim_tuning(0.10));
 
         let short_lbl = match pos {
             OverlayPosition::TopLeft => "TL",
@@ -643,21 +774,19 @@ fn position_anchor_picker(ui: &mut Ui, selected: &mut OverlayPosition, dark: boo
     changed
 }
 
-/// Live interactive Appearance preview card inside `02 Appearance`:
-/// - **Left:** Genuine GPU `rust-glass` lens reacting in real time to `Glass frost` & `Liquid stretch`
-///   over an optical contrast stripe target so every slider movement is immediately visible!
-/// - **Right:** Distinct animated miniature preview of the active **Floating Indicator** style
-///   (`Capsule`, `Mini Bar`, `Notch`, or `Orb`) anchored at the chosen screen edge!
+/// Live interactive Appearance preview card inside `02 Appearance`.
 fn draw_live_appearance_preview(
     ui: &mut Ui,
     settings: &crate::settings::AppSettings,
     dark: bool,
 ) {
     let w = ui.available_width();
-    let h = 88.0f32;
+    let h = 92.0f32;
     let rect = ui.allocate_fixed(vec2(w, h));
     let pal = active_palette(ui.ctx);
-    let t = ui.ctx.time as f32;
+    let anim_spd = settings.animation_speed.clamp(0.5, 2.0);
+    let ov_scale = settings.overlay_scale.clamp(0.75, 1.50);
+    let t = (ui.ctx.time as f32) * anim_spd;
     let frost = settings.glass_tint.clamp(0.0, 1.0);
     let stretch = settings.liquidity.clamp(0.0, 1.0);
 
@@ -671,14 +800,12 @@ fn draw_live_appearance_preview(
         max: rect.max,
     };
 
-    // 1. Background frames & rich optical target underneath Left Glass Optics pane
+    // 1. Background frames & high-contrast optical target underneath Left pane
     {
         let mut p = ui.painter();
         p.gradient(left_r, 10.0, pal.bg_top, pal.bg_bot, vec2(0.15, 1.0));
         p.stroke(left_r, 10.0, 1.0, pal.border_tint.alpha(0.12));
 
-        // High-contrast diagonal optical stripes + glowing orbs behind the glass sample so
-        // dragging `Glass frost` (clear <-> frosted) & `Liquid stretch` is unmistakably visible!
         let stripe_col = pal.accent.alpha(if dark { 0.42 } else { 0.34 });
         let sec_col = pal.secondary.alpha(if dark { 0.45 } else { 0.36 });
         let orb_a = Rect::from_center_size(
@@ -694,7 +821,6 @@ fn draw_live_appearance_preview(
         p.shadow(orb_b, Corner::Capsule, 18.0, sec_col);
         p.fill(orb_b, Corner::Capsule, sec_col);
 
-        // Crisp optical grid bars behind the glass to reveal blur/frosting clarity immediately
         for i in 0..7 {
             let bx = left_r.min.x + 18.0 + i as f32 * ((left_r.width() - 36.0) / 6.0);
             let bar = Rect::from_min_size(
@@ -708,11 +834,10 @@ fn draw_live_appearance_preview(
             );
         }
 
-        // Right pane: miniature desktop viewport showcasing the active Floating Indicator style!
+        // Right pane: miniature desktop viewport showcasing the active Floating Indicator style & size!
         p.gradient(right_r, 10.0, pal.bg_top, pal.bg_bot, vec2(0.85, 1.0));
         p.stroke(right_r, 10.0, 1.0, pal.border_tint.alpha(0.12));
 
-        // Subtle mock desktop window lines inside the mini viewport so glass refraction has context
         let mock_win = Rect {
             min: vec2(right_r.min.x + 18.0, right_r.min.y + 24.0),
             max: vec2(right_r.max.x - 18.0, right_r.max.y - 16.0),
@@ -737,7 +862,7 @@ fn draw_live_appearance_preview(
         }
     }
 
-    // 2. Live GPU `rust-glass` sliding droplet on the left pane (responds LIVE to Frost & Stretch!)
+    // 2. Live GPU glass sample on the left pane (reacts live to Frost, Stretch & Animation speed!)
     let glide = (t * 1.45).sin();
     let vel = (t * 1.45).cos().abs();
     let stretch_w = 1.0 + stretch * 0.24 * vel;
@@ -746,7 +871,7 @@ fn draw_live_appearance_preview(
     let lens_h = (36.0 * stretch_h).clamp(28.0, 40.0);
     let travel = ((left_r.width() - lens_w - 26.0) * 0.5).max(0.0);
     let lens_cx = left_r.center().x + glide * travel * (0.25 + 0.75 * stretch);
-    let lens_cy = left_r.center().y + 7.0;
+    let lens_cy = left_r.center().y + 8.0;
     let lens_rect = Rect::from_center_size(vec2(lens_cx, lens_cy), vec2(lens_w, lens_h));
     let preview_mat = Material {
         refraction: 18.0 + stretch * 14.0,
@@ -769,16 +894,21 @@ fn draw_live_appearance_preview(
     };
     ui.glass(ui.make_id("appearance-live-glass"), lens_rect, 10.0, preview_mat, false);
 
-    // Caption labels & animated Floating Indicator miniature on the right pane
     let left_lbl = ui.layout_text(
-        &format!("Glass optics · {:.0}% frost · {:.0}% stretch", frost * 100.0, stretch * 100.0),
+        &format!(
+            "Optics · {:.0}% frost · {:.0}% stretch · {:.1}×",
+            frost * 100.0,
+            stretch * 100.0,
+            anim_spd
+        ),
         &TextStyle::new(10.0).weight(Weight::Medium),
     );
     let right_lbl = ui.layout_text(
         if settings.show_overlay {
             format!(
-                "Indicator · {} ({})",
+                "Indicator · {} · {:.0}% ({})",
                 settings.overlay_style.label(),
+                ov_scale * 100.0,
                 settings.overlay_position.label()
             )
         } else {
@@ -787,7 +917,7 @@ fn draw_live_appearance_preview(
         .as_str(),
         &TextStyle::new(10.0).weight(Weight::Medium),
     );
-    let lens_txt = ui.layout_text("Liquid Glass", &TextStyle::new(11.0).weight(Weight::Semibold));
+    let lens_txt = ui.layout_text("Studio Glass", &TextStyle::new(11.0).weight(Weight::Semibold));
     let cap_col = ui.surface.secondary_color().fade(0.75);
     let txt_col = ui.surface.text_color();
 
@@ -807,38 +937,37 @@ fn draw_live_appearance_preview(
     );
 
     if settings.show_overlay {
+        // Visually mirror indicator scale smoothly inside the mini preview (0.78× .. 1.24× mini factor)
+        let mini_s = (0.52 + 0.48 * ov_scale).clamp(0.78, 1.24);
         let is_top = settings.overlay_position.is_top();
         let horiz = match settings.overlay_position {
-            OverlayPosition::TopLeft | OverlayPosition::BottomLeft => 0.28f32,
-            OverlayPosition::TopRight | OverlayPosition::BottomRight => 0.72f32,
+            OverlayPosition::TopLeft | OverlayPosition::BottomLeft => 0.30f32,
+            OverlayPosition::TopRight | OverlayPosition::BottomRight => 0.70f32,
             _ => 0.50f32,
         };
         let ix = right_r.min.x + right_r.width() * horiz;
-        // Faithful miniature positioning: Notch sits FLUSH against the mini-viewport bezel (zero gap!)
         let iy = if is_top {
             match settings.overlay_style {
-                OverlayStyle::Notch => right_r.min.y + 11.0,
-                OverlayStyle::EdgeBar => right_r.min.y + 33.0,
-                _ => right_r.min.y + 42.0,
+                OverlayStyle::Notch => right_r.min.y + 11.0 * mini_s,
+                OverlayStyle::EdgeBar => right_r.min.y + 34.0,
+                _ => right_r.min.y + 45.0,
             }
         } else {
             match settings.overlay_style {
-                OverlayStyle::Notch => right_r.max.y - 11.0,
-                OverlayStyle::EdgeBar => right_r.max.y - 15.0,
-                _ => right_r.max.y - 23.0,
+                OverlayStyle::Notch => right_r.max.y - 11.0 * mini_s,
+                OverlayStyle::EdgeBar => right_r.max.y - 16.0,
+                _ => right_r.max.y - 25.0,
             }
         };
 
-        // Exact 5 prism ribbon hues from `src/overlay.rs` (`PRISM_RIBBONS`)!
         let ribbons: [(Color, f32, f32, f32); 5] = [
-            (Color::hex(0xFF4270), 1.08, 0.00, -1.00), // Rose-Coral
-            (Color::hex(0xFFCC29), 0.94, 0.72, -0.50), // Champagne Gold
-            (Color::hex(0x2EF5AD), 1.00, 1.48, 0.00),  // Mint-Aqua
-            (Color::hex(0x2EC2FF), 1.15, 2.24, 0.50),  // Sky-Cyan
-            (Color::hex(0xAD4DFF), 0.88, 3.05, 1.00),  // Orchid-Violet
+            (Color::hex(0xFF4270), 1.08, 0.00, -1.00),
+            (Color::hex(0xFFCC29), 0.94, 0.72, -0.50),
+            (Color::hex(0x2EF5AD), 1.00, 1.48, 0.00),
+            (Color::hex(0x2EC2FF), 1.15, 2.24, 0.50),
+            (Color::hex(0xAD4DFF), 0.88, 3.05, 1.00),
         ];
 
-        // Shared helper: draw Murmur's true flowing horizontal 5-ribbon rainbow wave + pearlescent white spine!
         let draw_prism_wave = |p: &mut rust_glass::Painter,
                                cx: f32,
                                cy: f32,
@@ -865,7 +994,6 @@ fn draw_live_appearance_preview(
                     prev = Some(pt);
                 }
             }
-            // Luminous pearlescent white center spine matching `overlay.rs`!
             let mut prev: Option<Vec2> = None;
             for s in 0..=steps {
                 let u = s as f32 / steps as f32;
@@ -884,12 +1012,13 @@ fn draw_live_appearance_preview(
             }
         };
 
+        let max_pw = (right_r.width() - 32.0).max(64.0);
         match settings.overlay_style {
             OverlayStyle::Pill => {
-                // 1:1 miniature of the actual floating refractive Crystal Capsule!
-                let pr = Rect::from_center_size(vec2(ix, iy), vec2(118.0, 34.0));
+                let pw = (114.0 * mini_s).min(max_pw);
+                let ph = (33.0 * mini_s).min(42.0);
+                let pr = Rect::from_center_size(vec2(ix, iy), vec2(pw, ph));
                 p.shadow(pr.expand(2.0), Corner::Capsule, 12.0, Color::BLACK.alpha(0.36));
-                // Translucent crystal body with dark upper meniscus gradient
                 p.gradient(
                     pr,
                     Corner::Capsule,
@@ -897,20 +1026,26 @@ fn draw_live_appearance_preview(
                     Color::hex(0x192030).alpha(0.58),
                     vec2(0.0, 1.0),
                 );
-                // Prismatic edge dispersion glow (subtle cyan/violet outer optical fringe)
                 p.stroke(pr.expand(0.6), Corner::Capsule, 1.4, Color::hex(0x4CC9FF).alpha(0.24));
                 p.stroke(pr, Corner::Capsule, 1.15, Color::WHITE.alpha(0.46));
-                // Top Fresnel catchlight sheen
                 let sheen = Rect::from_center_size(
                     vec2(pr.center().x, pr.min.y + 3.0),
-                    vec2(pr.width() - 26.0, 1.5),
+                    vec2((pr.width() - 24.0).max(16.0), 1.5),
                 );
                 p.fill(sheen, Corner::Capsule, Color::WHITE.alpha(0.34));
-                draw_prism_wave(&mut p, pr.center().x, pr.center().y, pr.width() - 24.0, 9.5, 1.35);
+                draw_prism_wave(
+                    &mut p,
+                    pr.center().x,
+                    pr.center().y,
+                    (pr.width() - 22.0).max(20.0),
+                    (9.0 * mini_s).min(13.0),
+                    1.35,
+                );
             }
             OverlayStyle::EdgeBar => {
-                // Ultra-slim translucent glass spectrum bar with flowing rainbow wave!
-                let pr = Rect::from_center_size(vec2(ix, iy), vec2(116.0, 12.0));
+                let pw = (114.0 * mini_s).min(max_pw);
+                let ph = (12.0 * mini_s).clamp(9.0, 16.0);
+                let pr = Rect::from_center_size(vec2(ix, iy), vec2(pw, ph));
                 p.shadow(pr.expand(2.0), Corner::Capsule, 9.0, Color::BLACK.alpha(0.30));
                 p.gradient(
                     pr,
@@ -920,18 +1055,23 @@ fn draw_live_appearance_preview(
                     vec2(0.0, 1.0),
                 );
                 p.stroke(pr, Corner::Capsule, 1.0, Color::WHITE.alpha(0.38));
-                draw_prism_wave(&mut p, pr.center().x, pr.center().y, pr.width() - 16.0, 3.2, 1.1);
+                draw_prism_wave(
+                    &mut p,
+                    pr.center().x,
+                    pr.center().y,
+                    (pr.width() - 16.0).max(20.0),
+                    (3.2 * mini_s).min(5.0),
+                    1.1,
+                );
             }
             OverlayStyle::Notch => {
-                // True bezel-welded hardware Notch fused flush against top/bottom viewport edge!
-                let nw = 104.0f32;
-                let nh = 23.0f32;
+                let nw = (102.0 * mini_s).min(max_pw);
+                let nh = (22.0 * mini_s).clamp(17.0, 29.0);
                 let nr = if is_top {
                     Rect::from_min_size(vec2(ix - nw * 0.5, right_r.min.y), vec2(nw, nh))
                 } else {
                     Rect::from_min_size(vec2(ix - nw * 0.5, right_r.max.y - nh), vec2(nw, nh))
                 };
-                // Flared bezel shoulder base right along the edge so it clearly buds off the bezel!
                 let ear_bar = if is_top {
                     Rect::from_min_size(vec2(nr.min.x - 8.0, right_r.min.y), vec2(nw + 16.0, 6.0))
                 } else {
@@ -940,14 +1080,12 @@ fn draw_live_appearance_preview(
                 p.shadow(nr.expand(1.5), 10.0, 10.0, Color::BLACK.alpha(0.36));
                 p.fill(ear_bar, 2.0, Color::hex(0x090C12).alpha(0.92));
                 p.fill(nr, 10.0, Color::hex(0x090C12).alpha(0.92));
-                // Square off the bezel-contact half so top (or bottom) is flush with the display edge!
                 let cap_flush = if is_top {
                     Rect::from_min_size(nr.min, vec2(nw, nh * 0.5))
                 } else {
                     Rect::from_min_size(vec2(nr.min.x, nr.center().y), vec2(nw, nh * 0.5))
                 };
                 p.fill(cap_flush, 0.0, Color::hex(0x090C12).alpha(0.92));
-                // Bottom (or top) Fresnel glass edge highlight
                 let rim_y = if is_top { nr.max.y - 1.2 } else { nr.min.y + 1.2 };
                 p.line(
                     vec2(nr.min.x + 12.0, rim_y),
@@ -955,18 +1093,25 @@ fn draw_live_appearance_preview(
                     1.1,
                     Color::WHITE.alpha(0.38),
                 );
-                draw_prism_wave(&mut p, nr.center().x, nr.center().y, nw - 22.0, 6.5, 1.2);
+                draw_prism_wave(
+                    &mut p,
+                    nr.center().x,
+                    nr.center().y,
+                    (nw - 20.0).max(20.0),
+                    (6.2 * mini_s).min(9.0),
+                    1.2,
+                );
             }
             OverlayStyle::CompactOrb => {
-                // Luminous crystal glass sphere with spectral halo + pearlescent core!
                 let pulse = 1.0 + 0.08 * (t * 3.8).sin();
-                let or = Rect::from_center_size(vec2(ix, iy), vec2(32.0 * pulse, 32.0 * pulse));
+                let d = (31.0 * mini_s * pulse).clamp(24.0, 42.0);
+                let or = Rect::from_center_size(vec2(ix, iy), vec2(d, d));
                 p.shadow(or.expand(4.0), Corner::Capsule, 14.0, Color::hex(0x2EC2FF).alpha(0.45));
                 p.fill(or, Corner::Capsule, Color::hex(0x0F131B).alpha(0.84));
                 p.stroke(or, Corner::Capsule, 1.4, Color::WHITE.alpha(0.44));
-                let halo = Rect::from_center_size(vec2(ix, iy), vec2(18.0 * pulse, 18.0 * pulse));
+                let halo = Rect::from_center_size(vec2(ix, iy), vec2(d * 0.56, d * 0.56));
                 p.stroke(halo, Corner::Capsule, 2.2, Color::hex(0x2EF5AD).alpha(0.70));
-                let core = Rect::from_center_size(vec2(ix, iy), vec2(10.0, 10.0));
+                let core = Rect::from_center_size(vec2(ix, iy), vec2(d * 0.30, d * 0.30));
                 p.fill(core, Corner::Capsule, Color::WHITE.alpha(0.92));
             }
         }
@@ -988,10 +1133,10 @@ fn show_glass_sound_pane(
         ui,
         "02",
         "Appearance",
-        "Follow Windows theme or choose Dark / Light, pick a palette, and configure the floating indicator & glass optics.",
+        "Theme, color palette, floating indicator sizing, animation speed, Quick Note styling, and audio feedback.",
     );
 
-    micro_section_label(ui, "Theme & Palette");
+    micro_section_label(ui, "Theme, Palette & History Layout");
 
     pref_row(ui, "Appearance mode", |ui| {
         let mut mode_idx = settings.theme_mode.index();
@@ -1011,7 +1156,17 @@ fn show_glass_sound_pane(
         }
     });
 
-    ui.space(2.0);
+    hairline(ui);
+
+    pref_row(ui, "History display layout", |ui| {
+        let mut hl_idx = settings.history_layout.index();
+        if murmur_segment(ui, &mut hl_idx, &["Grid", "List", "Compact"], 224.0) {
+            settings.history_layout = HistoryLayout::from_index(hl_idx);
+            *dirty = true;
+        }
+    });
+
+    ui.space(4.0);
     micro_section_label(ui, "Floating Indicator");
 
     pref_row(ui, "Show floating indicator", |ui| {
@@ -1025,13 +1180,32 @@ fn show_glass_sound_pane(
         }
         if murmur_toggle(ui, &mut settings.show_overlay) {
             *dirty = true;
-            ui.ctx.request_relayout();
         }
     });
 
     if settings.show_overlay {
         hairline(ui);
-        pref_row(ui, "Home position (drag to move per transcript)", |ui| {
+        pref_row(ui, "Indicator size", |ui| {
+            fixed_width_label(
+                ui,
+                &format!("{:.0}%", settings.overlay_scale * 100.0),
+                44.0,
+                TextStyle::new(12.0).weight(Weight::Medium),
+                ui.surface.secondary_color(),
+            );
+            if murmur_slider(ui, &mut settings.overlay_scale, 0.75..=1.50, 176.0, accent) {
+                *slider_changed = true;
+            }
+            if (settings.overlay_scale - 1.0).abs() > 0.02
+                && murmur_button_min_w(ui, "100%", MurmurBtn::Quiet, 54.0).clicked()
+            {
+                settings.overlay_scale = 1.0;
+                *dirty = true;
+            }
+        });
+
+        hairline(ui);
+        pref_row_h(ui, 48.0, "Home position (drag to move per transcript)", |ui| {
             if position_anchor_picker(ui, &mut settings.overlay_position, dark_now) {
                 *dirty = true;
             }
@@ -1045,20 +1219,20 @@ fn show_glass_sound_pane(
         });
     }
 
-    ui.space(2.0);
-    micro_section_label(ui, "Live Optical Preview & Glass Controls");
+    ui.space(4.0);
+    micro_section_label(ui, "Live Optical Preview & Motion");
 
     draw_live_appearance_preview(ui, settings, dark_now);
 
-    // Side-by-side Frost & Stretch sliders directly beneath the live preview (zero scrolling!)
+    // Side-by-side Frost & Stretch sliders directly beneath the live preview
     ui.grid(2, 18.0, |ui, col| {
         if col == 0 {
-            ui.horizontal_centered(|ui| {
+            studio_row(ui, 30.0, |ui| {
                 fixed_width_label(
                     ui,
                     &format!("Glass frost ({:.0}%)", settings.glass_tint * 100.0),
                     126.0,
-                    TextStyle::new(12.2),
+                    TextStyle::new(12.0),
                     ui.surface.text_color().fade(0.92),
                 );
                 let sw = (ui.available_width() - 6.0).clamp(90.0, 180.0);
@@ -1067,12 +1241,12 @@ fn show_glass_sound_pane(
                 }
             });
         } else {
-            ui.horizontal_centered(|ui| {
+            studio_row(ui, 30.0, |ui| {
                 fixed_width_label(
                     ui,
                     &format!("Liquid stretch ({:.0}%)", settings.liquidity * 100.0),
                     138.0,
-                    TextStyle::new(12.2),
+                    TextStyle::new(12.0),
                     ui.surface.text_color().fade(0.92),
                 );
                 let sw = (ui.available_width() - 6.0).clamp(90.0, 180.0);
@@ -1085,18 +1259,96 @@ fn show_glass_sound_pane(
 
     hairline(ui);
 
+    pref_row(ui, "Animation speed", |ui| {
+        fixed_width_label(
+            ui,
+            &format!("{:.2}×", settings.animation_speed),
+            44.0,
+            TextStyle::new(12.0).weight(Weight::Medium),
+            ui.surface.secondary_color(),
+        );
+        if murmur_slider(ui, &mut settings.animation_speed, 0.50..=2.00, 176.0, sec) {
+            *slider_changed = true;
+        }
+        if (settings.animation_speed - 1.0).abs() > 0.03
+            && murmur_button_min_w(ui, "1.0×", MurmurBtn::Quiet, 54.0).clicked()
+        {
+            settings.animation_speed = 1.0;
+            *dirty = true;
+        }
+    });
+    setting_hint(
+        ui,
+        "Scales dashboard spring transitions and floating indicator waveform/morph motion (0.5× relaxed → 2.0× ultra-snappy).",
+    );
+
+    ui.space(4.0);
+    micro_section_label(ui, "Quick Note Window");
+
+    pref_row(ui, "Window opacity", |ui| {
+        fixed_width_label(
+            ui,
+            &format!("{:.0}%", settings.quick_note.opacity * 100.0),
+            44.0,
+            TextStyle::new(12.0).weight(Weight::Medium),
+            ui.surface.secondary_color(),
+        );
+        if murmur_slider(
+            ui,
+            &mut settings.quick_note.opacity,
+            0.68..=1.00,
+            156.0,
+            accent,
+        ) {
+            *slider_changed = true;
+        }
+        if murmur_button_min_w(ui, "Preview", MurmurBtn::Quiet, 72.0).clicked() {
+            app.core.open_quick_note();
+        }
+    });
+
+    hairline(ui);
+
+    pref_row(ui, "Corner roundness", |ui| {
+        let mut c_idx = settings.quick_note.corner_style.index();
+        if murmur_segment(ui, &mut c_idx, &["Crisp", "Rounded", "Extra"], 224.0) {
+            settings.quick_note.corner_style = QuickNoteCorner::from_index(c_idx);
+            *dirty = true;
+        }
+    });
+
+    hairline(ui);
+
+    pref_row(ui, "Editor text size", |ui| {
+        let mut fs_idx = (settings.quick_note.font_size as usize).min(2);
+        if murmur_segment(ui, &mut fs_idx, &["Compact", "Normal", "Large"], 224.0) {
+            settings.quick_note.font_size = fs_idx as u8;
+            *dirty = true;
+        }
+    });
+
+    hairline(ui);
+
+    pref_row(ui, "Keep Quick Note always on top", |ui| {
+        if murmur_toggle(ui, &mut settings.quick_note.always_on_top) {
+            *dirty = true;
+        }
+    });
+
+    ui.space(4.0);
+    micro_section_label(ui, "Audio Feedback");
+
     pref_row(ui, "Harmonic start & stop chimes", |ui| {
         if settings.sound_chimes {
             if murmur_slider(ui, &mut settings.sound_volume, 0.05..=1.0, 130.0, accent) {
                 *slider_changed = true;
             }
-            if murmur_button(ui, "Test", MurmurBtn::Quiet).clicked() {
+            if murmur_button_min_w(ui, "Test", MurmurBtn::Quiet, 54.0).clicked() {
                 app.core.sound.play_chime(true, settings.sound_volume);
             }
         }
         if murmur_toggle(ui, &mut settings.sound_chimes) {
             *dirty = true;
-            ui.ctx.request_relayout();
         }
     });
 }
@@ -1238,10 +1490,10 @@ fn show_system_pane(
         ui,
         "04",
         "System",
-        "Windows sign-in startup, tray lifecycle, and SHA-256-verified Stable or Nightly updates.",
+        "Windows sign-in startup, close/tray behavior, and SHA-256-verified Stable or Nightly updates.",
     );
 
-    micro_section_label(ui, "Startup & Tray");
+    micro_section_label(ui, "Startup & Window Lifecycle");
 
     pref_row(ui, "Launch on Windows startup (in tray)", |ui| {
         if murmur_toggle(ui, &mut settings.launch_at_startup) {
@@ -1269,14 +1521,21 @@ fn show_system_pane(
 
     hairline(ui);
 
-    pref_row(ui, "Close window to system tray", |ui| {
-        if murmur_toggle(ui, &mut settings.close_to_tray) {
+    pref_row(ui, "Window close button (×)", |ui| {
+        let mut close_idx = if settings.close_to_tray { 0 } else { 1 };
+        if murmur_segment(
+            ui,
+            &mut close_idx,
+            &["Hide to Tray", "Quit Immediately"],
+            248.0,
+        ) {
+            settings.close_to_tray = close_idx == 0;
             *dirty = true;
         }
     });
     setting_hint(
         ui,
-        "Clicking × hides the dashboard to the tray instead of quitting so global dictation stays active.",
+        "Default click follows this preference. Hold Ctrl + Click × anytime to invert it (force Quit or Hide to Tray), press Ctrl+Q to quit, or open the top-right ⋯ menu.",
     );
 
     hairline(ui);
@@ -1296,7 +1555,7 @@ fn show_system_pane(
 
     subtle_surface_id(ui, "sys-updates-card", vec2(14.0, 11.0), |ui| {
         ui.spacing = 6.0;
-        ui.horizontal_centered(|ui| {
+        studio_row(ui, 30.0, |ui| {
             ui.spacing = 8.0;
             ui.styled_text(
                 &format!("Murmur {}", current_build_label()),
@@ -1331,24 +1590,29 @@ fn show_system_pane(
             match upd_status {
                 UpdateStatus::Available(av) => {
                     if !av.release_url.is_empty()
-                        && murmur_button(ui, "Notes", MurmurBtn::Quiet).clicked()
+                        && murmur_button_min_w(ui, "Notes", MurmurBtn::Quiet, 64.0).clicked()
                     {
                         let _ = std::process::Command::new("cmd")
                             .args(["/C", "start", "", &av.release_url])
                             .spawn();
                     }
-                    if murmur_button(ui, "Install Update", MurmurBtn::Primary).clicked() {
+                    if murmur_button_min_w(ui, "Install Update", MurmurBtn::Primary, 138.0)
+                        .clicked()
+                    {
                         app.core.install_available_update(av.clone());
                     }
                 }
-                UpdateStatus::Checking
-                | UpdateStatus::Downloading { .. }
-                | UpdateStatus::Installing { .. } => {
-                    let _ = murmur_button(ui, "Working...", MurmurBtn::Quiet);
+                UpdateStatus::Checking => {
+                    let _ = murmur_button_min_w(ui, "Checking...", MurmurBtn::Quiet, 138.0);
+                }
+                UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. } => {
+                    let _ = murmur_button_min_w(ui, "Working...", MurmurBtn::Quiet, 138.0);
                 }
                 _ => {
-                    if murmur_button(ui, "Check for Updates", MurmurBtn::Primary).clicked() {
-                        app.core.check_for_updates(false);
+                    if murmur_button_min_w(ui, "Check for Updates", MurmurBtn::Primary, 138.0)
+                        .clicked()
+                    {
+                        app.core.check_for_updates(false, true);
                     }
                 }
             }

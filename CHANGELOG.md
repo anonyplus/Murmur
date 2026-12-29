@@ -5,6 +5,25 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-29
+
+### Added
+- **Universal Custom Shortcut Recorder (Global & Quick Note):** Click **Record** on either shortcut in **Settings → 01 Dictation** to bind *any* key combination (multi-modifier + key, function keys `F1–F12`, or modifier-only chords) with live held-key readout, conflict checks, `Esc` cancel, and a compact **Presets** picker (plus **Disable** for Quick Note).
+- **History Display Layouts (`Grid` | `List` | `Compact`), Search Highlighting & 5-Second Lossless Undo:**
+  - Switch seamlessly between **Grid** (responsive 1–4 column cards), **List** (centered editorial stream), and **Compact** (single-line scannable rows) directly from the History bar or **Settings → 02 Appearance**.
+  - Searching History highlights matched words right inside cards — including **1-edit typo tolerance** (e.g., searching `"clothse"` finds and highlights `"clothes"`).
+  - Added **Clear all** to delete all unstarred transcripts at once while **always protecting starred notes**, backed by a floating **5-second Undo popup** with a live countdown bar that restores both text and audio losslessly.
+- **Customizable Floating Indicator Size (`75%–150%`) & Global Animation Speed (`0.5×–2.0×`):** Scale Capsule, Mini Bar, Notch, or Orb sizing dynamically and tune spring/waveform animation speed across the entire app in **02 Appearance** (reflected live in the preview).
+- **Redesigned Studio Quick Note + Appearance Controls:** Quick Note now matches all 4 Murmur palettes in Dark/Light with the animated 3-bar acoustic mark, subtle layered translucency (`68%–100%`), selectable corner roundness (`Crisp` / `Rounded` / `Extra`), editor font size (`Compact` / `Normal` / `Large`), and an `Always on top` toggle inside **02 Appearance**.
+- **Unified Searchable Vocabulary Packs:** Combined Built-in and Custom packs into one clean filterable gallery — searching now filters **both** built-in packs (with live match counts) and custom packs, with inline editing, **Save as Custom**, **Restore Defaults**, and JSON import/export.
+- **Top-Bar `⋯` App Menu & Standard Window Close Convention (`×`, `Ctrl+Click ×`, `Ctrl+Q`):** Moved **Hide to Tray** and **Quit Murmur** out of the bottom-left Settings rail into a clean top-right `⋯` popover menu, added an explicit **Window close button (`×`)** preference (`Hide to Tray` | `Quit Immediately`) in **04 System**, and wired **`Ctrl+Click ×`** to invert the default action on demand.
+- **GitHub Actions Cloud Portable Builder & `-Fast` Local Builds:** Added on-demand `workflow_dispatch` cloud Portable ZIP builds to `.github/workflows/ci.yml` and a `-Fast` Thin-LTO flag to `build-portable.ps1`.
+
+### Fixed
+- **Dropdown Picker Selection Bug (`murmur_picker`):** Fixed a hit-test registration order bug where the popup backdrop intercepted clicks on every row after index 0 (preventing selection of non-first items in TinyASR and other expandable pickers).
+- **App-Wide 1-Frame Layout Glitches:** Replaced wrapping `horizontal_centered` rows with fixed-height single-pass `studio_row` / `pref_row`, constant-width dynamic action buttons (`murmur_button_min_w`), and `Order::Background` card backings across Settings, Models, Vocabulary, and History — eliminating millisecond glitches when switching shortcuts, toggling the indicator, checking for updates, or clicking **Edit** on packs/notes.
+- **Manual Update Check Feedback:** Clicking **Check for Updates** now holds a smooth `320 ms` minimum checking state and always displays an explicit confirmation toast (`Up to date` or error details).
+
 ## [0.3.0] - 2026-12-29
 
 ### Added

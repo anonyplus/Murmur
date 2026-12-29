@@ -131,7 +131,7 @@ jobs:
           $notes = @(
             "## Murmur $tag",
             "",
-            "Pure-Rust, 100% local Windows Liquid Glass dictation studio with locked-anchor live textbox streaming, 4 selectable refractive floating indicator styles, 7 offline speech engine families + OpenAI-compatible API mode, and massive built-in domain vocabulary packs.",
+            "Pure-Rust, 100% local Windows dictation studio with locked-anchor live textbox streaming, 4 resizable floating indicator styles, floating Quick Note scratchpad, 7 offline speech engine families + BYOM + OpenAI-compatible API mode, and editable domain vocabulary packs.",
             "",
             "### Downloads",
             "- **Windows Installer (``Murmur-$tag-windows-x64-setup.exe``)** — Standard installer (user or machine scope). Stores your settings, models, and history safely in ``%LOCALAPPDATA%\Murmur\Data`` across upgrades.",

@@ -16,12 +16,16 @@
 
 .PARAMETER SkipBuild
     Skip `cargo build --release` and package the existing target\release\murmur.exe.
+
+.PARAMETER Fast
+    Use Thin-LTO + parallel codegen units for fast local iteration builds (~90s instead of full Fat-LTO).
 #>
 
 param(
     [string]$OutDir = "",
     [string]$ZipPath = "",
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$Fast
 )
 
 $ErrorActionPreference = "Stop"
@@ -73,11 +77,19 @@ if (-not $SkipBuild) {
         }
     }
 
-    Write-Host "Building Murmur (MSVC Release + Thin LTO + AVX2 dynamic-backends)..." -ForegroundColor Cyan
+    if ($Fast) {
+        Write-Host "Building Murmur (MSVC Release - Fast Thin-LTO local build)..." -ForegroundColor Cyan
+    } else {
+        Write-Host "Building Murmur (MSVC Release - Fat-LTO size-optimized AVX2 build)..." -ForegroundColor Cyan
+    }
 
     if ((Get-Command cl.exe -ErrorAction SilentlyContinue) -and (Get-Command cmake.exe -ErrorAction SilentlyContinue)) {
         if ($RedistDirs.Count -gt 0) {
             $env:MURMUR_VC_REDIST_DIRS = ($RedistDirs -join ';')
+        }
+        if ($Fast) {
+            $env:CARGO_PROFILE_RELEASE_LTO = "thin"
+            $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16"
         }
         Push-Location $ProjRoot
         try {
@@ -93,6 +105,11 @@ if (-not $SkipBuild) {
         $VcVars = Join-Path $VsRoot "VC\Auxiliary\Build\vcvars64.bat"
         $CmakeBin = Join-Path $VsRoot "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
         $NinjaBin = Join-Path $VsRoot "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+        $FastLines = if ($Fast) {
+            "set `"CARGO_PROFILE_RELEASE_LTO=thin`"`r`nset `"CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`""
+        } else {
+            ""
+        }
 
         $TmpBat = Join-Path $env:TEMP ("murmur_build_release_{0}.cmd" -f $PID)
         @"
@@ -102,6 +119,7 @@ if errorlevel 1 exit /b 1
 set "PATH=$CmakeBin;$NinjaBin;%PATH%"
 set "CMAKE_GENERATOR=Ninja"
 set "MURMUR_VC_REDIST_DIRS=$($RedistDirs -join ';')"
+$FastLines
 cd /d "$ProjRoot"
 cargo build --release
 "@ | Set-Content -Path $TmpBat -Encoding ASCII

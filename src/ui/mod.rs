@@ -32,10 +32,21 @@ use rust_glass::{Painter, Quality, Waker};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU16, Ordering};
 use std::time::Duration;
 
 static ACTIVE_COLOR_THEME: AtomicU8 = AtomicU8::new(0);
+static ACTIVE_ANIM_SPEED_X100: AtomicU16 = AtomicU16::new(100);
+
+/// Active global animation speed multiplier (`0.5` relaxed .. `2.0` snappy, default `1.0`).
+pub fn active_anim_speed() -> f32 {
+    (ACTIVE_ANIM_SPEED_X100.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.5, 2.0)
+}
+
+/// Critically-damped studio spring tuning scaled cleanly by user's `animation_speed`.
+pub fn anim_tuning(base_secs: f32) -> Tuning {
+    Tuning::new((base_secs / active_anim_speed()).clamp(0.035, 0.55), 1.0)
+}
 #[cfg(windows)]
 static SYSTEM_THEME_DIRTY: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
@@ -215,6 +226,13 @@ pub enum MurmurBtn {
 /// Crisp `6 px` chamfered Studio Glass button with subtle top Fresnel catchlight, silky
 /// hover response, and zero expensive per-button fullscreen backdrop copies.
 pub fn murmur_button(ui: &mut Ui, label: &str, style: MurmurBtn) -> Response {
+    murmur_button_min_w(ui, label, style, 34.0)
+}
+
+/// Fixed minimum-width variant of [`murmur_button`] so dynamic state labels
+/// (`Check for Updates` / `Checking...`, `Record` / `Cancel`, `Edit ▾` / `Edit ▴`)
+/// keep a rock-solid constant width with zero layout ripple!
+pub fn murmur_button_min_w(ui: &mut Ui, label: &str, style: MurmurBtn, min_w: f32) -> Response {
     let id = ui.next_id();
     let txt_style = TextStyle::new(12.0).weight(if style == MurmurBtn::Primary {
         Weight::Semibold
@@ -222,7 +240,7 @@ pub fn murmur_button(ui: &mut Ui, label: &str, style: MurmurBtn) -> Response {
         Weight::Medium
     });
     let layout = ui.layout_text(label, &txt_style);
-    let w = (layout.size.x + 24.0).max(34.0);
+    let w = (layout.size.x + 24.0).max(min_w);
     let h = 28.0;
     let rect = ui.allocate_fixed(vec2(w, h));
     let r = ui.interact(id, rect, Sense::Click);
@@ -232,10 +250,10 @@ pub fn murmur_button(ui: &mut Ui, label: &str, style: MurmurBtn) -> Response {
 
     let hov = ui
         .ctx
-        .animate_bool(id.with("h"), r.hovered, Tuning::new(0.12, 1.0));
+        .animate_bool(id.with("h"), r.hovered, anim_tuning(0.12));
     let press = ui
         .ctx
-        .animate_bool(id.with("p"), r.held, Tuning::new(0.09, 1.0));
+        .animate_bool(id.with("p"), r.held, anim_tuning(0.09));
     let dark = ui.ctx.theme.dark;
     let pal = active_palette(ui.ctx);
     let danger = Color::hex(0xDF5855);
@@ -323,10 +341,10 @@ pub fn murmur_toggle(ui: &mut Ui, on: &mut bool) -> bool {
 
     let t = ui
         .ctx
-        .animate_bool(id.with("t"), *on, Tuning::new(0.13, 1.0));
+        .animate_bool(id.with("t"), *on, anim_tuning(0.13));
     let hov = ui
         .ctx
-        .animate_bool(id.with("h"), r.hovered, Tuning::new(0.12, 1.0));
+        .animate_bool(id.with("h"), r.hovered, anim_tuning(0.12));
     let dark = ui.ctx.theme.dark;
     let pal = active_palette(ui.ctx);
     let accent = pal.accent;
@@ -571,7 +589,7 @@ pub fn murmur_segment(ui: &mut Ui, selected: &mut usize, labels: &[&str], width:
     let changed = *selected != before;
     let target_x = item_w * (*selected as f32 + 0.5);
     let mut pos: Spring = ui.ctx.try_get(id.with("pos")).unwrap_or_else(|| Spring::new(target_x));
-    if pos.step_within(target_x, Tuning::new(0.15, 1.0), ui.ctx.dt, 0.05) {
+    if pos.step_within(target_x, anim_tuning(0.15), ui.ctx.dt, 0.05) {
         ui.ctx.request_repaint();
     }
     ui.ctx.set(id.with("pos"), pos);
@@ -785,7 +803,7 @@ pub fn murmur_picker(
     let target_open = if is_open { 1.0 } else { 0.0 };
     if st
         .open_t
-        .step_within(target_open, Tuning::new(0.13, 1.0), dt, 0.005)
+        .step_within(target_open, anim_tuning(0.13), dt, 0.005)
     {
         ui.ctx.request_repaint();
     }
@@ -877,10 +895,18 @@ pub fn murmur_picker(
         }
         let scroll_y = st.scroll.value;
 
-        // Register panel hit blocker + per-row interactive hits on Order::Popup layer
+        // Register panel hit blocker FIRST so per-row interactive hits registered AFTER it win!
+        // (In rust-glass, later hits on the same layer sit on top of earlier ones!)
         let mut hovered_row: Option<usize> = None;
         let mut clicked_row: Option<usize> = None;
-        if is_open && open_v > 0.35 {
+        if is_open {
+            let _ = ui.ctx.interact(
+                id.with("panel-catch"),
+                panel_rect,
+                ui.ctx.screen,
+                pop_layer,
+                Sense::Hover,
+            );
             for idx in 0..options.len() {
                 let ry = list_rect.min.y + idx as f32 * row_h - scroll_y;
                 if ry + row_h < list_rect.min.y - 2.0 || ry > list_rect.max.y + 2.0 {
@@ -903,14 +929,6 @@ pub fn murmur_picker(
                     clicked_row = Some(idx);
                 }
             }
-            // Catch stray clicks inside panel frame without leaking through to widgets underneath
-            let _ = ui.ctx.interact(
-                id.with("panel-catch"),
-                panel_rect,
-                ui.ctx.screen,
-                pop_layer,
-                Sense::Hover,
-            );
         }
 
         if let Some(pick) = clicked_row {
@@ -926,7 +944,7 @@ pub fn murmur_picker(
         let target_hy = focus_idx as f32 * row_h;
         if st
             .highlight_y
-            .step_within(target_hy, Tuning::new(0.11, 1.0), dt, 0.25)
+            .step_within(target_hy, anim_tuning(0.11), dt, 0.25)
         {
             ui.ctx.request_repaint();
         }
@@ -1090,10 +1108,27 @@ pub fn fixed_width_label(ui: &mut Ui, text: &str, width: f32, style: TextStyle, 
     ui.painter().text_centered(text_r, &layout, col, 1.0);
 }
 
+/// Single-pass non-wrapping fixed-height horizontal row (`wrap: false`, exact `min.x`).
+///
+/// Unlike `ui.horizontal_centered` (which uses `Align::Center` + 1-frame-lagged `SizeMem`
+/// that can wrap or horizontally shift for 1 frame whenever children change width or toggle),
+/// `studio_row` NEVER wraps, NEVER jumps vertically, and NEVER flashes a 1-frame glitch!
+pub fn studio_row<R>(ui: &mut Ui, height: f32, f: impl FnOnce(&mut Ui) -> R) -> R {
+    let id = ui.next_id();
+    let w = ui.available_width();
+    let r = ui.allocate_min(vec2(w, height), vec2(w.min(120.0), height));
+    ui.row_in_rect(id, r, f)
+}
+
 /// Clean borderless preference row (left crisp text label, right interactive control —
-/// ZERO candy-colored square icons!).
+/// ZERO candy-colored square icons, ZERO 1-frame wrap/shift glitches!).
 pub fn pref_row(ui: &mut Ui, label: &str, right: impl FnOnce(&mut Ui)) {
-    ui.horizontal_centered(|ui| {
+    pref_row_h(ui, 32.0, label, right);
+}
+
+/// Height-configurable variant of [`pref_row`] for taller controls (e.g. 48 px anchor grids).
+pub fn pref_row_h(ui: &mut Ui, height: f32, label: &str, right: impl FnOnce(&mut Ui)) {
+    studio_row(ui, height, |ui| {
         ui.spacing = 10.0;
         let style = TextStyle::new(13.0).weight(Weight::Regular);
         ui.styled_text(label, style, ui.surface.text_color().fade(0.92));
@@ -1164,110 +1199,6 @@ fn subtle_surface_inner<R>(ui: &mut Ui, id: Id, pad: Vec2, f: impl FnOnce(&mut U
         });
     }
     out
-}
-
-/// Tactile selectable Liquid Glass toggle chip (replaces generic stacked candy-icon rows!).
-pub fn glass_toggle_chip(ui: &mut Ui, id_salt: &str, title: &str, meta: &str, active: &mut bool) -> bool {
-    let dark = ui.ctx.theme.dark;
-    let accent = ui.ctx.theme.accent;
-    let title_style = TextStyle::new(12.5).weight(Weight::Medium);
-    let meta_style = TextStyle::new(11.0).weight(Weight::Regular);
-    let tl = ui.layout_text(title, &title_style);
-    let ml = ui.layout_text(meta, &meta_style);
-
-    let pad_x = 13.0;
-    let dot_d = 6.5;
-    let w = pad_x + dot_d + 8.0 + tl.size.x + 6.0 + ml.size.x + pad_x;
-    let h = 34.0;
-
-    let rect = ui.allocate_fixed(vec2(w, h));
-    let id = ui.make_id(("chip", id_salt));
-    let resp = ui.interact(id, rect, Sense::Click);
-    if resp.hovered || resp.held {
-        ui.ctx.cursor = Cursor::Pointer;
-    }
-    let mut changed = false;
-    if resp.clicked {
-        *active = !*active;
-        changed = true;
-    }
-
-    let on_t = ui.ctx.animate_bool(id.with("on"), *active, Tuning::SNAP);
-    let hov_t = ui.ctx.animate_bool(id.with("hov"), resp.hovered, Tuning::SNAP);
-
-    if on_t > 0.04 {
-        let mat = Material {
-            refraction: 14.0,
-            depth: 8.0,
-            dispersion: 0.34,
-            blur: 2.0,
-            haze: 0.0,
-            rim: 0.72 * on_t,
-            rim_width: 0.9,
-            shadow: 0.08 * on_t,
-            shadow_radius: 8.0,
-            shadow_y: 2.0,
-            tint: Some(if dark {
-                accent.alpha(0.16 * on_t)
-            } else {
-                accent.alpha(0.12 * on_t)
-            }),
-            ..Material::CLEAR
-        };
-        ui.glass(id.with("g"), rect, 6.0, mat, false);
-    }
-
-    let txt_col = ui
-        .surface
-        .secondary_color()
-        .lerp(ui.surface.text_color(), 0.35 + 0.65 * on_t);
-    let meta_col = ui.surface.secondary_color().fade(0.62 + 0.25 * on_t);
-    let pal = active_palette(ui.ctx);
-
-    let mut p = ui.painter();
-    let idle_fill = pal.surface_tint.alpha(if dark {
-        0.035 + 0.035 * hov_t
-    } else {
-        0.032 + 0.028 * hov_t
-    });
-    if on_t < 0.98 {
-        p.fill(rect, 6.0, idle_fill.fade(1.0 - on_t));
-    }
-    let border = pal
-        .border_tint
-        .alpha(if dark { 0.09 + 0.06 * hov_t } else { 0.09 + 0.05 * hov_t })
-        .lerp(accent.alpha(if dark { 0.45 } else { 0.42 }), on_t);
-    p.stroke(rect, 6.0, 1.0, border);
-
-    let cy = rect.center().y;
-    let dot_r = Rect::from_center_size(vec2(rect.min.x + pad_x + dot_d * 0.5, cy), vec2(dot_d, dot_d));
-    let dot_off = if dark {
-        Color::WHITE.alpha(0.22)
-    } else {
-        Color::BLACK.alpha(0.22)
-    };
-    let dot_col = dot_off.lerp(accent, on_t);
-    if on_t > 0.1 {
-        p.shadow(dot_r.expand(2.5), Corner::Capsule, 5.0, accent.alpha(0.55 * on_t));
-    }
-    p.fill(dot_r, Corner::Capsule, dot_col);
-
-    let txt_x = dot_r.max.x + 8.0;
-    p.text_centered(
-        Rect::from_min_size(vec2(txt_x, cy - tl.size.y * 0.5), tl.size),
-        &tl,
-        txt_col,
-        1.0,
-    );
-    let meta_x = txt_x + tl.size.x + 6.0;
-    p.text_centered(
-        Rect::from_min_size(vec2(meta_x, cy - ml.size.y * 0.5), ml.size),
-        &ml,
-        meta_col,
-        1.0,
-    );
-
-    changed
 }
 
 // ---------- Zero-Scrollbar Silky Vertical Scroll (`silent_scroll`) ----------
@@ -1474,18 +1405,18 @@ fn top_glass_nav(ui: &mut Ui, selected: &mut usize, labels: &[&str], item_w: f32
     let target = drag_target.unwrap_or_else(|| center_for(*selected));
     // Crisp, lag-free critically damped glide (`zeta = 1.0`, zero overshoot!)
     let follow = if drag_target.is_some() {
-        Tuning::new(0.075, 1.0)
+        anim_tuning(0.075)
     } else {
-        Tuning::new(0.16, 1.0)
+        anim_tuning(0.16)
     };
     let mut moving = st.pos.step_within(target, follow, dt, SPRING_POINTS);
 
     let far = (st.pos.value - target).abs() > item_w * 0.16;
     let want_lift = st.dragging || (far && st.lift.value > 0.24);
     let lift_tuning = if want_lift {
-        Tuning::new(0.14, 1.0)
+        anim_tuning(0.14)
     } else {
-        Tuning::new(0.16, 1.0)
+        anim_tuning(0.16)
     };
     moving |= st.lift.step(want_lift as u32 as f32, lift_tuning, dt);
 
@@ -2292,6 +2223,14 @@ pub enum HostRequest {
     Quit,
 }
 
+#[derive(Clone, Debug)]
+pub struct PendingHistoryUndo {
+    pub entries: Vec<HistoryEntry>,
+    pub created_at: std::time::Instant,
+    pub duration: Duration,
+    pub label: String,
+}
+
 pub struct MurmurApp {
     pub core: Arc<AppCore>,
     pub page: Page,
@@ -2324,6 +2263,7 @@ pub struct MurmurApp {
     pub editing_history_last_snap: String,
     pub storage_warning_dismissed: bool,
     pub old_unstarred_30d: (usize, u64),
+    pub pending_history_undo: Option<PendingHistoryUndo>,
     pub mic_devices: Vec<String>,
     mic_devices_loaded: bool,
 
@@ -2334,6 +2274,7 @@ pub struct MurmurApp {
     pub vocab_search: String,
     pub vocab_creating_pack: bool,
     pub vocab_inspect_builtin: Option<&'static str>,
+    pub vocab_inspect_custom: Option<usize>,
     pub vocab_builtin_new_term: String,
     pub vocab_builtin_new_spoken: String,
     pub vocab_builtin_new_written: String,
@@ -2432,6 +2373,7 @@ impl MurmurApp {
                 editing_history_last_snap: String::new(),
                 storage_warning_dismissed: false,
                 old_unstarred_30d,
+                pending_history_undo: None,
                 mic_devices: Vec::new(),
                 mic_devices_loaded: false,
                 settings_tab: 0,
@@ -2440,6 +2382,7 @@ impl MurmurApp {
                 vocab_search: String::new(),
                 vocab_creating_pack: false,
                 vocab_inspect_builtin: None,
+                vocab_inspect_custom: None,
                 vocab_builtin_new_term: String::new(),
                 vocab_builtin_new_spoken: String::new(),
                 vocab_builtin_new_written: String::new(),
@@ -2477,6 +2420,197 @@ impl MurmurApp {
     /// stops) so dragging sliders stays silky 120 FPS with zero disk I/O jitter!
     pub fn schedule_debounced_save(&mut self, now: f64) {
         self.debounced_save_at = Some(now + 0.25);
+    }
+
+    /// Arm a 5-second reversible Undo banner for deleted history entries (finalizing any
+    /// previous expired/replaced deletion's audio files first).
+    pub fn push_history_undo(&mut self, entries: Vec<HistoryEntry>, label: String) {
+        if entries.is_empty() {
+            return;
+        }
+        self.flush_pending_history_undo();
+        self.pending_history_undo = Some(PendingHistoryUndo {
+            entries,
+            created_at: std::time::Instant::now(),
+            duration: Duration::from_secs(5),
+            label,
+        });
+    }
+
+    /// Finalize any pending reversible history deletion (removing its audio files cleanly).
+    pub fn flush_pending_history_undo(&mut self) {
+        if let Some(prev) = self.pending_history_undo.take() {
+            self.core.history.finalize_deleted_audio(&prev.entries);
+        }
+    }
+
+    /// Floating bottom-center 5-second Undo popup bar (with live animated countdown progress)
+    /// rendered on `Order::Popup` so the user can reverse a deletion even if they scroll or
+    /// switch tabs within 5 seconds!
+    fn draw_undo_popup(&mut self, ctx: &mut Context) {
+        let Some(ref pending) = self.pending_history_undo else {
+            return;
+        };
+        let elapsed = pending.created_at.elapsed();
+        if elapsed >= pending.duration {
+            self.flush_pending_history_undo();
+            self.refresh_history();
+            return;
+        }
+
+        let rem = pending.duration.saturating_sub(elapsed);
+        let frac = (rem.as_secs_f32() / pending.duration.as_secs_f32()).clamp(0.0, 1.0);
+        let rem_secs = rem.as_secs_f32().ceil().clamp(1.0, 5.0) as u32;
+        let label = pending.label.clone();
+
+        if self.window_visible {
+            ctx.request_repaint_after(Duration::from_millis(24));
+        }
+
+        let dark = ctx.theme.dark;
+        let pal = active_palette(ctx);
+        let accent = pal.accent;
+        let screen = ctx.screen;
+        let pop_id = Id::new("history-undo-popup");
+        let layer = ctx.layer(pop_id, rust_glass::context::Order::Popup);
+
+        let bar_w = (screen.width() - 48.0).clamp(320.0, 480.0);
+        let bar_h = 46.0f32;
+        let bar_rect = Rect::from_center_size(
+            vec2(screen.center().x, screen.max.y - bar_h * 0.5 - 18.0),
+            vec2(bar_w, bar_h),
+        );
+
+        let close_r = Rect::from_center_size(
+            vec2(bar_rect.max.x - 19.0, bar_rect.center().y - 1.0),
+            vec2(24.0, 24.0),
+        );
+        let undo_r = Rect::from_center_size(
+            vec2(close_r.min.x - 42.0, bar_rect.center().y - 1.0),
+            vec2(68.0, 28.0),
+        );
+
+        // Register blocker first, then interactive buttons on top
+        let _ = ctx.interact(pop_id.with("bg"), bar_rect, screen, layer, Sense::Hover);
+        let undo_resp = ctx.interact(pop_id.with("undo"), undo_r, screen, layer, Sense::Click);
+        let close_resp = ctx.interact(pop_id.with("close"), close_r, screen, layer, Sense::Click);
+        if undo_resp.hovered || close_resp.hovered {
+            ctx.cursor = Cursor::Pointer;
+        }
+        let uh = ctx.animate_bool(pop_id.with("uh"), undo_resp.hovered, anim_tuning(0.10));
+        let ch = ctx.animate_bool(pop_id.with("ch"), close_resp.hovered, anim_tuning(0.10));
+
+        let lbl_style = TextStyle::new(12.2)
+            .weight(Weight::Medium)
+            .truncate((undo_r.min.x - bar_rect.min.x - 52.0).max(80.0));
+        let sec_style = TextStyle::new(10.8).weight(Weight::Semibold);
+        let undo_style = TextStyle::new(12.0).weight(Weight::Semibold);
+        let lbl_layout = ctx.text.layout(&label, &lbl_style);
+        let sec_layout = ctx.text.layout(&format!("{rem_secs}s"), &sec_style);
+        let undo_layout = ctx.text.layout("Undo", &undo_style);
+
+        let glass_mat = Material {
+            refraction: 16.0,
+            depth: 9.0,
+            dispersion: 0.36,
+            blur: 8.0,
+            haze: 0.14,
+            rim: 0.80,
+            rim_width: 0.9,
+            shadow: 0.24,
+            shadow_radius: 18.0,
+            shadow_y: 8.0,
+            tint: Some(if dark {
+                pal.bg_top.alpha(0.88)
+            } else {
+                Color::WHITE.alpha(0.92)
+            }),
+            ..Material::CLEAR
+        };
+        let mut glass = Glass::new(bar_rect, 10.0, glass_mat);
+        glass.darkness = Some(if dark { 1.0 } else { 0.0 });
+
+        let text_col = if dark {
+            Color::WHITE.fade(0.94)
+        } else {
+            Color::hex(0x14171C)
+        };
+        let sec_col = if dark {
+            Color::WHITE.fade(0.58)
+        } else {
+            Color::hex(0x14171C).fade(0.58)
+        };
+
+        {
+            let mut p = ctx.painter(layer, screen);
+            p.shadow(
+                bar_rect.expand(1.0),
+                10.0,
+                16.0,
+                Color::BLACK.alpha(if dark { 0.48 } else { 0.16 }),
+            );
+            p.glass(&glass);
+            p.stroke(
+                bar_rect,
+                10.0,
+                1.0,
+                pal.border_tint.alpha(if dark { 0.18 } else { 0.15 }),
+            );
+
+            // Live 5-second countdown progress track along the bottom edge
+            let prog_margin = 10.0f32;
+            let track_w = (bar_w - prog_margin * 2.0).max(20.0);
+            let track_y = bar_rect.max.y - 3.5;
+            let track_r = Rect::from_min_size(vec2(bar_rect.min.x + prog_margin, track_y), vec2(track_w, 2.2));
+            p.fill(track_r, 1.1, pal.surface_tint.alpha(0.10));
+            let fill_r = Rect::from_min_size(
+                vec2(bar_rect.min.x + prog_margin, track_y),
+                vec2((track_w * frac).max(2.0), 2.2),
+            );
+            p.fill(fill_r, 1.1, accent);
+
+            // Text label + countdown badge
+            let cy = bar_rect.center().y - 1.0;
+            p.text(
+                vec2(bar_rect.min.x + 14.0, cy - lbl_layout.size.y * 0.5),
+                &lbl_layout,
+                text_col,
+            );
+            p.text_centered(
+                Rect::from_center_size(vec2(undo_r.min.x - 18.0, cy), sec_layout.size),
+                &sec_layout,
+                sec_col,
+                1.0,
+            );
+
+            // Prominent Undo button
+            p.fill(undo_r, 6.0, accent.alpha(0.88 + 0.12 * uh));
+            p.stroke(undo_r, 6.0, 0.9, pal.spec_tint.alpha(0.28));
+            let undo_fg = if dark { Color::hex(0x0B0C0E) } else { Color::WHITE };
+            p.text_centered(undo_r, &undo_layout, undo_fg, 1.0);
+
+            // Subtle dismiss × icon
+            if ch > 0.01 {
+                p.fill(close_r, Corner::Capsule, pal.surface_tint.alpha(0.10 * ch));
+            }
+            p.icon(close_r.center(), 11.5, Icon::Close, sec_col.lerp(text_col, ch));
+        }
+
+        if undo_resp.clicked {
+            if let Some(u) = self.pending_history_undo.take() {
+                match self.core.history.restore_entries(&u.entries) {
+                    Ok(n) => {
+                        self.refresh_history();
+                        let noun = if n == 1 { "note" } else { "notes" };
+                        ctx.toast(Some(Icon::Check), format!("Restored {n} {noun}"));
+                    }
+                    Err(e) => ctx.toast(Some(Icon::Warning), format!("Undo failed: {e}")),
+                }
+            }
+        } else if close_resp.clicked {
+            self.flush_pending_history_undo();
+            self.refresh_history();
+        }
     }
 
     pub fn sync_tray_menu_state(&self) {
@@ -2553,15 +2687,18 @@ impl MurmurApp {
         } else {
             Quality::Full
         };
-        let (theme_mode, color_theme, glass_tint, liq) = {
+        let (theme_mode, color_theme, glass_tint, liq, anim_speed, quick_note_app) = {
             let s = self.core.settings.lock();
             (
                 s.theme_mode,
                 s.color_theme,
                 s.glass_tint.clamp(0.0, 1.0),
                 s.liquidity.clamp(0.0, 1.0),
+                s.animation_speed.clamp(0.5, 2.0),
+                s.quick_note,
             )
         };
+        ACTIVE_ANIM_SPEED_X100.store((anim_speed * 100.0).round() as u16, Ordering::Relaxed);
         if theme_mode == ThemeMode::System {
             #[cfg(windows)]
             let dirty_flag = SYSTEM_THEME_DIRTY.swap(false, Ordering::AcqRel);
@@ -2610,9 +2747,12 @@ impl MurmurApp {
             if self.main_hwnd != 0 {
                 apply_frameless_dwm_style(self.main_hwnd, dark_mode, color_theme);
             }
-            self.core
-                .quick_note
-                .apply_theme(dark_mode, palette_accent_rgb(color_theme, dark_mode));
+            self.core.quick_note.apply_theme(
+                dark_mode,
+                color_theme,
+                palette_accent_rgb(color_theme, dark_mode),
+                quick_note_app,
+            );
             self.sync_tray_menu_state();
         }
     }
@@ -2720,15 +2860,22 @@ impl MurmurApp {
     /// - Right: whisper-quiet theme switch + native frameless `–` (minimize) & `×` (hide to tray)
     /// - Empty bar background: native 120 FPS OS drag (`WM_NCLBUTTONDOWN / HTCAPTION`)!
     fn draw_top_bar(&mut self, ctx: &mut Context, bar_rect: Rect, snap: &UiSnapshot) {
-        let close_to_tray = self.core.settings.lock().close_to_tray;
+        let (close_to_tray, note_hotkey) = {
+            let s = self.core.settings.lock();
+            (s.close_to_tray, s.note_hotkey.clone())
+        };
         let mut dark_mode = ctx.theme.dark;
         let mut theme_toggled = false;
         let mut want_toggle_rec = false;
+        let mut want_open_quick_note = false;
+        let mut want_hide_to_tray = false;
+        let mut want_quit_now = false;
         let mut want_minimize = false;
         let mut want_toggle_maximize = false;
         let mut want_close = false;
         let mut next_page = self.page;
         let is_maximized = is_native_window_maximized(self.main_hwnd);
+        let ctrl_held = ctx.input.modifiers.command;
 
         // Subtle drag layer underneath the interactive controls in the top bar!
         let drag_id = Id::new("frameless-topbar-drag");
@@ -2819,14 +2966,250 @@ impl MurmurApp {
                 }
             });
 
-            // 4. RIGHT: Minimal Theme Toggle + Frameless Minimize (`–`) + Full-Window Maximize (`□`) + Close (`×`)
-            let right_w = 138.0;
+            // 4. RIGHT: Clean `⋯` App Menu (Quick Note / Hide to Tray / Quit) + Theme + `–` + `□` + `×`
+            let right_w = 172.0;
             let right_rect = Rect::from_min_size(
                 vec2(bar_rect.max.x - EDGE_PAD - right_w, cy - 14.0),
                 vec2(right_w, 28.0),
             );
             ui.row_in_rect("win-controls", right_rect, |ui| {
                 ui.spacing = 6.0;
+
+                // App Menu (`⋯`) micro-button opening floating Liquid Glass action popover
+                let menu_r = ui.allocate_fixed(vec2(28.0, 28.0));
+                let menu_id = ui.make_id("btn-app-menu");
+                let mur = ui.interact(menu_id, menu_r, Sense::Click);
+                if mur.hovered {
+                    ui.ctx.cursor = Cursor::Pointer;
+                    tooltip(ui.ctx, menu_id, menu_r, "App menu · Quick Note, Hide to Tray, Quit");
+                }
+                let mut menu_open = ui.ctx.popup_open(menu_id);
+                let mut opened_now = false;
+                if mur.clicked {
+                    menu_open = !menu_open;
+                    ui.ctx.set_popup(menu_id, menu_open);
+                    opened_now = menu_open;
+                }
+                let muh = ui
+                    .ctx
+                    .animate_bool(menu_id.with("h"), mur.hovered || menu_open, anim_tuning(0.11));
+                let mucol = ui.surface.secondary_color().lerp(ui.surface.text_color(), muh);
+                {
+                    let mut p = ui.painter();
+                    if muh > 0.01 {
+                        p.fill(
+                            menu_r,
+                            Corner::Capsule,
+                            if dark {
+                                Color::WHITE.alpha(0.08 * muh)
+                            } else {
+                                Color::BLACK.alpha(0.06 * muh)
+                            },
+                        );
+                    }
+                    let mc = menu_r.center();
+                    for dx in [-5.0f32, 0.0, 5.0] {
+                        let dot = Rect::from_center_size(vec2(mc.x + dx, mc.y), vec2(2.6, 2.6));
+                        p.fill(dot, Corner::Capsule, mucol);
+                    }
+                }
+
+                // Floating Liquid Glass App Menu popover (`Order::Popup`)
+                let mut menu_t: Spring = ui
+                    .ctx
+                    .try_get(menu_id.with("ot"))
+                    .unwrap_or_else(|| Spring::new(0.0));
+                if menu_t.step_within(
+                    if menu_open { 1.0 } else { 0.0 },
+                    anim_tuning(0.12),
+                    ui.ctx.dt,
+                    0.005,
+                ) {
+                    ui.ctx.request_repaint();
+                }
+                ui.ctx.set(menu_id.with("ot"), menu_t);
+                let mv = menu_t.value.clamp(0.0, 1.0);
+                if menu_open || mv > 0.02 {
+                    let mw = 224.0f32;
+                    let row_h = 32.0f32;
+                    let pad = 6.0f32;
+                    let full_h = pad * 2.0 + row_h * 3.0 + 9.0;
+                    let anim_h = (full_h * (0.76 + 0.24 * mv)).max(24.0);
+                    let mx = (menu_r.max.x - mw).max(10.0);
+                    let my = menu_r.max.y + 8.0;
+                    let pop_rect = Rect::from_min_size(vec2(mx, my), vec2(mw, anim_h));
+                    let pop_layer = ui
+                        .ctx
+                        .layer(menu_id.with("pop"), rust_glass::context::Order::Popup);
+
+                    if menu_open && !opened_now {
+                        let outside = ui.ctx.pressed_outside(pop_rect)
+                            && !ui.ctx.input.pointer.is_some_and(|pt| menu_r.contains(pt));
+                        if ui.ctx.input.take_key(rust_glass::input::Key::Escape) || outside {
+                            menu_open = false;
+                            ui.ctx.set_popup(menu_id, false);
+                        }
+                    }
+
+                    let row_rects = [
+                        Rect::from_min_size(
+                            vec2(pop_rect.min.x + pad, pop_rect.min.y + pad),
+                            vec2(mw - pad * 2.0, row_h),
+                        ),
+                        Rect::from_min_size(
+                            vec2(pop_rect.min.x + pad, pop_rect.min.y + pad + row_h),
+                            vec2(mw - pad * 2.0, row_h),
+                        ),
+                        Rect::from_min_size(
+                            vec2(pop_rect.min.x + pad, pop_rect.min.y + pad + row_h * 2.0 + 9.0),
+                            vec2(mw - pad * 2.0, row_h),
+                        ),
+                    ];
+                    let sep_y = pop_rect.min.y + pad + row_h * 2.0 + 4.5;
+
+                    let mut hovered_item: Option<usize> = None;
+                    let mut clicked_item: Option<usize> = None;
+                    if menu_open {
+                        // Register backdrop blocker BEFORE rows so row clicks always win!
+                        let _ = ui.ctx.interact(
+                            menu_id.with("catch"),
+                            pop_rect,
+                            ui.ctx.screen,
+                            pop_layer,
+                            Sense::Hover,
+                        );
+                        for (idx, rr) in row_rects.iter().enumerate() {
+                            let resp = ui.ctx.interact(
+                                menu_id.with(("mitem", idx)),
+                                *rr,
+                                pop_rect,
+                                pop_layer,
+                                Sense::Click,
+                            );
+                            if resp.hovered {
+                                hovered_item = Some(idx);
+                                ui.ctx.cursor = Cursor::Pointer;
+                            }
+                            if resp.clicked {
+                                clicked_item = Some(idx);
+                            }
+                        }
+                    }
+                    if let Some(pick) = clicked_item {
+                        ui.ctx.set_popup(menu_id, false);
+                        match pick {
+                            0 => want_open_quick_note = true,
+                            1 => want_hide_to_tray = true,
+                            _ => want_quit_now = true,
+                        }
+                    }
+
+                    let pal = active_palette(ui.ctx);
+                    let pop_mat = Material {
+                        refraction: 18.0,
+                        depth: 10.0,
+                        dispersion: 0.42,
+                        blur: 8.0,
+                        haze: 0.16,
+                        rim: 0.84,
+                        rim_width: 0.95,
+                        shadow: 0.22,
+                        shadow_radius: 18.0,
+                        shadow_y: 8.0,
+                        tint: Some(if dark {
+                            pal.bg_top.alpha(0.88)
+                        } else {
+                            Color::WHITE.alpha(0.90)
+                        }),
+                        ..Material::CLEAR
+                    };
+                    let mut pop_glass = Glass::new(pop_rect, 9.0, pop_mat);
+                    pop_glass.darkness = Some(if dark { 1.0 } else { 0.0 });
+
+                    let note_hint = if note_hotkey.trim().is_empty() {
+                        String::new()
+                    } else {
+                        note_hotkey.clone()
+                    };
+                    let labels = [
+                        ("Open Quick Note", note_hint.as_str()),
+                        ("Hide to Tray", ""),
+                        ("Quit Murmur", "Ctrl+Q"),
+                    ];
+                    let layouts: Vec<_> = labels
+                        .iter()
+                        .map(|(l, r)| {
+                            (
+                                ui.layout_text(l, &TextStyle::new(12.2).weight(Weight::Medium)),
+                                ui.layout_text(r, &TextStyle::new(10.8)),
+                            )
+                        })
+                        .collect();
+
+                    let text_primary = ui.surface.text_color();
+                    let text_muted = ui.surface.secondary_color().fade(0.70);
+                    let screen = ui.ctx.screen;
+                    let mut p = ui.ctx.painter(pop_layer, screen);
+                    p.opacity = mv;
+                    p.shadow(
+                        pop_rect.expand(1.0),
+                        9.0,
+                        16.0,
+                        Color::BLACK.alpha(if dark { 0.50 } else { 0.18 }),
+                    );
+                    p.glass(&pop_glass);
+                    p.stroke(
+                        pop_rect,
+                        9.0,
+                        1.0,
+                        pal.border_tint.alpha(if dark { 0.16 } else { 0.14 }),
+                    );
+                    let sep_r = Rect::from_min_size(
+                        vec2(pop_rect.min.x + 12.0, sep_y),
+                        vec2(mw - 24.0, 1.0),
+                    );
+                    p.fill(
+                        sep_r,
+                        0.0,
+                        pal.border_tint.alpha(if dark { 0.10 } else { 0.09 }),
+                    );
+                    for (idx, rr) in row_rects.iter().enumerate() {
+                        if rr.max.y > pop_rect.max.y + 2.0 {
+                            continue;
+                        }
+                        let is_hov = hovered_item == Some(idx);
+                        if is_hov {
+                            let hcol = if idx == 2 {
+                                Color::hex(0xEF4444).alpha(if dark { 0.22 } else { 0.14 })
+                            } else {
+                                pal.surface_tint.alpha(if dark { 0.10 } else { 0.07 })
+                            };
+                            p.fill(*rr, 6.0, hcol);
+                        }
+                        let (ref ll, ref rl) = layouts[idx];
+                        let lcol = if idx == 2 && is_hov {
+                            if dark {
+                                Color::hex(0xFCA5A5)
+                            } else {
+                                Color::hex(0xDC2626)
+                            }
+                        } else {
+                            text_primary
+                        };
+                        p.text(
+                            vec2(rr.min.x + 10.0, rr.center().y - ll.size.y * 0.5),
+                            ll,
+                            lcol,
+                        );
+                        if rl.size.x > 0.5 {
+                            p.text(
+                                vec2(rr.max.x - 10.0 - rl.size.x, rr.center().y - rl.size.y * 0.5),
+                                rl,
+                                text_muted,
+                            );
+                        }
+                    }
+                }
 
                 // Theme toggle micro-button
                 let theme_r = ui.allocate_fixed(vec2(28.0, 28.0));
@@ -2839,7 +3222,7 @@ impl MurmurApp {
                     dark_mode = !dark_mode;
                     theme_toggled = true;
                 }
-                let th = ui.ctx.animate_bool(theme_id.with("h"), tr.hovered, Tuning::SNAP);
+                let th = ui.ctx.animate_bool(theme_id.with("h"), tr.hovered, anim_tuning(0.11));
                 let ic = ui.surface.secondary_color().lerp(ui.surface.text_color(), th);
                 {
                     let mut p = ui.painter();
@@ -2872,7 +3255,7 @@ impl MurmurApp {
                 if mr.clicked {
                     want_minimize = true;
                 }
-                let mh = ui.ctx.animate_bool(min_id.with("h"), mr.hovered, Tuning::SNAP);
+                let mh = ui.ctx.animate_bool(min_id.with("h"), mr.hovered, anim_tuning(0.11));
                 let mcol = ui.surface.secondary_color().lerp(ui.surface.text_color(), mh);
                 {
                     let mut p = ui.painter();
@@ -2901,7 +3284,7 @@ impl MurmurApp {
                 if xr.clicked {
                     want_toggle_maximize = true;
                 }
-                let xh = ui.ctx.animate_bool(max_id.with("h"), xr.hovered, Tuning::SNAP);
+                let xh = ui.ctx.animate_bool(max_id.with("h"), xr.hovered, anim_tuning(0.11));
                 let xcol = ui.surface.secondary_color().lerp(ui.surface.text_color(), xh);
                 {
                     let mut p = ui.painter();
@@ -2929,25 +3312,45 @@ impl MurmurApp {
                     }
                 }
 
-                // Close / Hide-to-Tray (`×`) micro-button
+                // Smart Close (`×`) micro-button: obeys Setting (`Hide to Tray` vs `Quit`) and
+                // supports `Ctrl+Click` to immediately invert (e.g. `Ctrl+Click ×` quits completely!).
                 let cls_r = ui.allocate_fixed(vec2(28.0, 28.0));
                 let cls_id = ui.make_id("btn-close");
                 let cr = ui.interact(cls_id, cls_r, Sense::Click);
+                let will_quit = if close_to_tray { ctrl_held } else { !ctrl_held };
                 if cr.hovered {
                     ui.ctx.cursor = Cursor::Pointer;
+                    let tip = match (close_to_tray, ctrl_held) {
+                        (true, false) => "Hide to tray (Ctrl+Click to quit)",
+                        (true, true) => "Quit Murmur completely",
+                        (false, false) => "Quit Murmur (Ctrl+Click to hide to tray)",
+                        (false, true) => "Hide to tray",
+                    };
+                    tooltip(ui.ctx, cls_id, cls_r, tip);
                 }
                 if cr.clicked {
                     want_close = true;
                 }
-                let ch = ui.ctx.animate_bool(cls_id.with("h"), cr.hovered, Tuning::SNAP);
-                let ccol = ui
-                    .surface
-                    .secondary_color()
-                    .lerp(if dark { Color::hex(0xFCA5A5) } else { Color::hex(0xDC2626) }, ch);
+                let ch = ui.ctx.animate_bool(cls_id.with("h"), cr.hovered, anim_tuning(0.11));
+                let ccol = ui.surface.secondary_color().lerp(
+                    if will_quit {
+                        if dark { Color::hex(0xFCA5A5) } else { Color::hex(0xDC2626) }
+                    } else {
+                        ui.surface.text_color()
+                    },
+                    ch,
+                );
                 {
                     let mut p = ui.painter();
                     if ch > 0.01 {
-                        p.fill(cls_r, Corner::Capsule, Color::hex(0xEF4444).alpha(0.22 * ch));
+                        let bg = if will_quit {
+                            Color::hex(0xEF4444).alpha(if ctrl_held { 0.36 } else { 0.22 } * ch)
+                        } else if dark {
+                            Color::WHITE.alpha(0.10 * ch)
+                        } else {
+                            Color::BLACK.alpha(0.08 * ch)
+                        };
+                        p.fill(cls_r, Corner::Capsule, bg);
                     }
                     p.icon(cls_r.center(), 13.0, Icon::Close, ccol);
                 }
@@ -2988,6 +3391,17 @@ impl MurmurApp {
         if want_toggle_rec {
             self.core.toggle_manual_recording();
         }
+        if want_open_quick_note {
+            self.core.open_quick_note();
+        }
+        if want_hide_to_tray {
+            self.window_visible = false;
+            self.window_visible_atomic.store(false, Ordering::Release);
+            ctx.hide_window();
+        }
+        if want_quit_now {
+            self.push_host_request(HostRequest::Quit);
+        }
         if want_minimize {
             minimize_native_window(self.main_hwnd);
         }
@@ -2995,7 +3409,8 @@ impl MurmurApp {
             toggle_maximize_native_window(self.main_hwnd);
         }
         if want_close {
-            if close_to_tray && self.tray.lock().is_some() {
+            let should_hide = if close_to_tray { !ctrl_held } else { ctrl_held };
+            if should_hide && self.tray.lock().is_some() {
                 self.window_visible = false;
                 self.window_visible_atomic.store(false, Ordering::Release);
                 ctx.hide_window();
@@ -3230,6 +3645,7 @@ impl App for MurmurApp {
             }
             false
         } else {
+            self.flush_pending_history_undo();
             self.core.history.checkpoint();
             if let Some(hk) = self.core.hotkeys() {
                 hk.shutdown();
@@ -3264,10 +3680,20 @@ impl App for MurmurApp {
                 ctx.toast(icon, msg.clone());
             }
 
-        // Crisp critically-damped page crossfade (`140 ms`, zero bounce, zero vertical jump!)
+        // Global in-window `Ctrl+Q` quits Murmur cleanly (standard desktop convention)
+        let ctrl_q = ctx
+            .input
+            .keys
+            .iter()
+            .any(|(k, m)| *k == rust_glass::input::Key::Char('q') && m.command);
+        if ctrl_q {
+            self.push_host_request(HostRequest::Quit);
+        }
+
+        // Crisp critically-damped page crossfade (`140 ms`, scaled by animation speed!)
         if self
             .page_reveal
-            .step_within(1.0, Tuning::new(0.14, 1.0), ctx.dt, 0.005)
+            .step_within(1.0, anim_tuning(0.14), ctx.dt, 0.005)
         {
             ctx.request_repaint();
         }
@@ -3329,5 +3755,8 @@ impl App for MurmurApp {
 
         // Draw compact floating Top Bar last so its Liquid Glass prism floats cleanly over scrolled edges!
         self.draw_top_bar(ctx, top_rect, &snap);
+
+        // Draw floating 5-second Undo popup (if user recently deleted history entries)
+        self.draw_undo_popup(ctx);
     }
 }

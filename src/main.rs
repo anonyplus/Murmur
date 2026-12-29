@@ -710,6 +710,131 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
         write_rgba_as_bmp(&out_dir.join(fname), ow as u32, oh as u32, &rgba)?;
     }
 
+    // Also render crisp real animated indicator frames for the promo demo GIF!
+    if demo_mode {
+        let frames_dir = out_dir.join("demo_frames");
+        std::fs::create_dir_all(&frames_dir)?;
+        let anim_specs: [(&str, settings::OverlayStyle, f32, f32, f32, f32, usize); 4] = [
+            (
+                "capsule",
+                settings::OverlayStyle::Pill,
+                overlay::PILL_BODY_W,
+                overlay::PILL_BODY_H,
+                overlay::SETTLED_CY_TOP,
+                0.0,
+                30,
+            ),
+            (
+                "minibar",
+                settings::OverlayStyle::EdgeBar,
+                156.0,
+                18.0,
+                26.0,
+                0.0,
+                24,
+            ),
+            (
+                "notch",
+                settings::OverlayStyle::Notch,
+                148.0,
+                32.0,
+                16.0,
+                14.0,
+                20,
+            ),
+            (
+                "orb",
+                settings::OverlayStyle::CompactOrb,
+                46.0,
+                46.0,
+                42.0,
+                0.0,
+                16,
+            ),
+        ];
+
+        for (prefix, style, target_w, target_h, target_cy, target_neck, count) in anim_specs {
+            for f in 0..count {
+                let u = f as f32 / (count.saturating_sub(1)).max(1) as f32;
+                // Smooth ease-out budding on first 5 frames so indicator emerges organically!
+                let bud = ((f as f32 + 1.0) / 5.0).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - bud).powi(3);
+                let cur_w = target_w * (0.38 + 0.62 * ease);
+                let cur_h = target_h * (0.45 + 0.55 * ease);
+                let cur_cy = if style == settings::OverlayStyle::Notch {
+                    cur_h * 0.5
+                } else {
+                    target_cy * ease
+                };
+                let cur_neck = if style == settings::OverlayStyle::Notch {
+                    target_neck * ease
+                } else {
+                    (1.0 - ease) * 14.0
+                };
+                let t = 0.4 + f as f32 * 0.14;
+                // Natural speech energy modulation across frames (syllable cadence!)
+                let speech = 0.45
+                    + 0.42 * (t * 2.9).sin().abs()
+                    + 0.18 * (t * 5.7 + 0.8).cos().abs();
+                let mut bins = [0.0f32; 16];
+                for (bi, slot) in bins.iter_mut().enumerate() {
+                    let bf = bi as f32 / 15.0;
+                    let env = (1.0 - ((bf - 0.46) * 1.9).powi(2)).max(0.16);
+                    let ripple = 0.58 + 0.42 * (t * 4.4 + bi as f32 * 0.65).sin().abs();
+                    *slot = (env * ripple * speech).clamp(0.08, 1.0);
+                }
+                let rms = (0.010 + 0.030 * speech * (0.7 + 0.3 * (u * std::f32::consts::TAU).sin()))
+                    .clamp(0.006, 0.055);
+
+                let mut bgra = vec![0u8; ow * oh * 4];
+                let params = overlay::PillRenderParams {
+                    win_x: 0,
+                    win_y: 0,
+                    w: ow,
+                    h: oh,
+                    t,
+                    style,
+                    body_w: cur_w,
+                    body_h: cur_h,
+                    center_y: cur_cy,
+                    neck_k: cur_neck,
+                    from_top: true,
+                    opacity: ease.clamp(0.15, 1.0),
+                    hover_alpha: 0.0,
+                    hover_stop_hot: false,
+                    hover_discard_hot: false,
+                    levels: &bins,
+                    rms,
+                    is_recording: true,
+                    is_transcribing: false,
+                    is_error_toast: false,
+                    backdrop: Some(&synth_crop),
+                };
+                overlay::render_morphing_pill_bgra(&params, &mut bgra);
+                // Save straight premultiplied-to-unpremultiplied RGBA so Pillow can composite
+                // over any clean neutral studio background seamlessly!
+                let mut rgba = vec![0u8; ow * oh * 4];
+                for i in 0..(ow * oh) {
+                    let a = bgra[i * 4 + 3];
+                    if a == 0 {
+                        continue;
+                    }
+                    let af = a as f32 / 255.0;
+                    rgba[i * 4] = (bgra[i * 4 + 2] as f32 / af).clamp(0.0, 255.0) as u8;
+                    rgba[i * 4 + 1] = (bgra[i * 4 + 1] as f32 / af).clamp(0.0, 255.0) as u8;
+                    rgba[i * 4 + 2] = (bgra[i * 4] as f32 / af).clamp(0.0, 255.0) as u8;
+                    rgba[i * 4 + 3] = a;
+                }
+                write_rgba_as_bmp(
+                    &frames_dir.join(format!("{prefix}_{f:02}.bmp")),
+                    ow as u32,
+                    oh as u32,
+                    &rgba,
+                )?;
+            }
+        }
+    }
+
     Ok(())
 }
 

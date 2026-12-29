@@ -14,9 +14,10 @@ use crate::catalog::{
 use crate::portable::format_bytes;
 use crate::settings::{ApiEndpointConfig, AppSettings, CustomModelEntry};
 use crate::ui::{
-    MurmurApp, MurmurBtn, accent_secondary, active_palette, fixed_width_label, hairline,
-    micro_section_label, murmur_button, murmur_picker, murmur_segment, murmur_slider,
-    murmur_toggle, pref_row, spawn_pick_local_model_dialog, subtle_surface_id,
+    MurmurApp, MurmurBtn, accent_secondary, active_palette, anim_tuning, fixed_width_label,
+    hairline, micro_section_label, murmur_button, murmur_button_min_w, murmur_picker,
+    murmur_segment, murmur_slider, murmur_toggle, pref_row, spawn_pick_local_model_dialog,
+    studio_row, subtle_surface_id,
 };
 use rust_glass::context::{Cursor, Sense};
 use rust_glass::prelude::*;
@@ -63,7 +64,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
     // 1. Universal Automatic Language Detection bar (works across ANY installed Language Packs!)
     subtle_surface_id(ui, "models-lid-bar", vec2(16.0, 12.0), |ui| {
         ui.spacing = 8.0;
-        ui.horizontal_centered(|ui| {
+        studio_row(ui, 26.0, |ui| {
             ui.spacing = 10.0;
             let dot_r = ui.allocate_fixed(vec2(7.0, 7.0));
             let dot_col = if auto_ready {
@@ -106,7 +107,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
             }
         });
 
-        ui.horizontal_centered(|ui| {
+        studio_row(ui, 30.0, |ui| {
             ui.spacing = 10.0;
             if settings.auto_bilingual_en_ar {
                 fixed_width_label(
@@ -250,7 +251,7 @@ fn draw_family_card(
         ui.spacing = 8.0;
 
         // Header Row (status dot + family name + specs + Active/Use + Expand/Collapse toggle)
-        ui.horizontal_centered(|ui| {
+        studio_row(ui, 30.0, |ui| {
             ui.spacing = 10.0;
 
             let dot_r = ui.allocate_fixed(vec2(8.0, 8.0));
@@ -308,7 +309,7 @@ fn draw_family_card(
             }
 
             let exp_lbl = if expanded { "Options ▴" } else { "Options ▾" };
-            if murmur_button(ui, exp_lbl, MurmurBtn::Quiet).clicked() {
+            if murmur_button_min_w(ui, exp_lbl, MurmurBtn::Quiet, 90.0).clicked() {
                 toggle_expand = true;
             }
         });
@@ -576,10 +577,10 @@ fn installed_variant_chip(
     }
     let bh = ui
         .ctx
-        .animate_bool(id.with("bh"), body_resp.hovered, Tuning::new(0.12, 1.0));
+        .animate_bool(id.with("bh"), body_resp.hovered, anim_tuning(0.12));
     let dh = ui
         .ctx
-        .animate_bool(id.with("dh"), del_resp.hovered, Tuning::new(0.12, 1.0));
+        .animate_bool(id.with("dh"), del_resp.hovered, anim_tuning(0.12));
 
     let pal = active_palette(ui.ctx);
     let accent = if is_primary { pal.secondary } else { pal.accent };
@@ -777,7 +778,7 @@ fn draw_custom_models_card(
     subtle_surface_id(ui, "models-custom-card", vec2(15.0, 11.0), |ui| {
         ui.spacing = 8.0;
 
-        ui.horizontal_centered(|ui| {
+        studio_row(ui, 30.0, |ui| {
             ui.spacing = 10.0;
             let dot_r = ui.allocate_fixed(vec2(8.0, 8.0));
             let pal = active_palette(ui.ctx);
@@ -813,7 +814,7 @@ fn draw_custom_models_card(
                 );
             }
             let exp_lbl = if expanded { "Add Local ▴" } else { "Add Local ▾" };
-            if murmur_button(ui, exp_lbl, MurmurBtn::Quiet).clicked() {
+            if murmur_button_min_w(ui, exp_lbl, MurmurBtn::Quiet, 96.0).clicked() {
                 toggle_expand = true;
             }
         });
@@ -1022,7 +1023,7 @@ fn draw_api_endpoints_card(
     subtle_surface_id(ui, "models-api-card", vec2(15.0, 11.0), |ui| {
         ui.spacing = 8.0;
 
-        ui.horizontal_centered(|ui| {
+        studio_row(ui, 30.0, |ui| {
             ui.spacing = 10.0;
             let dot_r = ui.allocate_fixed(vec2(8.0, 8.0));
             let pal = active_palette(ui.ctx);
@@ -1063,7 +1064,7 @@ fn draw_api_endpoints_card(
                 );
             }
             let exp_lbl = if expanded { "Configure ▴" } else { "Configure ▾" };
-            if murmur_button(ui, exp_lbl, MurmurBtn::Quiet).clicked() {
+            if murmur_button_min_w(ui, exp_lbl, MurmurBtn::Quiet, 98.0).clicked() {
                 toggle_expand = true;
             }
         });
@@ -1155,11 +1156,11 @@ fn draw_api_endpoints_card(
             });
 
             // Row 3: Test Connection + Add Endpoint + Live Status Readout
-            ui.horizontal_centered(|ui| {
+            studio_row(ui, 30.0, |ui| {
                 ui.spacing = 8.0;
                 let testing = app.api_testing.load(Ordering::Acquire);
                 let test_lbl = if testing { "Testing..." } else { "Test" };
-                if !testing && murmur_button(ui, test_lbl, MurmurBtn::Quiet).clicked() {
+                if !testing && murmur_button_min_w(ui, test_lbl, MurmurBtn::Quiet, 82.0).clicked() {
                     let probe = ApiEndpointConfig {
                         id: "api:probe".into(),
                         name: app.api_name_input.trim().to_string(),
@@ -1193,7 +1194,7 @@ fn draw_api_endpoints_card(
                         })
                         .ok();
                 } else if testing {
-                    let _ = murmur_button(ui, test_lbl, MurmurBtn::Quiet);
+                    let _ = murmur_button_min_w(ui, test_lbl, MurmurBtn::Quiet, 82.0);
                 }
 
                 if murmur_button(ui, "Add & Activate", MurmurBtn::Primary).clicked() {

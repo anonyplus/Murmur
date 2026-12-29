@@ -2,7 +2,7 @@
 ; Build via: iscc /DAppVersion=0.1.0 /DBundleDir=..\dist\Murmur-Portable installer\Murmur.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.3.0"
+  #define AppVersion "0.3.1"
 #endif
 #ifndef BundleDir
   #define BundleDir "..\dist\Murmur-Portable"

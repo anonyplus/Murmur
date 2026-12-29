@@ -1,71 +1,156 @@
-# Architecture & Cross-Platform Porting Guide
+# Murmur Architecture Guide
 
-Murmur is intentionally structured as a **small, readable, pure-Rust binary** with clear separation between the **cross-platform core** (audio capture, speech engines, SQLite history, vocabulary biasing, GPU dashboard UI) and **OS integration adapters** (floating glass pill, global hotkeys, live typing, tray popup).
-
-This guide is designed so contributors can understand the whole codebase in minutes — and so future **Linux (Wayland/X11)** and **macOS** pull requests can slot in cleanly without rewriting core logic.
+Murmur is a **single native Rust binary** designed to feel instant, stay small (~11 MB), and keep every piece easy to understand. Whether you want to fix a UI bug, add a new speech model, or port Murmur to Linux or macOS, this guide walks through the **Front-End**, the **Back-End**, and **how they talk to each other**.
 
 ---
 
-## High-Level Data Flow
+## 1. The Big Picture (From Microphone to Screen in <200 ms)
+
+Here is what happens the moment you press your global shortcut (`Ctrl+Space` by default):
 
 ```mermaid
 flowchart LR
-    HK["Global Hotkey & Passive Input Observer<br/>(src/hotkey.rs)"] -->|Press / Release / Manual Edit| COORD["AppCore State Machine<br/>(src/coordinator.rs)"]
-    AUDIO["Audio Recorder + 16-Band FFT<br/>(src/audio.rs — cpal + rustfft)"] -->|160 ms 16 kHz PCM chunks| STREAM["Live ASR Worker<br/>(TinyASR / transcribe-cpp)"]
-    AUDIO -->|16-band spectrum + RMS| PILL["60 FPS Refractive Siri Pill<br/>(src/overlay.rs + src/pill_capture.rs)"]
-    STREAM -->|Incremental text| TYPER["LiveTyper Anchored Streamer<br/>(src/live_typer.rs)"]
-    STREAM -->|Final transcript| VOCAB["Vocabulary & Replacement Pipeline<br/>(src/vocab.rs)"]
-    VOCAB --> HIST["SQLite WAL + IMA-ADPCM Storage<br/>(src/history.rs + src/storage_audio.rs)"]
-    COORD --> UI["Liquid Glass Dashboard<br/>(src/ui/ — rust-glass wgpu)"]
-    COORD --> TRAY["Themed Tray Controller<br/>(src/tray.rs)"]
+    subgraph Input["1. Input & Triggers"]
+        HK["Global Hotkey & Passive Observer<br/>src/hotkey.rs"]
+        MIC["WASAPI Microphone + 16-Band FFT<br/>src/audio.rs"]
+    end
+
+    subgraph Core["2. Back-End Coordinator (Zero UI Lock)"]
+        COORD["AppCore State Machine<br/>src/coordinator.rs"]
+        ENG["EngineManager (7 Local Families + BYOM + API)<br/>src/engine/mod.rs"]
+        VOCAB["Vocabulary, Spoken Commands & Phonetic Rescue<br/>src/vocab.rs"]
+        DB["SQLite WAL History + 4:1 ADPCM Audio<br/>src/history.rs · src/storage_audio.rs"]
+    end
+
+    subgraph Output["3. Front-End & Text Delivery"]
+        TYPER["LiveTyper Anchored Streamer / Paste<br/>src/live_typer.rs · src/paste.rs"]
+        OV["Floating Indicator (4 Styles + Refraction)<br/>src/overlay.rs · src/pill_capture.rs"]
+        QN["Floating Quick Note Scratchpad<br/>src/quick_note.rs"]
+        UI["Main Dashboard (wgpu GPU UI)<br/>src/ui/"]
+        TRAY["Themed System Tray Menu<br/>src/tray.rs"]
+    end
+
+    HK -->|Press / Release / Manual Edit| COORD
+    MIC -->|160 ms 16 kHz PCM chunks| ENG
+    MIC -->|Live 16-band spectrum + RMS| OV
+    COORD --> ENG
+    ENG -->|Live & Final Text| VOCAB
+    VOCAB --> TYPER
+    VOCAB --> QN
+    VOCAB --> DB
+    COORD -->|Lock-free UiSnapshot + Waker| UI
+    COORD --> TRAY
 ```
 
+**Core design rule:** Audio recording, speech inference, HTTP downloads, and update checks **never run on the UI thread**. Every long operation runs on a dedicated worker thread and notifies the UI asynchronously via a lightweight `Waker`.
+
 ---
 
-## Module Map
+## 2. Back-End Layer (Audio, Engines, Vocabulary, Storage & OS Hooks)
 
-### 1. Cross-Platform Core (Already OS-Agnostic)
+### `src/coordinator.rs` — Central State Machine (`AppCore`)
+- Owns the dictation lifecycle: `Idle → Recording → Transcribing → Pasting → Idle`.
+- Handles **Smart** (tap vs. hold `>550 ms`), **Hold** (push-to-talk), and **Toggle** modes cleanly.
+- Coordinates routing between **Live Textbox Streaming** (`LiveTyper`), **Fallback Clipboard Paste** (`paste.rs`), and the **Floating Quick Note** (`quick_note.rs`).
+- Manages idle RAM unloading (`idle_unload_minutes`) so speech models drop back to `0 MB` in RAM automatically when not in use.
 
-| Module | Responsibility | Notes for Linux / macOS PRs |
+### `src/engine/` — Multi-Engine Speech Router (Zero Lock-In!)
+Murmur is **not** tied to TinyASR. Every engine plugs into the same `EngineManager` trait/router and automatically shares the floating indicator, Quick Note, Vocabulary packs, spoken commands, and History:
+
+| File | What It Runs | Streaming? | Vocabulary Support |
+| --- | --- | :---: | --- |
+| `src/engine/tinyasr_engine.rs` | Upstream pure-Rust AVX2 [`tinyasr`](https://github.com/dkaraush/tinyasr) (18 modular ~30–37 MB language packs + `TinyLID` auto language switching + Silero VAD). | Native streaming (`~190 ms` stop) | Top-64 `ContextGraph` decoder biasing + 100% local `vocab.rs` post-processing |
+| `src/engine/gguf_engine.rs` | Native AVX2 [`transcribe-cpp`](https://crates.io/crates/transcribe-cpp) for **NVIDIA Parakeet**, **Cohere Transcribe**, **NVIDIA Canary**, **NVIDIA Nemotron**, **Moonshine Streaming**, **OpenAI Whisper**, and **Bring Your Own `.gguf`** files. | Native streaming on Parakeet EN, Nemotron & Moonshine; batch on others | Top-64 `RunOptions.vocabulary` decoder hint + model-native PnC/ITN/Translate + 100% local `vocab.rs` post-processing |
+| `src/engine/api_engine.rs` | Any OpenAI-compatible `/v1/audio/transcriptions` server (local/LAN `whisper.cpp`, `speaches`, LocalAI, or cloud OpenAI/Groq). | Batch upload (16 kHz WAV) | Top-64 terms sent in API `prompt` + 100% local `vocab.rs` post-processing |
+
+### `src/vocab.rs` — Deterministic Post-Processing & Domain Packs (`< 0.2 ms`)
+Runs right after *any* speech engine emits text:
+1. **Spoken Commands (`DictationMode::Commands`):** Converts spoken punctuation (`"comma"`, `"period"`, `"new paragraph"`, Arabic `"فاصلة"` / `"نقطة"`), clinical numeric formats (`"120 over 80"` → `120/80`, `"37 point 5"` → `37.5`), and `"scratch that"` clause undo.
+2. **Exact Rules (`spoken → written`):** Single-pass `O(N)` word-boundary phrase engine (handles both user standalone rules and all enabled Built-in / Custom packs).
+3. **Canonical Casing & Smart Phonetic Rescue (`VocabBiasMode::Smart`):** Repairs sound-alike errors on specialized clinical/technical terms (e.g. `"metaprolol"` → `"metoprolol"`, `"choly cystectomy"` → `"cholecystectomy"`) while protecting common dictionary words from false positives.
+4. **Non-Destructive Pack Overrides:** The 6 built-in compressed lexicons (`4,290+` terms · `381+` rules) live compressed in the binary (`flate2`); user additions/exclusions are stored as minimal JSON diffs (`BuiltinPackOverride`), so **Restore Defaults** and JSON export/import stay instantaneous.
+
+### `src/live_typer.rs` & `src/paste.rs` — Focus-Safe Textbox Streaming
+- **Pure Diff Engine (100% cross-platform, unit-tested):** Computes minimal longest-common-prefix backspaces + Unicode suffix insertions (`compute_lcp_diff`) using word n-gram boundary anchoring (`locate_anchor_end`).
+- **Locked Window Anchor:** Records the foreground `HWND` on dictation start. If you Alt-Tab to another app mid-sentence, live typing pauses without injecting into the new window and resumes safely on new speech when you return.
+- **Zero Clobbering of Manual Edits:** All synthetic `SendInput` events carry `MURMUR_EXTRA_INFO` (`0x4D4D_4C54`). The passive low-level hook in `src/hotkey.rs` ignores tagged synthetic keys and immediately seals the live anchor whenever you physically type or click.
+
+### `src/hotkey.rs` — Universal Shortcuts & Passive Observer
+- Uses `handy-keys` for blocking global hotkeys (Global Dictation, Quick Note, and recording-only `Escape` cancel).
+- Interactive **Shortcut Recorder (`capture_next_hotkey`)** waits cleanly through modifier holds (`Ctrl+Alt+Shift+...`), streams live held-key previews to the UI, and commits on any non-modifier key (or modifier-only chord release).
+- Passive Win32 observer detects `Win+Shift+S` / `PrintScreen` in `<0.05 ms` (to coordinate screenshot visibility) and manual typing/clicks while recording.
+
+### `src/audio.rs` — Low-Latency Capture, FFT & Chimes
+- `cpal` captures microphone audio and resamples lock-free to 16 kHz mono PCM.
+- Runs a 512-point Hann FFT (`rustfft`) to feed real-time 16-band energy + RMS to the floating indicator waveform.
+- `rodio` plays synthesized start/stop chimes and saved History recordings.
+
+### `src/history.rs` & `src/storage_audio.rs` — Durable SQLite WAL, Fuzzy Search & 5s Undo
+- Stores transcripts in bundled SQLite (`rusqlite`, `journal_mode = WAL`, `synchronous = FULL`, immediate WAL checkpoints so stars and inline edits always survive restarts).
+- Encodes optional audio clips in pure-Rust **4:1 IMA-ADPCM WAV** (`~486 KB/min`, playable in any standard media player).
+- **Typo-Tolerant Search (`matches_history_query` & `find_search_match_ranges`):** Supports exact Unicode/Arabic substring matches plus 1-edit Damerau-Levenshtein matching on ASCII words ≥ 4 chars (e.g., `"clothse"` finds and highlights `"clothes"`).
+- **Reversible Deletions (`delete_reversible` / `delete_all_unstarred_reversible`):** Deletes SQLite rows while holding audio files on disk during the 5-second Undo window so clicking **Undo** restores text, timestamps, and playable audio losslessly. Starred rows (`starred = 1`) are protected from `Clear all` and retention pruning.
+
+### `src/portable.rs`, `src/startup.rs`, `src/updater.rs`, `src/catalog.rs`
+- **Storage Detection (`portable.rs`):** Portable (`.\Data\`) when `portable.mode` or `--portable` is present; Installed (`%LOCALAPPDATA%\Murmur\Data\`) when `.installed` is present or directory is read-only. Single-instance Win32 mutex wakes an existing tray instance instead of spawning duplicates.
+- **Startup (`startup.rs`):** Pure Win32 `HKCU\...\Run` entry launching `"murmur.exe" --tray` (zero admin rights).
+- **Self-Updater (`updater.rs`):** Queries GitHub Releases (`Stable` or rolling `Nightly`), verifies downloads against `SHA256SUMS.txt`, and performs either an Inno Setup silent upgrade or a `Data/`-preserving Portable ZIP swap.
+
+---
+
+## 3. Front-End Layer (GPU Dashboard, Indicator, Quick Note & Tray)
+
+### `src/ui/` — Main Frameless GPU Dashboard (`rust-glass` over `wgpu` + `winit`)
+- **`src/ui/mod.rs`:** Frameless Windows 11 rounded window (`DwmSetWindowAttribute`), native 8-edge resize + maximize/restore subclass (`WM_NCHITTEST` / `WM_GETMINMAXINFO`), top navigation capsule (`History` · `Models` · `Vocabulary` · `Settings`), top-right `⋯` App Menu, smart `×` / `Ctrl+Click ×` / `Ctrl+Q` close logic, floating 5-second **Undo** banner, theme/palette synchronization (`System | Dark | Light` × 4 palettes), global animation speed (`anim_tuning`), and reusable custom controls:
+  - `studio_row` / `pref_row` / `pref_row_h`: Single-pass, fixed-height, non-wrapping horizontal rows (eliminates 1-frame layout wrap/shift glitches).
+  - `murmur_button_min_w`: Constant-width buttons for dynamic labels (`Check for Updates` / `Checking...`, `Record` / `Cancel`, `Options ▾` / `Options ▴`).
+  - `subtle_surface_id`: Lays out content *first* with `in_rect_sized`, then paints card backings onto `Order::Background` (`page-card-backings`) for zero-flash expand/collapse cards.
+  - `murmur_picker`: Keyboard-navigable, zero-scrollbar gliding dropdown menu (`Order::Popup`).
+- **`src/ui/history_view.rs`:** Three synced layouts (**Grid**, **List**, **Compact**), pixel-accurate search highlighting via `TextLayout::caret`, inline multi-line editing (`Ctrl+Z`/`Ctrl+Y`/`Ctrl+S`), RTL detection, audio playback, Re-run, Star, `Clean up`, and `Clear all` (unstarred).
+- **`src/ui/models_view.rs`:** Unified cards for all 7 model families (TinyASR + 6 GGUF families), Bring Your Own Model (`.gguf` / `.tzf`), OpenAI-compatible API setup + connection test, `TinyLID` controls, and live download progress.
+- **`src/ui/vocab_view.rs`:** Dictation/Bias mode controls, unified searchable Built-in + Custom Pack grid with match counters, inline Pack Editor (`Save as Custom`, `Restore Defaults`, JSON Import/Export), and personal standalone overrides.
+- **`src/ui/settings_view.rs`:** Split-rail 4-section Preferences (`01 Dictation`, `02 Appearance`, `03 Privacy`, `04 System`) with live GPU optical & indicator preview, universal shortcut recorders, Quick Note appearance controls, and SHA-256 updater card.
+
+### `src/overlay.rs` & `src/pill_capture.rs` — Floating Dictation Indicator
+- Borderless topmost `WS_EX_NOACTIVATE` layered Win32 window (never steals focus from your active textbox).
+- Renders 4 scalable styles (**Capsule**, **Mini Bar**, flush-bezel **Notch**, **Orb**) at `75%–150%` scale with DWM-VSync-paced (`DwmFlush`) live desktop refraction (`IDXGIOutputDuplication`), voice-reactive 5-ribbon spectral waveform, per-transcript drag repositioning, hover-only **Stop (`■`)** / **Discard (`×`)** controls, and optional `WDA_EXCLUDEFROMCAPTURE` screenshot hiding.
+
+### `src/quick_note.rs` & `src/tray.rs` — Native Win32 Auxiliary Surfaces
+- **Quick Note (`src/quick_note.rs`):** Pure Win32 layered floating scratchpad synced to Murmur's active Dark/Light mode and color palette, with customizable opacity (`68%–100%`), corner radius (`Crisp` / `Rounded` / `Extra`), font size, `Always on top`, RTL support, `Ctrl+Z`/`Ctrl+Y`, persistent Star, and Record/Stop.
+- **System Tray (`src/tray.rs`):** Dedicated Win32 message thread with dynamic status icon and theme-matched custom popup menu (zero OS-white flicker in Dark Mode).
+
+---
+
+## 4. How Front-End & Back-End Stay Synced (Zero UI Freezes)
+
+| Boundary | Mechanism | Why It Stays Fast |
 | --- | --- | --- |
-| `src/coordinator.rs` | Dictation lifecycle (`Idle → Starting → Listening → Transcribing → Pasting`), Smart/Hold/Toggle trigger state machine, cancel teardown, idle VRAM/RAM unloading. | **Zero Win32 code.** Works as-is on all OSes. |
-| `src/audio.rs` | Low-latency microphone capture (`cpal`), zero-allocation resampling to 16 kHz mono, 512-point Hann FFT (`rustfft`), iOS-style chimes & history playback (`rodio`). | **Cross-platform** (`cpal` supports ALSA/PipeWire/JACK on Linux, CoreAudio on macOS). |
-| `src/engine/` | Unified speech engine manager: `tinyasr_engine.rs` (pure-Rust streaming + Silero VAD + `TinyLID` + `ContextGraph`), `gguf_engine.rs` (`transcribe-cpp` AVX2/NEON GGUF models). | **Cross-platform.** `build.rs` already stages `.dll`, `.so`, and `.dylib` runtime libs. |
-| `src/catalog.rs` | Declarative catalog of 7 model families (47 verified models/language packs), Hugging Face URLs, and SHA-256 checksums. | Pure data + unit tests. Easy PR target for adding new models! |
-| `src/vocab.rs` | Custom Vocabulary Packs (hotwords + exact `spoken → written` replacements) and optional starter templates. | Pure Rust + `serde`. |
-| `src/history.rs` & `src/storage_audio.rs` | SQLite WAL history database (`rusqlite` bundled) + pure-Rust 4:1 IMA-ADPCM WAV codec + retention pruning (protecting starred items). | Pure Rust, zero external codecs. |
-| `src/settings.rs` | Persistent JSON settings with backward-compatible defaults and atomic writes. | Pure Rust + `serde`. |
-| `src/ui/` | Frameless GPU Liquid Glass dashboard (`rust-glass` 0.5.1 over `wgpu` + `winit`): `history_view.rs`, `models_view.rs`, `vocab_view.rs`, `settings_view.rs`. | Mostly cross-platform! Only `src/ui/mod.rs` has small `#[cfg(windows)]` helpers for DWM rounded corners (`DwmSetWindowAttribute`) and frameless `HTCAPTION` drag/show-hide. |
-
-### 2. Platform Integration Adapters (Windows Implemented · Linux/macOS PR Targets)
-
-| Module | Current Windows Implementation | Recommended Linux Backend (Wayland / X11) | Recommended macOS Backend |
-| --- | --- | --- | --- |
-| `src/portable.rs` | Portable `Data/` beside executable, or `%LOCALAPPDATA%\Murmur\Data` when `.installed` is present; Win32 named mutex + wake event (`SingleInstanceGuard`). | XDG fallback (`$XDG_DATA_HOME/murmur` / `~/.local/share/murmur`) is **already wired**! Add a Unix domain socket or flock-based `SingleInstanceGuard` under `#[cfg(unix)]`. | `~/Library/Application Support/Murmur` + Unix socket single-instance guard. |
-| `src/hotkey.rs` | `handy-keys` global shortcut + lightweight `WH_KEYBOARD_LL`/`WH_MOUSE_LL` passive observer (detects physical typing/clicks for `LiveTyper` anchor sealing and screenshot shortcuts). | X11 (`handy-keys` / `XRecord`) and Wayland (`org.freedesktop.portal.GlobalShortcuts` via `ashpd` or `evdev` opt-in). | `CGEventTap` (`Accessibility` permission). |
-| `src/live_typer.rs` | Pure diff + word-anchored sliding-window engine (**100% platform-independent**, unit-tested) + thin Win32 `SendInput` (`KEYEVENTF_UNICODE` + `MURMUR_EXTRA_INFO`) and `GetForegroundWindow` focus tracking. | Keep the entire `TyperInner` / `locate_anchor_end` / `compute_lcp_diff` state machine untouched! Only implement the 4 thin platform functions: `foreground_window_id()`, `are_command_modifiers_held()`, `is_shell_chrome()`, and `inject_diff(backspaces, suffix)` via `wtype` / `ydotool` / `enigo` (X11). | `NSWorkspace` frontmost app + `CGEventKeyboardSetUnicodeString`. |
-| `src/paste.rs` | Clipboard copy (`arboard`) + clipboard-restore paste (`enigo` `Ctrl+V` / direct typing). | `arboard` + `wl-copy`/`xclip` fallback + `enigo`/`wtype`. | `arboard` + `Cmd+V` (`enigo`). |
-| `src/overlay.rs` & `src/pill_capture.rs` | Borderless topmost `WS_EX_NOACTIVATE` layered Win32 window + DXGI Desktop Duplication (`IDXGIOutputDuplication`) for real-time desktop refraction behind the pill, 120 Hz `CreateWaitableTimerExW` pacing, and `WDA_EXCLUDEFROMCAPTURE` screenshot bypass. | Wayland `zwlr_layer_shell_v1` (`smithay-client-toolkit` / `gtk4-layer-shell`) or X11 override-redirect `ARGB32` window with optional compositor blur (`_KDE_NET_WM_BLUR_BEHIND_REGION` / translucent fallback without screen-capture permissions). | `NSPanel` (`nonactivatingPanel`, `floating` level) + `NSVisualEffectView` / Metal shader. |
-| `src/tray.rs` | Dedicated Win32 message thread + `tray-icon` + custom layered Liquid Glass popup menu synced to Dark/Light theme. | `ksni` (StatusNotifierItem / AppIndicator) or `tray-icon` on GTK/AppIndicator. | `tray-icon` (`NSStatusItem` + `NSMenu`). |
-| `src/startup.rs` | Pure Win32 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` toggle (`"<exe>" --tray`, zero admin required). | Write/remove `~/.config/autostart/murmur.desktop` (XDG Autostart). | Write/remove `~/Library/LaunchAgents/io.github.anonyplus.murmur.plist`. |
-| `src/updater.rs` | GitHub Releases API (`Stable` / `Nightly`), `SHA256SUMS.txt` verification, Inno Setup silent upgrade / `Data/`-preserving Portable ZIP swap. | Verify `.tar.gz`/AppImage against `SHA256SUMS.txt` and atomic-replace binary. | Sparkle or `.dmg`/`.app` bundle swap. |
+| Coordinator → Dashboard | `Arc<AppCore>` + `UiSnapshot` + `rust_glass::Waker` | Dashboard only repaints on state changes, animations, or user input (0% idle GPU/CPU). |
+| Dashboard → Settings | Immediate atomic save on toggles; 250 ms debounced save on continuous sliders | Dragging faders stays locked at 120 FPS with zero disk I/O jitter. |
+| Audio Thread → Floating Indicator | Lock-free `OverlayShared` mutex (16 floats + RMS) | Zero allocations on audio callback; indicator paces itself to DWM VSync. |
+| Background Workers → UI | Dedicated named threads (`model-dl`, `updater`, `api-test`, `hotkey-capture`, `asr-live`) | Network, disk, and inference never block window drag, scroll, or clicks. |
 
 ---
 
-## Live Dictation & Focus-Safety Invariants (`src/live_typer.rs`)
+## 5. Build Pipeline & GitHub Cloud Builds
 
-Real-time dictation into arbitrary desktop textboxes has subtle edge cases. Every PR touching `src/live_typer.rs` or `src/coordinator.rs` must preserve these invariants (all covered by `cargo test`):
-
-1. **Tagged Synthetic Input:** Synthetic keystrokes carry `MURMUR_EXTRA_INFO` (`0x4D4D_4C54`) so the passive input observer never confuses Murmur's own typing with manual user edits.
-2. **Zero Backspace Over Manual User Edits:** Physical typing or clicking inside the active textbox immediately seals `anchor_spoken = latest_asr` and clears `emitted_tail`.
-3. **Zero Stale Bursts After Switching Windows:** Focusing Murmur (`main_hwnd`) or another app pauses live typing and clears `pending`. Returning to the textbox seals at `latest_asr` (`awaiting_post_seal_speech = true`), so sentences spoken while looking at the app are **never** retroactively dumped at the cursor — only brand-new words spoken after returning stream in, while the full recording is still preserved in History.
-4. **High-Confidence Word-Anchored Resync:** `locate_anchor_end` uses consecutive word n-grams (`4 → 3 → 2` words) with wide tolerance for second-pass shifts and returns `None` instead of guessing an arbitrary word index, preventing mid-sentence splicing.
-5. **No Duplicate Full-Utterance Paste:** Once `LiveTyper` has emitted characters into a textbox, `coordinator.rs` only runs the gentle `finalize()` tail diff and never falls back to pasting the entire transcript a second time.
-6. **Non-Blocking Hotkey & Mic Teardown:** Hotkey timestamps are processed on a 5 ms loop while WASAPI mic init runs asynchronously on `mic-starter`; stop/cancel always drops `AudioIngest` before joining the live ASR worker to avoid channel deadlocks.
+- **Fast local iteration (~90s):** `.\build-portable.ps1 -Fast` (Thin-LTO + parallel codegen units).
+- **Release local build (~11 MB binary):** `.\build-portable.ps1` (Fat-LTO `opt-level = "s"`, `tinyasr` pinned to `opt-level = 3`).
+- **GitHub Actions Cloud Builds (zero local CPU required):**
+  - `.github/workflows/ci.yml` — Runs `cargo test` + `cargo clippy --all-targets -- -D warnings` on every PR/push, **and** supports manual **`workflow_dispatch`** (`build_portable: true`) to compile and upload a ready-to-download Windows x64 Portable ZIP right on GitHub's `windows-latest` runners!
+  - `.github/workflows/nightly.yml` — Rolling daily builds published to the `nightly` prerelease tag.
+  - `.github/workflows/release.yml` — Triggered by `v*` tags; compiles Portable ZIP, Inno Setup Installer EXE, `SHA256SUMS.txt`, and Microsoft WinGet 1.9.0 manifests automatically.
 
 ---
 
-## Adding a New Speech Model or Vocabulary Template
+## 6. Cross-Platform Porting Checklist (Linux & macOS)
 
-- **Add a Model Variant:** Append a `ModelSpec` in `src/catalog.rs` with its `ModelFamily`, Hugging Face URL, approximate size, and 64-char hex `sha256`. Run `cargo test` — the `all_model_families_and_checksums_valid` test validates uniqueness and checksum formatting automatically.
-- **Add a Starter Vocabulary Pack:** Add a `StarterPackTemplate` in `src/vocab.rs` with generic, domain-focused hotwords and exact `spoken → written` replacements (keep all templates open-source and non-personal).
+The entire core (`coordinator.rs`, `audio.rs`, `engine/`, `catalog.rs`, `vocab.rs`, `history.rs`, `storage_audio.rs`, `settings.rs`, `ui/*_view.rs`, and `live_typer.rs`'s diff engine) is already OS-agnostic. Community PRs for Linux or macOS only need thin adapters in:
+
+1. `src/portable.rs` — XDG paths are already wired; add a Unix socket/flock `SingleInstanceGuard`.
+2. `src/hotkey.rs` — X11 (`handy-keys`), Wayland (`org.freedesktop.portal.GlobalShortcuts`), or macOS `CGEventTap`.
+3. `src/live_typer.rs` & `src/paste.rs` — `wtype`/`ydotool` (Wayland), X11 `XTest`, or macOS `CGEventKeyboardSetUnicodeString`.
+4. `src/overlay.rs` — Wayland `zwlr_layer_shell_v1` or macOS `NSPanel` (`nonactivatingPanel`).
+5. `src/tray.rs` & `src/startup.rs` — `ksni` / `tray-icon` + `~/.config/autostart/murmur.desktop` or macOS `LaunchAgents`.
+
+See also **[docs/DICTATION-FEATURES-AND-ARCHITECTURE.md](docs/DICTATION-FEATURES-AND-ARCHITECTURE.md)** for deeper competitive research and spoken-command design rationale.

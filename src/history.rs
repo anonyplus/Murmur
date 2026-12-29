@@ -137,29 +137,17 @@ impl HistoryStore {
         let conn = self.conn.lock();
         let q = search.trim();
         let mut out = Vec::new();
-        let sql = match (q.is_empty(), starred_only) {
-            (true, false) => {
-                "SELECT id, timestamp, duration_ms, text, model_id, language, audio_file, audio_bytes, latency_ms, starred
-                 FROM transcriptions ORDER BY timestamp DESC, id DESC LIMIT ?1"
-            }
-            (true, true) => {
-                "SELECT id, timestamp, duration_ms, text, model_id, language, audio_file, audio_bytes, latency_ms, starred
-                 FROM transcriptions WHERE starred = 1 ORDER BY timestamp DESC, id DESC LIMIT ?1"
-            }
-            (false, false) => {
-                "SELECT id, timestamp, duration_ms, text, model_id, language, audio_file, audio_bytes, latency_ms, starred
-                 FROM transcriptions WHERE text LIKE ?2 OR model_id LIKE ?2 ORDER BY timestamp DESC, id DESC LIMIT ?1"
-            }
-            (false, true) => {
-                "SELECT id, timestamp, duration_ms, text, model_id, language, audio_file, audio_bytes, latency_ms, starred
-                 FROM transcriptions WHERE starred = 1 AND (text LIKE ?2 OR model_id LIKE ?2) ORDER BY timestamp DESC, id DESC LIMIT ?1"
-            }
+        let sql = if starred_only {
+            "SELECT id, timestamp, duration_ms, text, model_id, language, audio_file, audio_bytes, latency_ms, starred
+             FROM transcriptions WHERE starred = 1 ORDER BY timestamp DESC, id DESC LIMIT ?1"
+        } else {
+            "SELECT id, timestamp, duration_ms, text, model_id, language, audio_file, audio_bytes, latency_ms, starred
+             FROM transcriptions ORDER BY timestamp DESC, id DESC LIMIT ?1"
         };
 
         let Ok(mut stmt) = conn.prepare(sql) else {
             return out;
         };
-        let like = format!("%{q}%");
         let mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<HistoryEntry> {
             Ok(HistoryEntry {
                 id: row.get(0)?,
@@ -175,14 +163,21 @@ impl HistoryStore {
             })
         };
 
-        let rows = if q.is_empty() {
-            stmt.query_map(params![limit as i64], mapper)
+        // When searching, scan up to `limit.max(4000)` recent rows in-memory so multi-word
+        // queries AND 1-edit typo tolerance ("clothse" -> "clothes") work seamlessly!
+        let fetch_limit = if q.is_empty() {
+            limit
         } else {
-            stmt.query_map(params![limit as i64, like], mapper)
+            limit.max(4000)
         };
-        if let Ok(iter) = rows {
+        if let Ok(iter) = stmt.query_map(params![fetch_limit as i64], mapper) {
             for item in iter.flatten() {
-                out.push(item);
+                if q.is_empty() || matches_history_query(&item.text, &item.model_id, q) {
+                    out.push(item);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
             }
         }
         out
@@ -260,6 +255,7 @@ impl HistoryStore {
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
+    #[allow(dead_code)]
     pub fn delete(&self, id: i64) -> Result<()> {
         let audio: Option<String> = {
             let conn = self.conn.lock();
@@ -279,6 +275,133 @@ impl HistoryStore {
             let _ = fs::remove_file(self.paths.recordings_dir.join(fname));
         }
         Ok(())
+    }
+
+    /// Delete a single entry from SQLite while keeping its audio file temporarily on disk
+    /// so a 5-second Undo popup can restore it 100% losslessly! Call [`finalize_deleted_audio`]
+    /// once the Undo window expires.
+    pub fn delete_reversible(&self, id: i64) -> Result<Option<HistoryEntry>> {
+        let conn = self.conn.lock();
+        let entry = conn
+            .query_row(
+                "SELECT id, timestamp, duration_ms, text, model_id, language, audio_file, audio_bytes, latency_ms, starred
+                 FROM transcriptions WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(HistoryEntry {
+                        id: row.get(0)?,
+                        timestamp: row.get(1)?,
+                        duration_ms: row.get::<_, i64>(2)?.max(0) as u32,
+                        text: row.get(3)?,
+                        model_id: row.get(4)?,
+                        language: row.get(5)?,
+                        audio_file: row.get(6)?,
+                        audio_bytes: row.get::<_, i64>(7)?.max(0) as u64,
+                        latency_ms: row.get::<_, i64>(8)?.max(0) as u32,
+                        starred: row.get::<_, i64>(9)? != 0,
+                    })
+                },
+            )
+            .ok();
+        if entry.is_some() {
+            conn.execute("DELETE FROM transcriptions WHERE id = ?1", params![id])?;
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+        Ok(entry)
+    }
+
+    /// Delete ALL unstarred entries (`starred = 0`) at once while ALWAYS protecting starred
+    /// entries (`starred = 1`) and holding audio files until the 5-second Undo window expires!
+    pub fn delete_all_unstarred_reversible(&self) -> Result<Vec<HistoryEntry>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, timestamp, duration_ms, text, model_id, language, audio_file, audio_bytes, latency_ms, starred
+             FROM transcriptions WHERE starred = 0 ORDER BY timestamp DESC, id DESC",
+        )?;
+        let entries: Vec<HistoryEntry> = stmt
+            .query_map([], |row| {
+                Ok(HistoryEntry {
+                    id: row.get(0)?,
+                    timestamp: row.get(1)?,
+                    duration_ms: row.get::<_, i64>(2)?.max(0) as u32,
+                    text: row.get(3)?,
+                    model_id: row.get(4)?,
+                    language: row.get(5)?,
+                    audio_file: row.get(6)?,
+                    audio_bytes: row.get::<_, i64>(7)?.max(0) as u64,
+                    latency_ms: row.get::<_, i64>(8)?.max(0) as u32,
+                    starred: row.get::<_, i64>(9)? != 0,
+                })
+            })?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        if !entries.is_empty() {
+            conn.execute("DELETE FROM transcriptions WHERE starred = 0", [])?;
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+        Ok(entries)
+    }
+
+    /// Losslessly restore previously removed entries (preserving original IDs, timestamps,
+    /// audio filenames, and star flags) when the user clicks Undo within the 5-second window.
+    pub fn restore_entries(&self, entries: &[HistoryEntry]) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        for e in entries {
+            tx.execute(
+                "INSERT OR REPLACE INTO transcriptions
+                    (id, timestamp, duration_ms, text, model_id, language, audio_file, audio_bytes, latency_ms, starred)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    e.id,
+                    e.timestamp,
+                    e.duration_ms as i64,
+                    e.text,
+                    e.model_id,
+                    e.language,
+                    e.audio_file,
+                    e.audio_bytes as i64,
+                    e.latency_ms as i64,
+                    if e.starred { 1i64 } else { 0i64 }
+                ],
+            )?;
+        }
+        tx.commit()?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(entries.len())
+    }
+
+    /// Permanently delete audio files belonging to expired reversible deletions (safe against
+    /// deleting any file still referenced in SQLite).
+    pub fn finalize_deleted_audio(&self, entries: &[HistoryEntry]) {
+        let candidates: Vec<&str> = entries
+            .iter()
+            .filter_map(|e| e.audio_file.as_deref())
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let still_referenced: std::collections::HashSet<String> = {
+            let conn = self.conn.lock();
+            conn.prepare("SELECT audio_file FROM transcriptions WHERE audio_file IS NOT NULL")
+                .ok()
+                .and_then(|mut st| {
+                    st.query_map([], |r| r.get::<_, String>(0))
+                        .ok()
+                        .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default()
+        };
+        for fname in candidates {
+            if !still_referenced.contains(fname) {
+                let _ = fs::remove_file(self.paths.recordings_dir.join(fname));
+            }
+        }
     }
 
     /// Apply configured retention policy. Starred entries are ALWAYS protected.
@@ -394,9 +517,220 @@ impl HistoryStore {
     }
 }
 
+/// Optimal String Alignment (Damerau-Levenshtein) distance ≤ 1 check on ASCII slices:
+/// returns `true` if `a` and `b` differ by at most 1 substitution, insertion, deletion,
+/// or adjacent transposition (e.g. `"clothse"` ↔ `"clothes"`, `"metaprolol"` ↔ `"metoprolol"`).
+fn is_within_one_edit_ascii(a: &[u8], b: &[u8]) -> bool {
+    if a == b {
+        return true;
+    }
+    let la = a.len();
+    let lb = b.len();
+    if la.abs_diff(lb) > 1 {
+        return false;
+    }
+    // Find first differing index
+    let mut i = 0usize;
+    while i < la && i < lb && a[i] == b[i] {
+        i += 1;
+    }
+    if la == lb {
+        // 1 substitution OR 1 adjacent transposition
+        if a[i + 1..] == b[i + 1..] {
+            return true;
+        }
+        if i + 1 < la && a[i] == b[i + 1] && a[i + 1] == b[i] && a[i + 2..] == b[i + 2..] {
+            return true;
+        }
+        return false;
+    }
+    // 1 insertion or deletion
+    if la + 1 == lb {
+        a[i..] == b[i + 1..]
+    } else {
+        a[i + 1..] == b[i..]
+    }
+}
+
+/// Returns `true` if a history entry's text or model_id matches a search query
+/// (case-insensitive substring OR all whitespace tokens matching with 1-edit typo tolerance
+/// on ASCII words ≥ 4 characters).
+pub fn matches_history_query(text: &str, model_id: &str, query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return true;
+    }
+    let q_low = q.to_lowercase();
+    if model_id.to_lowercase().contains(&q_low) {
+        return true;
+    }
+    if text.to_lowercase().contains(&q_low) {
+        return true;
+    }
+    let tokens: Vec<String> = q
+        .split_whitespace()
+        .map(|t| {
+            t.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    let text_low = text.to_lowercase();
+    tokens.iter().all(|tok| {
+        if text_low.contains(tok.as_str()) {
+            return true;
+        }
+        if tok.is_ascii() && tok.len() >= 4 {
+            let tb = tok.as_bytes();
+            text.split(|c: char| !c.is_alphanumeric()).any(|word| {
+                if !word.is_ascii() || word.len().abs_diff(tb.len()) > 1 {
+                    return false;
+                }
+                let wl = word.to_ascii_lowercase();
+                is_within_one_edit_ascii(wl.as_bytes(), tb)
+            })
+        } else {
+            false
+        }
+    })
+}
+
+/// Find sorted, merged `(start_byte, end_byte)` highlight spans inside `text` matching `query`.
+///
+/// Highlights:
+/// 1. Exact case-insensitive substring occurrences of each query token (works for English,
+///    Arabic, and all Unicode scripts using char-aligned byte offsets).
+/// 2. 1-edit fuzzy word matches for ASCII query tokens ≥ 4 chars (e.g. searching `"clothse"`
+///    highlights `"clothes"`!).
+pub fn find_search_match_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
+    let q = query.trim();
+    if q.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let tokens: Vec<String> = q
+        .split_whitespace()
+        .map(|t| {
+            t.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+
+    // Precompute char-by-char lowercase mapping preserving exact UTF-8 byte offsets in `text`
+    let mut lower_buf = String::with_capacity(text.len());
+    let mut low_to_orig: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (orig_b, ch) in text.char_indices() {
+        let orig_end = orig_b + ch.len_utf8();
+        for lch in ch.to_lowercase() {
+            let lb = lower_buf.len();
+            lower_buf.push(lch);
+            for _ in lb..lower_buf.len() {
+                low_to_orig.push((orig_b, orig_end));
+            }
+        }
+    }
+
+    for tok in &tokens {
+        // 1. Exact case-insensitive substring hits
+        let mut off = 0usize;
+        while off < lower_buf.len() {
+            let Some(rel) = lower_buf[off..].find(tok.as_str()) else {
+                break;
+            };
+            let s_low = off + rel;
+            let e_low = s_low + tok.len();
+            if let (Some(&(s_orig, _)), Some(&(_, e_orig))) =
+                (low_to_orig.get(s_low), low_to_orig.get(e_low.saturating_sub(1)))
+                && s_orig < e_orig
+                && text.is_char_boundary(s_orig)
+                && text.is_char_boundary(e_orig)
+            {
+                ranges.push((s_orig, e_orig));
+            }
+            off = e_low.max(off + 1);
+        }
+
+        // 2. 1-edit Damerau-Levenshtein fuzzy word hits for ASCII tokens >= 4 chars
+        if tok.is_ascii() && tok.len() >= 4 {
+            let tb = tok.as_bytes();
+            let mut in_word = false;
+            let mut w_start = 0usize;
+            for (idx, ch) in text.char_indices() {
+                let is_alnum = ch.is_alphanumeric();
+                if is_alnum && !in_word {
+                    in_word = true;
+                    w_start = idx;
+                } else if !is_alnum && in_word {
+                    let word = &text[w_start..idx];
+                    if word.is_ascii() && word.len().abs_diff(tb.len()) <= 1 {
+                        let wl = word.to_ascii_lowercase();
+                        if is_within_one_edit_ascii(wl.as_bytes(), tb) {
+                            ranges.push((w_start, idx));
+                        }
+                    }
+                    in_word = false;
+                }
+            }
+            if in_word {
+                let word = &text[w_start..];
+                if word.is_ascii() && word.len().abs_diff(tb.len()) <= 1 {
+                    let wl = word.to_ascii_lowercase();
+                    if is_within_one_edit_ascii(wl.as_bytes(), tb) {
+                        ranges.push((w_start, text.len()));
+                    }
+                }
+            }
+        }
+    }
+
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+            continue;
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fuzzy_search_and_highlight_handles_transposition_and_exact_hits() {
+        let text = "Remember to pick up the clean clothes and metoprolol prescription.";
+        assert!(matches_history_query(text, "tinyasr-en", "clothse"));
+        let spans = find_search_match_ranges(text, "clothse");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&text[spans[0].0..spans[0].1], "clothes");
+
+        let multi = find_search_match_ranges(text, "clothse metaprolol");
+        assert_eq!(multi.len(), 2);
+        assert_eq!(&text[multi[0].0..multi[0].1], "clothes");
+        assert_eq!(&text[multi[1].0..multi[1].1], "metoprolol");
+
+        // Arabic Unicode substring highlight
+        let ar = "مرحبا بالعالم اليوم";
+        let ar_spans = find_search_match_ranges(ar, "بالعالم");
+        assert_eq!(ar_spans.len(), 1);
+        assert_eq!(&ar[ar_spans[0].0..ar_spans[0].1], "بالعالم");
+    }
 
     #[test]
     fn retention_protects_starred_entries() {
@@ -512,6 +846,78 @@ mod tests {
         assert_eq!(after[0].id, starred_id);
         assert!(after[0].starred);
         assert!(!after.iter().any(|e| e.id == old_unstarred_id));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reversible_delete_all_protects_starred_and_restores_losslessly() {
+        let tmp = std::env::temp_dir().join(format!("murmur_undo_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = PortablePaths::from_data_dir(tmp.clone(), tmp.join("Data")).unwrap();
+        let store = HistoryStore::open(paths).unwrap();
+
+        let pcm = vec![0.1f32; 1600];
+        let starred = store
+            .insert(
+                "keep this starred note",
+                "tinyasr-en",
+                "en",
+                1000,
+                40,
+                &pcm,
+                AudioStorageMode::CompactAdpcm,
+                RetentionPolicy::KeepForever,
+            )
+            .unwrap();
+        store.toggle_star(starred.id).unwrap();
+
+        let u1 = store
+            .insert(
+                "unstarred one",
+                "tinyasr-en",
+                "en",
+                1000,
+                40,
+                &pcm,
+                AudioStorageMode::CompactAdpcm,
+                RetentionPolicy::KeepForever,
+            )
+            .unwrap();
+        let u2 = store
+            .insert(
+                "unstarred two",
+                "tinyasr-en",
+                "en",
+                1000,
+                40,
+                &[],
+                AudioStorageMode::TextOnly,
+                RetentionPolicy::KeepForever,
+            )
+            .unwrap();
+
+        let removed = store.delete_all_unstarred_reversible().unwrap();
+        assert_eq!(removed.len(), 2);
+        // Starred entry remains completely intact
+        let mid = store.list("", false, 50);
+        assert_eq!(mid.len(), 1);
+        assert_eq!(mid[0].id, starred.id);
+        // Audio file of deleted entry is STILL preserved on disk during the Undo window!
+        let u1_audio = store.audio_path(u1.audio_file.as_deref().unwrap());
+        assert!(u1_audio.exists());
+
+        // Clicking Undo restores both unstarred entries losslessly
+        assert_eq!(store.restore_entries(&removed).unwrap(), 2);
+        let restored = store.list("", false, 50);
+        assert_eq!(restored.len(), 3);
+        assert!(restored.iter().any(|e| e.id == u1.id && e.text == "unstarred one"));
+        assert!(restored.iter().any(|e| e.id == u2.id && e.text == "unstarred two"));
+
+        // Deleting again and letting Undo expire removes the audio file on finalize
+        let removed2 = store.delete_all_unstarred_reversible().unwrap();
+        store.finalize_deleted_audio(&removed2);
+        assert!(!u1_audio.exists());
+        assert!(store.audio_path(starred.audio_file.as_deref().unwrap()).exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -43,6 +43,8 @@ struct OverlayShared {
     enabled: bool,
     mode: OverlayMode,
     style: OverlayStyle,
+    scale: f32,
+    anim_speed: f32,
     position: OverlayPosition,
     hide_from_screenshots: bool,
     /// Temporary per-transcript drag offset (automatically resets to `(0, 0)` on every new recording!).
@@ -94,6 +96,8 @@ impl FloatingOverlay {
                 enabled: false,
                 mode: OverlayMode::Hidden,
                 style: OverlayStyle::Pill,
+                scale: 1.0,
+                anim_speed: 1.0,
                 position: OverlayPosition::TopCenter,
                 hide_from_screenshots: false,
                 temp_offset_x: 0,
@@ -116,6 +120,8 @@ impl FloatingOverlay {
     pub fn spawn(
         enabled: bool,
         style: OverlayStyle,
+        scale: f32,
+        anim_speed: f32,
         position: OverlayPosition,
         hide_from_screenshots: bool,
         on_stop: Arc<dyn Fn() + Send + Sync>,
@@ -125,6 +131,8 @@ impl FloatingOverlay {
             enabled,
             mode: OverlayMode::Hidden,
             style,
+            scale: scale.clamp(0.75, 1.50),
+            anim_speed: anim_speed.clamp(0.5, 2.0),
             position,
             hide_from_screenshots,
             temp_offset_x: 0,
@@ -183,12 +191,16 @@ impl FloatingOverlay {
         &self,
         enabled: bool,
         style: OverlayStyle,
+        scale: f32,
+        anim_speed: f32,
         position: OverlayPosition,
         hide_from_screenshots: bool,
     ) {
         let mut s = self.shared.lock();
         s.enabled = enabled;
         s.style = style;
+        s.scale = scale.clamp(0.75, 1.50);
+        s.anim_speed = anim_speed.clamp(0.5, 2.0);
         if s.position != position {
             s.position = position;
             s.temp_offset_x = 0;
@@ -314,6 +326,29 @@ impl FloatingOverlay {
             }
         }
     }
+}
+
+/// Target `(body_w, body_h, settled_cy)` scaled smoothly by `scale` (`0.75..=1.50`).
+pub fn scaled_style_metrics(
+    style: OverlayStyle,
+    hovered: bool,
+    from_top: bool,
+    canvas_h: f32,
+    scale: f32,
+) -> (f32, f32, f32) {
+    let sc = scale.clamp(0.75, 1.50);
+    let (base_w, base_h, base_cy) = style_target_metrics(style, hovered, true, canvas_h);
+    let bw = base_w * sc;
+    let bh = base_h * sc;
+    let edge_cy = match style {
+        OverlayStyle::Notch => bh * 0.5,
+        OverlayStyle::EdgeBar => (base_cy - base_h * 0.5) + bh * 0.5,
+        OverlayStyle::Pill | OverlayStyle::CompactOrb => {
+            (base_cy - base_h * 0.5).max(12.0) + bh * 0.5
+        }
+    };
+    let cy = if from_top { edge_cy } else { canvas_h - edge_cy };
+    (bw, bh, cy)
 }
 
 /// Target `(body_w, body_h, settled_cy_from_edge, corner_radius_cap)` for each `OverlayStyle`.
@@ -1611,7 +1646,7 @@ mod win32_overlay {
         screenshot_frozen: Arc<AtomicBool>,
         capturer: PillCapturer,
         exclude_from_capture: bool,
-        start_time: Instant,
+        wave_time: f32,
         last_frame: Instant,
         timer_active: bool,
         visible: bool,
@@ -1727,7 +1762,7 @@ mod win32_overlay {
                 screenshot_frozen,
                 capturer: PillCapturer::new(),
                 exclude_from_capture: excluded,
-                start_time: now,
+                wave_time: 0.0,
                 last_frame: now,
                 timer_active: false,
                 visible: false,
@@ -1986,7 +2021,20 @@ mod win32_overlay {
         let dt = now.duration_since(st.last_frame).as_secs_f32().clamp(0.004, 0.04);
         st.last_frame = now;
 
-        let (enabled, mode, style, pos, hide_from_ss, offset_x, offset_y, levels, rms, freeze_until) = {
+        let (
+            enabled,
+            mode,
+            style,
+            scale_f,
+            anim_speed,
+            pos,
+            hide_from_ss,
+            offset_x,
+            offset_y,
+            levels,
+            rms,
+            freeze_until,
+        ) = {
             let mut s = st.shared.lock();
             if !s.enabled || s.toast_until.map(|u| now >= u).unwrap_or(false) {
                 s.mode = OverlayMode::Hidden;
@@ -1996,6 +2044,8 @@ mod win32_overlay {
                 s.enabled,
                 s.mode.clone(),
                 s.style,
+                s.scale.clamp(0.75, 1.50),
+                s.anim_speed.clamp(0.5, 2.0),
                 s.position,
                 s.hide_from_screenshots,
                 s.temp_offset_x,
@@ -2005,6 +2055,8 @@ mod win32_overlay {
                 s.screenshot_freeze_until,
             )
         };
+        let dt_anim = (dt * anim_speed).clamp(0.004, 0.075);
+        st.wave_time += dt * anim_speed;
 
         // Immediate hard hide when disabled in Settings!
         if !enabled {
@@ -2042,7 +2094,11 @@ mod win32_overlay {
         let (w, h) = if is_toast {
             (TOAST_W, TOAST_H)
         } else {
-            (CANVAS_W, CANVAS_H)
+            let canvas_mul = scale_f.max(1.0);
+            (
+                ((CANVAS_W as f32 * canvas_mul).ceil() as i32).max(CANVAS_W),
+                ((CANVAS_H as f32 * canvas_mul).ceil() as i32).max(CANVAS_H),
+            )
         };
         let from_top = pos.is_top();
 
@@ -2183,7 +2239,7 @@ mod win32_overlay {
         }
 
         let (style_w, style_h, style_cy) =
-            style_target_metrics(style, st.hovered && !st.closing, from_top, h as f32);
+            scaled_style_metrics(style, st.hovered && !st.closing, from_top, h as f32, scale_f);
         let settled_cy = if is_toast { h as f32 * 0.5 } else { style_cy };
 
         let (target_w, target_h, target_cy, target_op) = if st.closing {
@@ -2228,7 +2284,7 @@ mod win32_overlay {
         let (h_omega, h_damp) = if st.closing { (20.0, 1.20) } else { (17.5, 0.84) };
 
         if is_notch {
-            spring_step(&mut st.body_h, &mut st.body_h_vel, target_h, h_omega, h_damp, dt);
+            spring_step(&mut st.body_h, &mut st.body_h_vel, target_h, h_omega, h_damp, dt_anim);
             if st.closing {
                 // Strictly monotonic retraction straight back into the bezel — zero downward bounce!
                 st.body_h_vel = st.body_h_vel.min(0.0);
@@ -2237,13 +2293,13 @@ mod win32_overlay {
                     st.body_h_vel = 0.0;
                 }
             }
-            let notch_emerge = smoothstep(NOTCH_BUD_START_H, 22.0, st.body_h);
+            let notch_emerge = smoothstep(NOTCH_BUD_START_H, 22.0 * scale_f, st.body_h);
             let eff_target_w = if st.closing {
                 target_w
             } else {
-                NOTCH_BUD_START_W + (target_w - NOTCH_BUD_START_W) * notch_emerge
+                NOTCH_BUD_START_W * scale_f + (target_w - NOTCH_BUD_START_W * scale_f) * notch_emerge
             };
-            spring_step(&mut st.body_w, &mut st.body_w_vel, eff_target_w, w_omega, w_damp, dt);
+            spring_step(&mut st.body_w, &mut st.body_w_vel, eff_target_w, w_omega, w_damp, dt_anim);
             if st.closing {
                 st.body_w_vel = st.body_w_vel.min(0.0);
                 if st.body_w < target_w {
@@ -2260,10 +2316,10 @@ mod win32_overlay {
                 st.center_y = welded_cy_now;
                 st.center_y_vel = 0.0;
             } else {
-                spring_step(&mut st.center_y, &mut st.center_y_vel, target_cy, cy_omega, cy_damp, dt);
+                spring_step(&mut st.center_y, &mut st.center_y_vel, target_cy, cy_omega, cy_damp, dt_anim);
             }
         } else {
-            spring_step(&mut st.center_y, &mut st.center_y_vel, target_cy, cy_omega, cy_damp, dt);
+            spring_step(&mut st.center_y, &mut st.center_y_vel, target_cy, cy_omega, cy_damp, dt_anim);
             if st.closing {
                 if from_top {
                     st.center_y_vel = st.center_y_vel.min(0.0);
@@ -2289,19 +2345,19 @@ mod win32_overlay {
             } else {
                 BUD_START_W + (target_w - BUD_START_W) * emergence
             };
-            spring_step(&mut st.body_w, &mut st.body_w_vel, eff_target_w, w_omega, w_damp, dt);
-            spring_step(&mut st.body_h, &mut st.body_h_vel, target_h, h_omega, h_damp, dt);
+            spring_step(&mut st.body_w, &mut st.body_w_vel, eff_target_w, w_omega, w_damp, dt_anim);
+            spring_step(&mut st.body_h, &mut st.body_h_vel, target_h, h_omega, h_damp, dt_anim);
         }
 
         let op_speed = if st.closing { 13.0 } else { 12.0 };
-        st.opacity += (target_op - st.opacity) * (dt * op_speed).min(1.0);
+        st.opacity += (target_op - st.opacity) * (dt_anim * op_speed).min(1.0);
 
         let target_hover = if st.hovered && !st.closing && !is_toast {
             1.0
         } else {
             0.0
         };
-        st.hover_alpha += (target_hover - st.hover_alpha) * (dt * 14.0).min(1.0);
+        st.hover_alpha += (target_hover - st.hover_alpha) * (dt_anim * 14.0).min(1.0);
 
         // Edge-welding meniscus neck: active when near edge (`clamped_oy <= 10`),
         // or smooth `notch_weld` (`1.0` at bezel -> `0.0` when dragged away) for Notch!
@@ -2313,7 +2369,7 @@ mod win32_overlay {
         let neck_k = if is_toast {
             0.0
         } else if is_notch {
-            NOTCH_WELD_FULL_K * st.notch_weld
+            NOTCH_WELD_FULL_K * scale_f * st.notch_weld
         } else if clamped_oy > 10 {
             0.0
         } else {
@@ -2351,7 +2407,7 @@ mod win32_overlay {
             return;
         }
 
-        let t = st.start_time.elapsed().as_secs_f32();
+        let t = st.wave_time;
         let (is_rec, is_tr, is_err) = match &render_mode {
             OverlayMode::Recording => (true, false, false),
             OverlayMode::Transcribing => (false, true, false),
@@ -2853,5 +2909,22 @@ mod tests {
             style_target_metrics(OverlayStyle::Notch, true, false, ch),
             (172.0, 40.0, ch - 20.0)
         );
+    }
+
+    #[test]
+    fn scaled_style_metrics_clamps_and_keeps_notch_flush() {
+        let ch = CANVAS_H as f32;
+        let (bw_sm, bh_sm, cy_sm) =
+            scaled_style_metrics(OverlayStyle::Notch, false, true, ch, 0.75);
+        assert!((bw_sm - 148.0 * 0.75).abs() < 0.01);
+        assert!((bh_sm - 32.0 * 0.75).abs() < 0.01);
+        assert!((cy_sm - bh_sm * 0.5).abs() < 0.01);
+
+        let (bw_lg, bh_lg, cy_lg) =
+            scaled_style_metrics(OverlayStyle::Notch, false, false, ch, 2.5);
+        // Scale clamps safely at 1.5x
+        assert!((bw_lg - 148.0 * 1.5).abs() < 0.01);
+        assert!((bh_lg - 32.0 * 1.5).abs() < 0.01);
+        assert!((cy_lg - (ch - bh_lg * 0.5)).abs() < 0.01);
     }
 }
