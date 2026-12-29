@@ -179,6 +179,69 @@ impl AutoUpdateMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColorTheme {
+    /// Warm Obsidian (Dark) / Warm Alabaster (Light) with amber & seafoam accents.
+    StudioAmber,
+    /// Carbon Slate (Dark) / Cool Porcelain (Light) with emerald & sky accents.
+    MineralJade,
+    /// Deep Espresso-Plum (Dark) / Soft Linen (Light) with rose & warm gold accents.
+    Rosewood,
+    /// Pure Graphite (Dark) / Crisp Chalk (Light) monochrome studio palette.
+    Monochrome,
+}
+
+impl ColorTheme {
+    pub const ALL: &'static [Self] = &[
+        Self::StudioAmber,
+        Self::MineralJade,
+        Self::Rosewood,
+        Self::Monochrome,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::StudioAmber => 0,
+            Self::MineralJade => 1,
+            Self::Rosewood => 2,
+            Self::Monochrome => 3,
+        }
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or(Self::StudioAmber)
+    }
+}
+
+fn default_auto_lang() -> String {
+    "auto".into()
+}
+
+/// User-supplied local speech model (any `.gguf` supported by `transcribe-cpp` or any `.tzf`
+/// TinyASR checkpoint) registered via Bring Your Own Model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomModelEntry {
+    /// Unique identifier prefixed with `"custom:"` so it never collides with catalog IDs.
+    pub id: String,
+    /// Friendly display name shown in Models and History badges.
+    pub name: String,
+    /// Path to the local `.gguf` or `.tzf` file on disk.
+    pub path: String,
+    /// Optional default language code (`"auto"` = auto-detect).
+    #[serde(default = "default_auto_lang")]
+    pub default_lang: String,
+}
+
+impl CustomModelEntry {
+    pub fn is_tinyasr(&self) -> bool {
+        self.path.to_ascii_lowercase().ends_with(".tzf")
+    }
+
+    pub fn is_gguf(&self) -> bool {
+        self.path.to_ascii_lowercase().ends_with(".gguf")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OverlayPosition {
     TopCenter,
     BottomCenter,
@@ -290,22 +353,26 @@ pub struct AppSettings {
     pub appearance_mode: usize,
     /// Dark Liquid Glass canvas (`true`) vs Light Liquid Glass canvas (`false`).
     pub dark_mode: bool,
-    /// System-wide iOS 27 Liquid Glass transparency (`0.0` crystal clear .. `1.0` frosted/tinted).
+    /// Curated Liquid Glass color palette (each provides its own Dark and Light modes).
+    pub color_theme: ColorTheme,
+    /// System-wide Liquid Glass transparency (`0.0` crystal clear .. `1.0` frosted/tinted).
     pub glass_tint: f32,
-    /// How liquid and stretchy glass droplets/sliders/tabs feel (`0.0` rigid .. `1.0` fluid liquid).
+    /// How liquid and stretchy glass droplets/tabs feel (`0.0` rigid .. `1.0` fluid liquid).
     pub liquidity: f32,
     /// Legacy refraction field kept for JSON compatibility.
     pub refraction_strength: f32,
-    /// Calm reduced motion springs.
+    /// Always defaulted to calm reduced motion (kept in JSON only for backwards compatibility).
     pub reduce_motion: bool,
-    /// Show the floating iOS 27 Siri Liquid Glass overlay during dictation.
+    /// Show the floating Liquid Glass overlay during dictation.
     pub show_overlay: bool,
-    /// Floating Siri 27 overlay anchor position.
+    /// Floating overlay anchor position.
     pub overlay_position: OverlayPosition,
     /// Domain terminology / hotword specialization & replacement rules.
     pub vocab: VocabConfig,
     /// Per-engine runtime options for GGUF speech families (Canary, Cohere, Parakeet, Nemotron, Whisper).
     pub gguf: GgufEngineOptions,
+    /// User-registered local `.gguf` / `.tzf` models ("Bring Your Own Model").
+    pub custom_models: Vec<CustomModelEntry>,
 }
 
 impl Default for AppSettings {
@@ -342,14 +409,16 @@ impl Default for AppSettings {
             start_in_tray: false,
             appearance_mode: 2,
             dark_mode: true,
+            color_theme: ColorTheme::StudioAmber,
             glass_tint: 0.30,
             liquidity: 0.72,
             refraction_strength: 1.0,
-            reduce_motion: false,
+            reduce_motion: true,
             show_overlay: true,
             overlay_position: OverlayPosition::TopCenter,
             vocab: VocabConfig::default(),
             gguf: GgufEngineOptions::default(),
+            custom_models: Vec::new(),
         }
     }
 }
@@ -381,5 +450,46 @@ impl AppSettings {
     pub fn save(&self, path: &Path) -> Result<()> {
         let json = serde_json::to_string_pretty(self)?;
         PortablePaths::atomic_write(path, json.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_use_reduced_motion_and_studio_amber() {
+        let s = AppSettings::default();
+        assert!(s.reduce_motion);
+        assert_eq!(s.color_theme, ColorTheme::StudioAmber);
+        assert!(s.custom_models.is_empty());
+    }
+
+    #[test]
+    fn color_theme_index_roundtrip() {
+        for &t in ColorTheme::ALL {
+            assert_eq!(ColorTheme::from_index(t.index()), t);
+        }
+    }
+
+    #[test]
+    fn custom_model_detects_gguf_and_tzf() {
+        let g = CustomModelEntry {
+            id: "custom:my-whisper".into(),
+            name: "My Whisper".into(),
+            path: "custom/my-whisper.GGUF".into(),
+            default_lang: "auto".into(),
+        };
+        assert!(g.is_gguf());
+        assert!(!g.is_tinyasr());
+
+        let t = CustomModelEntry {
+            id: "custom:my-tiny".into(),
+            name: "My Tiny".into(),
+            path: "custom/my-tiny.tzf".into(),
+            default_lang: "en".into(),
+        };
+        assert!(t.is_tinyasr());
+        assert!(!t.is_gguf());
     }
 }

@@ -187,44 +187,67 @@ fn encode_ico_dib(size: u32, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Crisp Liquid Glass orb icon matching `tray::render_orb_rgba` (renders razor-sharp at 16..256).
+/// Signature Murmur Smoked Obsidian + Warm Studio Amber-Copper 3-Bar Acoustic Emblem
+/// (matches `tray::render_orb_rgba`, renders razor-sharp at 16, 32, 48, 64, and 256 px).
 fn render_orb_icon_rgba(size: u32) -> Vec<u8> {
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let half = size as f32 * 0.5;
     let radius = half - (size as f32 * 0.045).max(1.0);
 
+    // Three vertical studio meter bars (x_center, half_width, half_height) in normalized [-1, 1]
+    const BARS: [(f32, f32, f32); 3] = [
+        (-0.34, 0.095, 0.25),
+        (0.00, 0.105, 0.48),
+        (0.34, 0.095, 0.33),
+    ];
+
     for y in 0..size {
         for x in 0..size {
             let dx = (x as f32 + 0.5 - half) / radius;
             let dy = (y as f32 + 0.5 - half) / radius;
-            let r = (dx * dx + dy * dy).sqrt();
+            let r = dx.hypot(dy);
             if r > 1.06 {
                 continue;
             }
             let aa = ((1.03 - r) * radius * 0.85).clamp(0.0, 1.0);
 
-            // Deep sculpted obsidian crystal base
-            let mut cr = 0.05f32;
-            let mut cg = 0.08f32;
-            let mut cb = 0.16f32;
+            // Deep smoked obsidian crystal base with subtle warm upper reflection
+            let top_grad = ((-dy + 1.0) * 0.5).clamp(0.0, 1.0);
+            let mut cr = 0.065 + 0.055 * top_grad;
+            let mut cg = 0.058 + 0.044 * top_grad;
+            let mut cb = 0.068 + 0.040 * top_grad;
 
-            // Luminous pearlescent-to-rainbow prism wave across the orb center
-            let horizon = (-((dy + 0.02) * 3.5).powi(2)).exp();
-            let radial_core = (-((dx * 0.88).powi(2) + (dy * 1.35).powi(2)) * 2.2).exp();
-            let upper_coral = (-((dy + 0.30) * 2.8).powi(2) - ((dx + 0.12) * 1.3).powi(2)).exp();
-            let lower_violet = (-((dy - 0.28) * 2.8).powi(2) - ((dx - 0.14) * 1.3).powi(2)).exp();
+            // Soft warm amber ambient core glow behind the 3 studio bars
+            let amb = (-(dx * dx * 2.2 + dy * dy * 2.2)).exp();
+            cr += 0.32 * amb;
+            cg += 0.17 * amb;
+            cb += 0.06 * amb;
 
-            cr += 0.24 * horizon + 0.88 * upper_coral + 0.56 * lower_violet + 0.78 * radial_core;
-            cg += 0.78 * horizon + 0.44 * upper_coral + 0.30 * lower_violet + 0.90 * radial_core;
-            cb += 1.00 * horizon + 0.38 * upper_coral + 0.96 * lower_violet + 1.00 * radial_core;
+            // Crisp warm amber-copper 3-bar studio acoustic emblem
+            let px_unit = 1.0 / radius;
+            for (bi, &(bx, bhw, bhh)) in BARS.iter().enumerate() {
+                let qx = (dx - bx).abs();
+                let qy = (dy.abs() - (bhh - bhw).max(0.0)).max(0.0);
+                let d_bar = qx.hypot(qy) - bhw;
+                let cov = ((px_unit * 0.9 - d_bar) / (px_unit * 1.8)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let boost = if bi == 1 { 1.0 } else { 0.86 };
+                    let br = 0.96 * boost;
+                    let bg = 0.66 * boost;
+                    let bb = 0.34 * boost;
+                    cr = cr * (1.0 - cov) + br * cov;
+                    cg = cg * (1.0 - cov) + bg * cov;
+                    cb = cb * (1.0 - cov) + bb * cov;
+                }
+            }
 
-            // Curved crystal specular rim
-            let rim = ((r - 0.80) / 0.20).clamp(0.0, 1.0).powf(2.0);
-            let top_spec = ((-dy - 0.12).max(0.0) * 1.35).min(1.0);
-            let spec = rim * (0.42 + 0.58 * top_spec);
-            cr += spec * 0.90;
-            cg += spec * 0.95;
-            cb += spec * 1.00;
+            // Crisp smoked crystal rim with subtle warm top catchlight
+            let rim = ((r - 0.82) / 0.18).clamp(0.0, 1.0).powf(2.0);
+            let top_spec = ((-dy - 0.10).max(0.0) * 1.35).min(1.0);
+            let spec = rim * (0.34 + 0.62 * top_spec);
+            cr += spec * 0.94;
+            cg += spec * 0.82;
+            cb += spec * 0.68;
 
             let idx = ((y * size + x) * 4) as usize;
             rgba[idx] = (cr.clamp(0.0, 1.0) * 255.0) as u8;

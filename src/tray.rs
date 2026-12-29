@@ -14,6 +14,7 @@
 //! - **Deadlock-Free Dedicated Win32 Thread:** Left-click, right-click menu, Show Dashboard,
 //!   and Quit ALWAYS respond in <1 ms even when the main dashboard window is hidden in the tray.
 
+use crate::settings::ColorTheme;
 use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -41,6 +42,7 @@ pub enum TrayCommand {
 #[derive(Clone, Debug)]
 pub struct TrayMenuState {
     pub dark_mode: bool,
+    pub color_theme: ColorTheme,
     pub auto_lid_enabled: bool,
     pub status: TrayStatus,
     pub hotkey: String,
@@ -50,6 +52,7 @@ impl Default for TrayMenuState {
     fn default() -> Self {
         Self {
             dark_mode: true,
+            color_theme: ColorTheme::StudioAmber,
             auto_lid_enabled: true,
             status: TrayStatus::Idle,
             hotkey: "Ctrl+Space".into(),
@@ -343,33 +346,72 @@ fn render_menu_chrome_bgra(
                 continue;
             }
 
-            // Liquid Glass dark obsidian or warm alabaster gradient
             let ny = ((fy - card_cy) / card_hh).clamp(-1.0, 1.0);
-            let (mut r, mut g, mut b, base_a) = if dark {
-                let top_l = (-ny + 1.0) * 0.5;
-                (
-                    0.075 + 0.028 * top_l,
-                    0.095 + 0.032 * top_l,
-                    0.135 + 0.042 * top_l,
-                    0.945f32,
-                )
-            } else {
-                let top_l = (-ny + 1.0) * 0.5;
-                (
-                    0.945 + 0.032 * top_l,
-                    0.955 + 0.028 * top_l,
-                    0.978 + 0.018 * top_l,
-                    0.960f32,
-                )
+            let top_l = (-ny + 1.0) * 0.5;
+            let (mut r, mut g, mut b, base_a) = match (dark, state.color_theme) {
+                (true, ColorTheme::StudioAmber) => (
+                    0.078 + 0.032 * top_l,
+                    0.074 + 0.028 * top_l,
+                    0.082 + 0.026 * top_l,
+                    0.950f32,
+                ),
+                (false, ColorTheme::StudioAmber) => (
+                    0.952 + 0.024 * top_l,
+                    0.938 + 0.022 * top_l,
+                    0.915 + 0.020 * top_l,
+                    0.962f32,
+                ),
+                (true, ColorTheme::MineralJade) => (
+                    0.056 + 0.026 * top_l,
+                    0.080 + 0.030 * top_l,
+                    0.094 + 0.032 * top_l,
+                    0.950f32,
+                ),
+                (false, ColorTheme::MineralJade) => (
+                    0.928 + 0.024 * top_l,
+                    0.950 + 0.022 * top_l,
+                    0.958 + 0.020 * top_l,
+                    0.962f32,
+                ),
+                (true, ColorTheme::Rosewood) => (
+                    0.090 + 0.032 * top_l,
+                    0.064 + 0.024 * top_l,
+                    0.084 + 0.028 * top_l,
+                    0.950f32,
+                ),
+                (false, ColorTheme::Rosewood) => (
+                    0.958 + 0.020 * top_l,
+                    0.932 + 0.022 * top_l,
+                    0.944 + 0.020 * top_l,
+                    0.962f32,
+                ),
+                (true, ColorTheme::Monochrome) => (
+                    0.074 + 0.028 * top_l,
+                    0.078 + 0.028 * top_l,
+                    0.086 + 0.030 * top_l,
+                    0.950f32,
+                ),
+                (false, ColorTheme::Monochrome) => (
+                    0.944 + 0.022 * top_l,
+                    0.948 + 0.022 * top_l,
+                    0.955 + 0.022 * top_l,
+                    0.962f32,
+                ),
             };
 
-            // Subtle upper ambient cyan-indigo optical depth glow
+            // Subtle upper ambient optical depth glow matching active ColorTheme
             let dx_g = (fx - card_cx) / card_hw;
             let dy_g = (fy - (card_cy - card_hh * 0.85)) / (card_hh * 0.9);
             let glow = (-dx_g * dx_g * 1.4 - dy_g * dy_g * 3.2).exp() * if dark { 0.09 } else { 0.06 };
-            r = (r + glow * 0.22).clamp(0.0, 1.0);
-            g = (g + glow * 0.72).clamp(0.0, 1.0);
-            b = (b + glow * 1.00).clamp(0.0, 1.0);
+            let (gr, gg, gb) = match state.color_theme {
+                ColorTheme::StudioAmber => (0.88, 0.56, 0.26),
+                ColorTheme::MineralJade => (0.22, 0.86, 0.66),
+                ColorTheme::Rosewood => (0.88, 0.44, 0.58),
+                ColorTheme::Monochrome => (0.72, 0.75, 0.80),
+            };
+            r = (r + glow * gr).clamp(0.0, 1.0);
+            g = (g + glow * gg).clamp(0.0, 1.0);
+            b = (b + glow * gb).clamp(0.0, 1.0);
 
             // Hovered row rounded glass pill highlight
             if let Some(hi) = hovered_row {
@@ -426,9 +468,19 @@ fn render_menu_chrome_bgra(
     }
 
     // Draw crisp vector indicators per row (zero font-glyph guessing!):
-    // Row 0: Glowing cyan orb dot ("Open Murmur")
+    // Row 0: Theme primary accent dot ("Open Murmur")
     let (rx0, ry0, _, ry1) = menu_row_rect(0);
     let cy0 = (ry0 + ry1) as f32 * 0.5;
+    let open_dot_col = match (dark, state.color_theme) {
+        (true, ColorTheme::StudioAmber) => (0.90, 0.60, 0.31),
+        (false, ColorTheme::StudioAmber) => (0.77, 0.43, 0.12),
+        (true, ColorTheme::MineralJade) => (0.20, 0.83, 0.60),
+        (false, ColorTheme::MineralJade) => (0.06, 0.54, 0.39),
+        (true, ColorTheme::Rosewood) => (0.89, 0.48, 0.59),
+        (false, ColorTheme::Rosewood) => (0.72, 0.24, 0.39),
+        (true, ColorTheme::Monochrome) => (0.85, 0.86, 0.89),
+        (false, ColorTheme::Monochrome) => (0.16, 0.18, 0.22),
+    };
     draw_filled_circle_bgra(
         out_bgra,
         w,
@@ -436,7 +488,7 @@ fn render_menu_chrome_bgra(
         (rx0 + 14) as f32,
         cy0,
         3.6,
-        if dark { (0.22, 0.74, 0.97) } else { (0.04, 0.52, 1.0) },
+        open_dot_col,
         0.95,
     );
 
@@ -456,23 +508,23 @@ fn render_menu_chrome_bgra(
     };
     draw_filled_circle_bgra(out_bgra, w, h, (rx1 + 14) as f32, cy1, 3.6, rec_col, 0.95);
 
-    // Row 2: Auto Language Detection — LIVE EMERALD CHECKMARK BADGE on the right (and dot left)!
+    // Row 2: Auto Language Detection — LIVE SEAFOAM QUARTZ CHECKMARK BADGE on the right!
     let (rx2, ry2_0, rx2_end, ry2_1) = menu_row_rect(2);
     let cy2 = (ry2_0 + ry2_1) as f32 * 0.5;
     let lid_col = if state.auto_lid_enabled {
-        (0.20, 0.83, 0.60)
+        (0.31, 0.80, 0.77)
     } else if dark {
-        (0.45, 0.52, 0.62)
+        (0.50, 0.48, 0.46)
     } else {
-        (0.55, 0.60, 0.68)
+        (0.55, 0.53, 0.50)
     };
     draw_filled_circle_bgra(out_bgra, w, h, (rx2 + 14) as f32, cy2, 3.2, lid_col, 0.92);
 
     let chk_cx = (rx2_end - 16) as f32;
     if state.auto_lid_enabled {
-        // Subtle glowing emerald pill + crisp anti-aliased checkmark (`✓`)!
-        draw_filled_circle_bgra(out_bgra, w, h, chk_cx, cy2, 8.8, (0.20, 0.83, 0.60), 0.22);
-        draw_checkmark_bgra(out_bgra, w, h, chk_cx, cy2, (0.24, 0.88, 0.64));
+        // Subtle glowing seafoam-quartz ring + crisp anti-aliased checkmark (`✓`)!
+        draw_filled_circle_bgra(out_bgra, w, h, chk_cx, cy2, 8.8, (0.31, 0.80, 0.77), 0.22);
+        draw_checkmark_bgra(out_bgra, w, h, chk_cx, cy2, (0.34, 0.86, 0.82));
     } else {
         // Quiet hollow circle ring indicating disabled state cleanly!
         draw_ring_circle_bgra(
@@ -1309,54 +1361,64 @@ pub fn force_show_main_window(hwnd: isize) {
 #[cfg(not(windows))]
 pub fn force_show_main_window(_hwnd: isize) {}
 
-/// Generate a crisp 32x32 / 64x64 RGBA Liquid Glass orb icon (reused for tray & taskbar!).
+/// Generate Murmur's Smoked Obsidian + 3-Bar Studio Acoustic Emblem (tray & taskbar).
 pub fn render_orb_rgba(size: u32, status: TrayStatus) -> Vec<u8> {
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let half = size as f32 * 0.5;
-    let radius = half - 1.5;
+    let radius = half - (size as f32 * 0.045).max(1.0);
+
+    const BARS: [(f32, f32, f32); 3] = [
+        (-0.34, 0.095, 0.25),
+        (0.00, 0.105, 0.48),
+        (0.34, 0.095, 0.33),
+    ];
+
+    let (bar_rgb, glow_rgb) = match status {
+        TrayStatus::Idle => ((0.95, 0.65, 0.34), (0.34, 0.18, 0.06)),
+        TrayStatus::Recording => ((0.98, 0.38, 0.36), (0.42, 0.10, 0.10)),
+        TrayStatus::Transcribing => ((0.33, 0.84, 0.80), (0.08, 0.32, 0.30)),
+    };
 
     for y in 0..size {
         for x in 0..size {
             let dx = (x as f32 + 0.5 - half) / radius;
             let dy = (y as f32 + 0.5 - half) / radius;
-            let r = (dx * dx + dy * dy).sqrt();
-            if r > 1.08 {
+            let r = dx.hypot(dy);
+            if r > 1.06 {
                 continue;
             }
-            let aa = ((1.04 - r) * radius * 0.85).clamp(0.0, 1.0);
+            let aa = ((1.03 - r) * radius * 0.85).clamp(0.0, 1.0);
 
-            let mut cr = 0.05f32;
-            let mut cg = 0.08f32;
-            let mut cb = 0.16f32;
+            let top_grad = ((-dy + 1.0) * 0.5).clamp(0.0, 1.0);
+            let mut cr = 0.065 + 0.055 * top_grad;
+            let mut cg = 0.058 + 0.044 * top_grad;
+            let mut cb = 0.068 + 0.040 * top_grad;
 
-            let horizon = (-((dy + 0.04) * 3.8).powi(2)).exp();
-            let radial_core = (-((dx * 0.9).powi(2) + (dy * 1.4).powi(2)) * 2.4).exp();
-            let upper_halo = (-((dy + 0.34) * 2.8).powi(2) - (dx * 1.2).powi(2)).exp();
+            let amb = (-(dx * dx * 2.2 + dy * dy * 2.2)).exp();
+            cr += glow_rgb.0 * amb;
+            cg += glow_rgb.1 * amb;
+            cb += glow_rgb.2 * amb;
 
-            match status {
-                TrayStatus::Idle => {
-                    cr += 0.22 * horizon + 0.85 * upper_halo + 0.70 * radial_core;
-                    cg += 0.74 * horizon + 0.48 * upper_halo + 0.88 * radial_core;
-                    cb += 0.98 * horizon + 0.32 * upper_halo + 1.00 * radial_core;
-                }
-                TrayStatus::Recording => {
-                    cr += 1.00 * upper_halo + 0.35 * horizon + 0.95 * radial_core;
-                    cg += 0.42 * upper_halo + 0.86 * horizon + 0.92 * radial_core;
-                    cb += 0.34 * upper_halo + 1.00 * horizon + 1.00 * radial_core;
-                }
-                TrayStatus::Transcribing => {
-                    cr += 0.98 * horizon + 0.95 * radial_core;
-                    cg += 0.68 * horizon + 0.82 * radial_core;
-                    cb += 0.28 * horizon + 0.95 * radial_core;
+            let px_unit = 1.0 / radius;
+            for (bi, &(bx, bhw, bhh)) in BARS.iter().enumerate() {
+                let qx = (dx - bx).abs();
+                let qy = (dy.abs() - (bhh - bhw).max(0.0)).max(0.0);
+                let d_bar = qx.hypot(qy) - bhw;
+                let cov = ((px_unit * 0.9 - d_bar) / (px_unit * 1.8)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let boost = if bi == 1 { 1.0 } else { 0.86 };
+                    cr = cr * (1.0 - cov) + bar_rgb.0 * boost * cov;
+                    cg = cg * (1.0 - cov) + bar_rgb.1 * boost * cov;
+                    cb = cb * (1.0 - cov) + bar_rgb.2 * boost * cov;
                 }
             }
 
-            let rim = ((r - 0.80) / 0.20).clamp(0.0, 1.0).powf(2.0);
-            let top_spec = ((-dy - 0.15).max(0.0) * 1.3).min(1.0);
-            let spec = rim * (0.45 + 0.55 * top_spec);
-            cr += spec * 0.88;
-            cg += spec * 0.94;
-            cb += spec * 1.0;
+            let rim = ((r - 0.82) / 0.18).clamp(0.0, 1.0).powf(2.0);
+            let top_spec = ((-dy - 0.10).max(0.0) * 1.35).min(1.0);
+            let spec = rim * (0.34 + 0.62 * top_spec);
+            cr += spec * 0.94;
+            cg += spec * 0.82;
+            cb += spec * 0.68;
 
             let idx = ((y * size + x) * 4) as usize;
             rgba[idx] = (cr.clamp(0.0, 1.0) * 255.0) as u8;

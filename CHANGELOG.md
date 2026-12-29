@@ -3,6 +3,21 @@
 All notable changes to **Murmur** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Visual Color Palette Swatch Picker (Dark & Light Modes):** Pick from 4 handcrafted color palettes — each with tailored Dark and Light modes — directly via visual color swatches in **Settings → 02 Appearance**, synced across the GPU canvas, controls, DWM border, and Liquid Glass tray menu.
+- **Bring Your Own Model (Local `.gguf` & TinyASR `.tzf`):** Browse with a native Windows file picker, paste a local file path, or drop files into `Data/models/custom/` right from the **Models** tab. Murmur auto-detects `transcribe-cpp` GGUF architectures/streaming capabilities and TinyASR `.tzf` languages without duplicating weight files on disk.
+
+### Changed
+- **Bespoke Studio Glass Design System & Custom Controls:** Replaced Apple-style oval toggles, marble sliders, pill-in-pill segmented bars, and rounded capsule buttons with Murmur's own studio-instrument controls — **chamfered glass rocker switches (`murmur_toggle`)**, **calibrated studio console faders (`murmur_slider`)**, **chamfered prism selectors (`murmur_segment`)**, **chamfered studio buttons (`murmur_button`)**, an **architectural top navigation deck** with living **3-bar acoustic meter** header & app icon, and **architectural split-rail Settings** (`01 Dictation` · `02 Appearance` · `03 Privacy` · `04 System`).
+- **Defaulted Reduced Motion & Lag-Free Transitions:** Removed the redundant *Reduce motion* toggle and defaulted calm, overshoot-free critically-damped transitions everywhere; switched live windows to `Quality::Auto` adaptive 14 ms GPU frame pacing, eliminated unnecessary per-knob fullscreen backdrop copies, and removed per-frame History/Download allocations.
+
+### Fixed
+- **Windows 11 Taskbar Icon on `--tray` Launch:** Explicitly bind the embedded multi-res PE icon (`#1`) to `GCLP_HICON`, `GCLP_HICONSM`, and `WM_SETICON` (`ICON_BIG` & `ICON_SMALL`) on creation and tray restore so Windows never displays a blank default icon.
+- **Floating Pill Monitor & DPI Centering:** Initialize `Per-Monitor V2` DPI awareness before creating the overlay window and center using `MonitorFromWindow` + `GetMonitorInfoW` on the active display.
+- **Smooth Monotonic Pill Retract on Stop:** Switched close animation to an overdamped monotonic retract (`ζ = 1.18`) with clamped exit velocity and edge-clearance hide so the pill never bounces back onto the screen after clicking Stop.
+
 ## [0.2.1] - 2026-12-29
 
 ### Changed

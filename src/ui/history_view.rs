@@ -8,11 +8,14 @@
 //! - Smooth click-to-expand preview for long monologues + hover-brightened Copy / Play / Re-run / Star / Delete
 
 use crate::catalog::short_model_name;
-use crate::coordinator::CoordinatorStage;
+use crate::coordinator::{CoordinatorStage, UiSnapshot};
 use crate::history::HistoryEntry;
 use crate::paste;
 use crate::portable::format_bytes;
-use crate::ui::{MurmurApp, hairline, subtle_surface};
+use crate::ui::{
+    MurmurApp, MurmurBtn, accent_secondary, active_palette, hairline, murmur_button,
+    murmur_segment, subtle_surface,
+};
 use chrono::{Local, TimeZone};
 use rust_glass::context::{Cursor, Sense};
 use rust_glass::prelude::*;
@@ -20,8 +23,7 @@ use std::sync::Arc;
 
 const PREVIEW_CHAR_LIMIT: usize = 210;
 
-pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
-    let snap = app.core.ui_snapshot();
+pub fn show(app: &mut MurmurApp, ui: &mut Ui, snap: &UiSnapshot) {
     let (retention, save_history) = {
         let s = app.core.settings.lock();
         (s.retention, s.save_history)
@@ -34,7 +36,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                     "History saving is turned off in Settings — new dictations are not stored locally.",
                 );
                 ui.spacer();
-                if ui.add(Button::new("Enable").clear().small()).clicked() {
+                if murmur_button(ui, "Enable", MurmurBtn::Quiet).clicked() {
                     app.core.settings.lock().save_history = true;
                     app.core.save_settings();
                     ui.ctx.toast(Some(Icon::Check), "History saving enabled");
@@ -70,13 +72,10 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                 );
                 ui.spacer();
                 if snap.stage == CoordinatorStage::Recording {
-                    if ui
-                        .add(Button::new("Stop & Keep").prominent().small())
-                        .clicked()
-                    {
+                    if murmur_button(ui, "Stop & Keep", MurmurBtn::Primary).clicked() {
                         app.core.toggle_manual_recording();
                     }
-                    if ui.add(Button::new("Discard").clear().small()).clicked() {
+                    if murmur_button(ui, "Discard", MurmurBtn::Quiet).clicked() {
                         app.core.cancel_active("Discarded");
                     }
                 }
@@ -109,10 +108,8 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                 .hint("Search transcripts...")
                 .width(search_w),
         );
-        let filter_resp = ui.add(
-            Segmented::new(&mut app.history_filter, &["All", "Starred"]).width(140.0),
-        );
-        if search_resp.changed() || filter_resp.changed() {
+        let filter_changed = murmur_segment(ui, &mut app.history_filter, &["All", "Starred"], 144.0);
+        if search_resp.changed() || filter_changed {
             app.refresh_history();
         }
         ui.spacer();
@@ -128,7 +125,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
             ui.surface.secondary_color().fade(0.75),
         );
 
-        let cleanup_resp = ui.add(Button::new("Clean up").clear().small());
+        let cleanup_resp = murmur_button(ui, "Clean up", MurmurBtn::Quiet);
         if cleanup_resp.hovered {
             tooltip(
                 ui.ctx,
@@ -175,18 +172,16 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
         return;
     }
 
-    // 4. Balanced 2-Column Masonry Bento Card Grid!
-    // Distribute entries dynamically by estimated card height so both columns stay visually balanced.
+    // 4. Balanced 2-Column Masonry Bento Card Grid (zero per-frame transcript cloning!)
     let playing_id = app.core.sound.playing_history_id();
-    let entries = app.history_items.clone();
     let dark = ui.ctx.theme.dark;
 
-    let mut left_col: Vec<HistoryEntry> = Vec::new();
-    let mut right_col: Vec<HistoryEntry> = Vec::new();
+    let mut left_idx: Vec<usize> = Vec::with_capacity(app.history_items.len().div_ceil(2));
+    let mut right_idx: Vec<usize> = Vec::with_capacity(app.history_items.len() / 2);
     let mut left_weight = 0usize;
     let mut right_weight = 0usize;
 
-    for entry in entries {
+    for (idx, entry) in app.history_items.iter().enumerate() {
         let is_exp = app.expanded_history_ids.contains(&entry.id);
         let chars = entry.text.chars().count();
         let shown_chars = if is_exp {
@@ -197,10 +192,10 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
         let weight = 85 + (shown_chars / 48) * 20;
         if left_weight <= right_weight {
             left_weight += weight;
-            left_col.push(entry);
+            left_idx.push(idx);
         } else {
             right_weight += weight;
-            right_col.push(entry);
+            right_idx.push(idx);
         }
     }
 
@@ -209,8 +204,9 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
 
     ui.grid(2, 12.0, |ui, col| {
         ui.spacing = 12.0;
-        let list = if col == 0 { &left_col } else { &right_col };
-        for entry in list {
+        let list = if col == 0 { &left_idx } else { &right_idx };
+        for &idx in list {
+            let entry = &app.history_items[idx];
             let is_expanded = app.expanded_history_ids.contains(&entry.id);
             let outcome = draw_bento_card(app, ui, entry, playing_id, is_expanded, dark);
             if outcome.refresh {
@@ -274,30 +270,48 @@ fn draw_bento_card(
     let is_playing = playing_id == Some(entry.id);
     let hover_t = ui
         .ctx
-        .animate_bool(card_id.with("hov"), pointer_in, Tuning::SNAP);
-    let accent = ui.ctx.theme.accent;
+        .animate_bool(card_id.with("hov"), pointer_in, Tuning::new(0.12, 1.0));
+    let pal = active_palette(ui.ctx);
+    let accent = pal.accent;
 
-    // Subtle elevated glass-tinted bento tile surface
+    // Architectural studio-glass bento card (10 px crisp chamfer + top specular catchlight)
     {
         let mut p = ui.painter();
         let fill = if is_playing {
             accent.alpha(if dark { 0.11 } else { 0.09 })
-        } else if dark {
-            Color::WHITE.alpha(0.036 + 0.024 * hover_t)
         } else {
-            Color::BLACK.alpha(0.028 + 0.020 * hover_t)
+            pal.surface_tint.alpha(if dark {
+                0.032 + 0.024 * hover_t
+            } else {
+                0.028 + 0.020 * hover_t
+            })
         };
         let border = if is_playing {
-            accent.alpha(0.46)
+            accent.alpha(0.50)
         } else if entry.starred {
-            Color::hex(0xFBBF24).alpha(0.24 + 0.16 * hover_t)
-        } else if dark {
-            Color::WHITE.alpha(0.075 + 0.065 * hover_t)
+            accent.alpha(0.32 + 0.18 * hover_t)
         } else {
-            Color::BLACK.alpha(0.070 + 0.055 * hover_t)
+            pal.border_tint.alpha(if dark {
+                0.080 + 0.065 * hover_t
+            } else {
+                0.080 + 0.055 * hover_t
+            })
         };
-        p.fill(card_rect, 14.0, fill);
-        p.stroke(card_rect, 14.0, 1.0, border);
+        p.fill(card_rect, 10.0, fill);
+        p.stroke(card_rect, 10.0, 1.0, border);
+        let spec_r = Rect::from_min_size(
+            vec2(card_rect.min.x + 12.0, card_rect.min.y + 0.5),
+            vec2((card_rect.width() - 24.0).max(0.0), 1.0),
+        );
+        p.fill(
+            spec_r,
+            0.0,
+            if entry.starred {
+                accent.alpha(0.28)
+            } else {
+                pal.spec_tint.alpha(if dark { 0.10 + 0.06 * hover_t } else { 0.55 })
+            },
+        );
     }
 
     let (_, used_rect) = ui.scope_id(card_id.with("body"), |ui| {
@@ -475,14 +489,14 @@ fn draw_lang_pill(ui: &mut Ui, lang: &str, dark: bool) {
     let layout = ui.layout_text(&code, &style);
     let rect = ui.allocate_fixed(vec2((layout.size.x + 12.0).max(26.0), 18.0));
     let tint = match lang {
-        "ar" | "fa" | "he" | "ur" => Color::hex(0x34D399),
-        "fr" | "de" | "es" | "it" | "pt" => Color::hex(0x818CF8),
-        "ja" | "zh" | "ko" => Color::hex(0xF472B6),
+        "ar" | "fa" | "he" | "ur" => accent_secondary(ui.ctx),
+        "fr" | "de" | "es" | "it" | "pt" => Color::hex(0xD4A373),
+        "ja" | "zh" | "ko" => Color::hex(0xE07A5F),
         _ => ui.ctx.theme.accent,
     };
     let mut p = ui.painter();
-    p.fill(rect, Corner::Capsule, tint.alpha(if dark { 0.18 } else { 0.15 }));
-    p.stroke(rect, Corner::Capsule, 0.8, tint.alpha(0.32));
+    p.fill(rect, 5.0, tint.alpha(if dark { 0.16 } else { 0.14 }));
+    p.stroke(rect, 5.0, 0.9, tint.alpha(0.34));
     p.text_centered(rect, &layout, tint, 1.0);
 }
 

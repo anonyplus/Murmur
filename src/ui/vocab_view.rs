@@ -7,8 +7,8 @@
 
 use crate::catalog::{EngineKind, find_model};
 use crate::ui::{
-    MurmurApp, fixed_width_label, glass_toggle_chip, hairline, micro_section_label,
-    subtle_surface,
+    MurmurApp, MurmurBtn, fixed_width_label, glass_toggle_chip, hairline, micro_section_label,
+    murmur_button, murmur_segment, murmur_slider, murmur_toggle, subtle_surface,
 };
 use crate::vocab::{ReplacementRule, STARTER_TEMPLATES, VocabPack};
 use rust_glass::context::{Cursor, Sense};
@@ -56,10 +56,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                 dirty = true;
             }
         }
-        if ui
-            .add(Button::new("+ New Vocab Pack").clear().small())
-            .clicked()
-        {
+        if murmur_button(ui, "+ New Vocab Pack", MurmurBtn::Quiet).clicked() {
             app.vocab_tab = 2;
             app.vocab_creating_pack = true;
         }
@@ -83,14 +80,14 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                 TextStyle::new(12.5).weight(Weight::Medium),
                 ui.surface.text_color().fade(0.88),
             );
-            if ui
-                .add(
-                    Slider::new(&mut settings.vocab.context_bias_score, 0.5..=4.0)
-                        .width(150.0)
-                        .tint(ui.ctx.theme.accent),
-                )
-                .changed()
-            {
+            let accent = ui.ctx.theme.accent;
+            if murmur_slider(
+                ui,
+                &mut settings.vocab.context_bias_score,
+                0.5..=4.0,
+                160.0,
+                accent,
+            ) {
                 slider_changed = true;
             }
             ui.spacer();
@@ -99,7 +96,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                 TextStyle::new(12.5),
                 ui.surface.secondary_color(),
             );
-            if ui.add(Toggle::new(&mut settings.vocab.remove_fillers)).changed() {
+            if murmur_toggle(ui, &mut settings.vocab.remove_fillers) {
                 dirty = true;
             }
         });
@@ -116,7 +113,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
     ui.horizontal_centered(|ui| {
         ui.spacing = 10.0;
         let tabs = [rep_label.as_str(), hw_label.as_str(), pk_label.as_str()];
-        ui.add(Segmented::new(&mut app.vocab_tab, &tabs).width(404.0));
+        murmur_segment(ui, &mut app.vocab_tab, &tabs, 412.0);
         ui.spacer();
         let fw = ui.available_width().clamp(150.0, 250.0);
         ui.add(
@@ -146,7 +143,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                         .hint("Written form (e.g. kubectl)")
                         .width(half),
                 );
-                if ui.add(Button::new("Add").prominent().small()).clicked() {
+                if murmur_button(ui, "Add", MurmurBtn::Primary).clicked() {
                     let sp = app.new_rule_spoken.trim().to_string();
                     let wr = app.new_rule_written.trim().to_string();
                     if !sp.is_empty() && !wr.is_empty() {
@@ -177,7 +174,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                         .hint("Add priority hotword (e.g. Kubernetes, PostgreSQL, GraphQL)...")
                         .width(w),
                 );
-                if ui.add(Button::new("Add").prominent().small()).clicked() {
+                if murmur_button(ui, "Add", MurmurBtn::Primary).clicked() {
                     let term = app.new_term_input.trim().to_string();
                     if !term.is_empty()
                         && !settings
@@ -213,7 +210,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                         );
                         ui.spacer();
                         if !settings.vocab.packs.is_empty()
-                            && ui.add(Button::new("Close").clear().small()).clicked()
+                            && murmur_button(ui, "Close", MurmurBtn::Quiet).clicked()
                         {
                             app.vocab_creating_pack = false;
                         }
@@ -233,7 +230,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                                 .hint("Pack name (e.g. DevOps, Clinic Notes, Legal)...")
                                 .width(w),
                         );
-                        if ui.add(Button::new("Create").prominent().small()).clicked() {
+                        if murmur_button(ui, "Create", MurmurBtn::Primary).clicked() {
                             let name = app.new_pack_name.trim().to_string();
                             if !name.is_empty() {
                                 settings.vocab.packs.push(VocabPack {
@@ -260,18 +257,17 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                                 .iter()
                                 .any(|p| p.name.eq_ignore_ascii_case(tpl.name));
                             if !exists
-                                && ui
-                                    .add(
-                                        Button::new(&format!(
-                                            "+ {} ({}w · {}r)",
-                                            tpl.name,
-                                            tpl.terms.len(),
-                                            tpl.replacements.len()
-                                        ))
-                                        .clear()
-                                        .small(),
-                                    )
-                                    .clicked()
+                                && murmur_button(
+                                    ui,
+                                    &format!(
+                                        "+ {} ({}w · {}r)",
+                                        tpl.name,
+                                        tpl.terms.len(),
+                                        tpl.replacements.len()
+                                    ),
+                                    MurmurBtn::Quiet,
+                                )
+                                .clicked()
                             {
                                 settings.vocab.packs.push(tpl.instantiate());
                                 app.selected_pack_idx = settings.vocab.packs.len() - 1;
@@ -294,20 +290,17 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                     ui.caption("Inspect & edit:");
                     for (i, pack) in settings.vocab.packs.iter().enumerate() {
                         let sel = i == app.selected_pack_idx;
-                        let btn = if sel {
-                            Button::new(&pack.name).prominent().small()
+                        let st = if sel {
+                            MurmurBtn::Primary
                         } else {
-                            Button::new(&pack.name).clear().small()
+                            MurmurBtn::Quiet
                         };
-                        if ui.add(btn).clicked() {
+                        if murmur_button(ui, &pack.name, st).clicked() {
                             app.selected_pack_idx = i;
                         }
                     }
                     ui.spacer();
-                    if ui
-                        .add(Button::new("Delete Pack").tinted(Color::hex(0xEF4444)).small())
-                        .clicked()
-                    {
+                    if murmur_button(ui, "Delete Pack", MurmurBtn::Danger).clicked() {
                         settings.vocab.packs.remove(app.selected_pack_idx);
                         if app.selected_pack_idx > 0
                             && app.selected_pack_idx >= settings.vocab.packs.len()
@@ -344,7 +337,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                                 TextStyle::new(11.5),
                                 ui.surface.secondary_color(),
                             );
-                            if ui.add(Toggle::new(&mut pack.enabled)).changed() {
+                            if murmur_toggle(ui, &mut pack.enabled) {
                                 dirty = true;
                             }
                         });
@@ -361,7 +354,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                                     .hint("Add hotword to this pack...")
                                     .width(w),
                             );
-                            if ui.add(Button::new("Add").small()).clicked() {
+                            if murmur_button(ui, "Add", MurmurBtn::Quiet).clicked() {
                                 let t = app.pack_new_term.trim().to_string();
                                 if !t.is_empty()
                                     && !pack.terms.iter().any(|x| x.eq_ignore_ascii_case(&t))
@@ -394,7 +387,7 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
                                     .hint("Written form")
                                     .width(half),
                             );
-                            if ui.add(Button::new("Add").small()).clicked() {
+                            if murmur_button(ui, "Add", MurmurBtn::Quiet).clicked() {
                                 let sp = app.pack_new_spoken.trim().to_string();
                                 let wr = app.pack_new_written.trim().to_string();
                                 if !sp.is_empty() && !wr.is_empty() {

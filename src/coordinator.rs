@@ -9,7 +9,7 @@
 //! - Background idle model unloading
 
 use crate::audio::{ActiveRecording, SoundPlayer, TARGET_SR};
-use crate::catalog::{DownloadManager, find_model};
+use crate::catalog::DownloadManager;
 use crate::engine::{EngineManager, LivePreview};
 use crate::history::{HistoryEntry, HistoryStore};
 use crate::hotkey::GlobalHotkeyService;
@@ -326,10 +326,15 @@ impl AppCore {
                         return;
                     };
                     let s = c.settings.lock().clone();
-                    if let Some(id) = c.engines.effective_model_id(&s)
-                        && id.starts_with("tinyasr-") {
+                    if let Some(id) = c.engines.effective_model_id(&s) {
+                        if id.starts_with("tinyasr-") {
                             let _ = c.engines.ensure_tiny(&id);
+                        } else if let Some(custom) =
+                            s.custom_models.iter().find(|m| m.id == id && m.is_tinyasr())
+                        {
+                            let _ = c.engines.ensure_custom_tiny(custom);
                         }
+                    }
                     if c.engines.bilingual_auto_ready(&s) {
                         let _ = c.engines.ensure_lid();
                     }
@@ -757,7 +762,7 @@ impl AppCore {
         let badge = self
             .engines
             .effective_model_id(&settings)
-            .and_then(|id| find_model(&id).map(|m| m.name.to_string()))
+            .map(|id| self.engines.display_name(&settings, &id))
             .unwrap_or_else(|| "ASR".into());
 
         self.ui_state.lock().stage = CoordinatorStage::Transcribing;
