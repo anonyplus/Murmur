@@ -13,8 +13,9 @@ use crate::portable::format_bytes;
 use crate::settings::{HistoryLayout, RetentionPolicy};
 use crate::ui::{
     ConfirmOutcome, MurmurApp, MurmurBtn, Page, accent_secondary, active_palette, anim_tuning,
-    centered_workspace, hairline, murmur_button, murmur_button_min_w, murmur_segment,
-    studio_confirm_bar, studio_row, studio_search_input, subtle_surface, subtle_surface_id,
+    centered_workspace, hairline, murmur_button_min_w, studio_button_id,
+    studio_collapsible, studio_confirm_bar, studio_row, studio_search_input, studio_segment_id,
+    subtle_surface_id,
 };
 use chrono::{Local, TimeZone};
 use rust_glass::context::{Cursor, Sense};
@@ -40,14 +41,14 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui, snap: &UiSnapshot) {
         )
     };
 
-    if !save_history {
-        subtle_surface(ui, vec2(14.0, 9.0), |ui| {
+    studio_collapsible(ui, "hist-nosave-col", !save_history, |ui| {
+        subtle_surface_id(ui, "hist-nosave-card", vec2(14.0, 9.0), |ui| {
             studio_row(ui, 28.0, |ui| {
                 ui.caption(
                     "History saving is turned off in Settings — new dictations are not stored locally.",
                 );
                 ui.spacer();
-                if murmur_button(ui, "Enable", MurmurBtn::Quiet).clicked() {
+                if studio_button_id(ui, "hist-en-save", "Enable", MurmurBtn::Quiet, 68.0).clicked() {
                     app.core.settings.lock().save_history = true;
                     app.core.save_settings();
                     ui.ctx.toast(Some(Icon::Check), "History saving enabled");
@@ -55,76 +56,137 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui, snap: &UiSnapshot) {
                 }
             });
         });
-    }
+    });
 
-    // Soft Storage Warning & Smart Cleanup Recommendation (when Unlimited storage grows large)
+    // Soft Storage Warning & Smart Cleanup Recommendation (wrapped in collapsible so utility bar IDs never shift!)
     let total_history_bytes = app.storage_stats.recordings_bytes + app.storage_stats.db_bytes;
     let warn_threshold_bytes = storage_warning_mb as u64 * 1024 * 1024;
-    if storage_warning_mb > 0
+    let show_storage_warn = storage_warning_mb > 0
         && !app.storage_warning_dismissed
-        && total_history_bytes >= warn_threshold_bytes
-    {
+        && total_history_bytes >= warn_threshold_bytes;
+    studio_collapsible(ui, "hist-storage-warn-col", show_storage_warn, |ui| {
         let (old_count, old_bytes) = app.old_unstarred_30d;
         subtle_surface_id(ui, "hist-storage-warn", vec2(14.0, 10.0), |ui| {
             ui.spacing = 6.0;
+            let wide_warn = ui.available_width() >= 840.0;
+            let msg = if old_count > 0 {
+                format!(
+                    "History storage is {} ({} unstarred >30d · {}). Starred stay protected.",
+                    format_bytes(total_history_bytes),
+                    old_count,
+                    format_bytes(old_bytes),
+                )
+            } else {
+                format!(
+                    "History storage is {} (above {} MB alert).",
+                    format_bytes(total_history_bytes),
+                    storage_warning_mb,
+                )
+            };
+            let mut do_clean = false;
+            let mut do_rules = false;
+            let mut do_dismiss = false;
+
             studio_row(ui, 28.0, |ui| {
                 ui.spacing = 8.0;
                 let dot = ui.allocate_fixed(vec2(8.0, 8.0));
                 ui.painter().fill(dot, Corner::Capsule, Color::hex(0xF59E0B));
-                let msg = if old_count > 0 {
-                    format!(
-                        "History storage is {} ({} unstarred >30d · {}). Starred notes stay protected.",
-                        format_bytes(total_history_bytes),
-                        old_count,
-                        format_bytes(old_bytes),
-                    )
+                let max_msg_w = if wide_warn {
+                    (ui.available_width() - 320.0).max(200.0)
                 } else {
-                    format!(
-                        "History storage is {} (above {} MB alert).",
-                        format_bytes(total_history_bytes),
-                        storage_warning_mb,
-                    )
+                    (ui.available_width() - 24.0).max(200.0)
                 };
                 ui.styled_text(
                     &msg,
-                    TextStyle::new(11.6).weight(Weight::Medium),
+                    TextStyle::new(11.6)
+                        .weight(Weight::Medium)
+                        .truncate(max_msg_w),
                     ui.surface.text_color().fade(0.92),
                 );
-                ui.spacer();
-                if old_count > 0
-                    && murmur_button(ui, "Clean >30d unstarred", MurmurBtn::Primary).clicked()
-                {
-                    match app
-                        .core
-                        .history
-                        .prune_and_vacuum(RetentionPolicy::KeepDays(30))
+                if wide_warn {
+                    ui.spacer();
+                    if old_count > 0
+                        && studio_button_id(
+                            ui,
+                            "hist-clean30",
+                            "Clean >30d unstarred",
+                            MurmurBtn::Primary,
+                            148.0,
+                        )
+                        .clicked()
                     {
-                        Ok(n) => {
-                            app.refresh_history();
-                            ui.ctx.toast(
-                                Some(Icon::Check),
-                                format!("Cleaned {n} unstarred notes older than 30d (starred protected)"),
-                            );
-                        }
-                        Err(e) => ui.ctx.toast(Some(Icon::Warning), format!("Clean up error: {e}")),
+                        do_clean = true;
+                    }
+                    if studio_button_id(ui, "hist-rules", "Rules", MurmurBtn::Quiet, 56.0).clicked()
+                    {
+                        do_rules = true;
+                    }
+                    if studio_button_id(ui, "hist-dismiss", "Dismiss", MurmurBtn::Quiet, 66.0)
+                        .clicked()
+                    {
+                        do_dismiss = true;
                     }
                 }
-                if murmur_button(ui, "Rules", MurmurBtn::Quiet).clicked() {
-                    app.page = Page::Settings;
-                    app.settings_tab = 2;
-                    ui.ctx.request_relayout();
-                }
-                if murmur_button(ui, "Dismiss", MurmurBtn::Quiet).clicked() {
-                    app.storage_warning_dismissed = true;
-                    ui.ctx.request_relayout();
-                }
             });
-        });
-    }
+            if !wide_warn {
+                studio_row(ui, 28.0, |ui| {
+                    ui.spacing = 8.0;
+                    if old_count > 0
+                        && studio_button_id(
+                            ui,
+                            "hist-clean30",
+                            "Clean >30d unstarred",
+                            MurmurBtn::Primary,
+                            148.0,
+                        )
+                        .clicked()
+                    {
+                        do_clean = true;
+                    }
+                    if studio_button_id(ui, "hist-rules", "Rules", MurmurBtn::Quiet, 56.0).clicked()
+                    {
+                        do_rules = true;
+                    }
+                    if studio_button_id(ui, "hist-dismiss", "Dismiss", MurmurBtn::Quiet, 66.0)
+                        .clicked()
+                    {
+                        do_dismiss = true;
+                    }
+                });
+            }
 
-    // 1. Live active dictation strip (appears organically ONLY while recording or transcribing!)
-    if snap.stage != CoordinatorStage::Idle {
-        subtle_surface(ui, vec2(14.0, 10.0), |ui| {
+            if do_clean {
+                match app
+                    .core
+                    .history
+                    .prune_and_vacuum(RetentionPolicy::KeepDays(30))
+                {
+                    Ok(n) => {
+                        app.refresh_history();
+                        ui.ctx.toast(
+                            Some(Icon::Check),
+                            format!("Cleaned {n} unstarred notes older than 30d (starred protected)"),
+                        );
+                    }
+                    Err(e) => ui.ctx.toast(Some(Icon::Warning), format!("Clean up error: {e}")),
+                }
+            }
+            if do_rules {
+                app.page = Page::Settings;
+                app.settings_tab = 2;
+                ui.ctx.request_relayout();
+            }
+            if do_dismiss {
+                app.storage_warning_dismissed = true;
+                ui.ctx.request_relayout();
+            }
+        });
+    });
+
+    // 1. Live active dictation strip (collapsible so starting/stopping dictation NEVER shifts search/segment IDs!)
+    let is_live = snap.stage != CoordinatorStage::Idle;
+    studio_collapsible(ui, "hist-live-strip-col", is_live, |ui| {
+        subtle_surface_id(ui, "hist-live-strip", vec2(14.0, 10.0), |ui| {
             ui.spacing = 6.0;
             studio_row(ui, 28.0, |ui| {
                 let (dot_col, state_label) = match snap.stage {
@@ -138,7 +200,7 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui, snap: &UiSnapshot) {
                     CoordinatorStage::Pasting => {
                         (Color::hex(0x34D399), "Delivering...".to_string())
                     }
-                    CoordinatorStage::Idle => unreachable!(),
+                    CoordinatorStage::Idle => (Color::hex(0x34D399), "Done".to_string()),
                 };
                 let dr = ui.allocate_fixed(vec2(8.0, 8.0));
                 ui.painter().fill(dr, Corner::Capsule, dot_col);
@@ -149,10 +211,14 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui, snap: &UiSnapshot) {
                 );
                 ui.spacer();
                 if snap.stage == CoordinatorStage::Recording {
-                    if murmur_button(ui, "Stop & Keep", MurmurBtn::Primary).clicked() {
+                    if studio_button_id(ui, "hist-stop-keep", "Stop & Keep", MurmurBtn::Primary, 96.0)
+                        .clicked()
+                    {
                         app.core.toggle_manual_recording();
                     }
-                    if murmur_button(ui, "Discard", MurmurBtn::Quiet).clicked() {
+                    if studio_button_id(ui, "hist-discard", "Discard", MurmurBtn::Quiet, 70.0)
+                        .clicked()
+                    {
                         app.core.cancel_active("Discarded");
                     }
                 }
@@ -173,7 +239,7 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui, snap: &UiSnapshot) {
                 ui.caption("Speak naturally — words stream live into your focused textbox.");
             }
         });
-    }
+    });
 
     // 2. Borderless compact utility bar (Search + All/Starred + Inline Layout Switcher + Stats + Clean up + Clear all)
     let mut layout_changed = false;
@@ -193,15 +259,21 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui, snap: &UiSnapshot) {
 
         let search_resp =
             studio_search_input(ui, &mut app.history_search, "Search transcripts...", search_w);
-        let filter_changed =
-            murmur_segment(ui, &mut app.history_filter, &["All", "Starred"], filter_seg_w);
+        let filter_changed = studio_segment_id(
+            ui,
+            "hist-filter",
+            &mut app.history_filter,
+            &["All", "Starred"],
+            filter_seg_w,
+        );
         if search_resp.changed() || filter_changed {
             app.refresh_history();
         }
 
         let mut layout_idx = layout_mode.index();
-        if murmur_segment(
+        if studio_segment_id(
             ui,
+            "hist-layout-bar",
             &mut layout_idx,
             &["Grid", "List", "Compact"],
             layout_seg_w,
@@ -305,33 +377,33 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui, snap: &UiSnapshot) {
         }
     });
 
-    // Inline confirmation bar before executing Clear All (keeps 5-second lossless Undo afterward!)
-    if app.confirm_clear_all_history {
-        if unstarred_count == 0 {
-            app.confirm_clear_all_history = false;
-        } else {
-            let noun = if unstarred_count == 1 { "note" } else { "notes" };
-            let starred_part = if app.storage_stats.starred_entries > 0 {
-                format!(" ({} starred stay protected)", app.storage_stats.starred_entries)
-            } else {
-                String::new()
-            };
-            let msg = format!(
-                "Are you sure? This removes {unstarred_count} unstarred {noun}{starred_part}. 5s Undo remains available."
-            );
-            match studio_confirm_bar(ui, "hist-clear-all", &msg, "Clear Unstarred", "Cancel") {
-                ConfirmOutcome::Confirm => {
-                    app.confirm_clear_all_history = false;
-                    execute_clear_all = true;
-                }
-                ConfirmOutcome::Cancel => {
-                    app.confirm_clear_all_history = false;
-                    ui.ctx.request_relayout();
-                }
-                ConfirmOutcome::None => {}
-            }
-        }
+    // Animated inline confirmation bar before executing Clear All (keeps 5-second lossless Undo afterward!)
+    let show_clear_confirm = app.confirm_clear_all_history && unstarred_count > 0;
+    if app.confirm_clear_all_history && unstarred_count == 0 {
+        app.confirm_clear_all_history = false;
     }
+    studio_collapsible(ui, "hist-clear-confirm-col", show_clear_confirm, |ui| {
+        let noun = if unstarred_count == 1 { "note" } else { "notes" };
+        let starred_part = if app.storage_stats.starred_entries > 0 {
+            format!(" ({} starred stay protected)", app.storage_stats.starred_entries)
+        } else {
+            String::new()
+        };
+        let msg = format!(
+            "Are you sure? This removes {unstarred_count} unstarred {noun}{starred_part}. 5s Undo remains available."
+        );
+        match studio_confirm_bar(ui, "hist-clear-all", &msg, "Clear Unstarred", "Cancel") {
+            ConfirmOutcome::Confirm => {
+                app.confirm_clear_all_history = false;
+                execute_clear_all = true;
+            }
+            ConfirmOutcome::Cancel => {
+                app.confirm_clear_all_history = false;
+                ui.ctx.request_relayout();
+            }
+            ConfirmOutcome::None => {}
+        }
+    });
 
     if execute_clear_all {
         match app.core.history.delete_all_unstarred_reversible() {
@@ -995,6 +1067,22 @@ fn draw_bento_card(
                 .keys
                 .iter()
                 .any(|(k, m)| *k == Key::Char('s') && m.command);
+            let ctrl_z = ui
+                .ctx
+                .input
+                .keys
+                .iter()
+                .any(|(k, m)| *k == Key::Char('z') && m.command && !m.shift);
+            let ctrl_y = ui.ctx.input.keys.iter().any(|(k, m)| {
+                (*k == Key::Char('y') && m.command)
+                    || (*k == Key::Char('z') && m.command && m.shift)
+            });
+            if ctrl_z && can_undo {
+                outcome.undo_clicked = true;
+            }
+            if ctrl_y && can_redo {
+                outcome.redo_clicked = true;
+            }
             if ctrl_s {
                 outcome.save_edit = true;
             }

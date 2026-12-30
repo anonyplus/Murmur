@@ -5,7 +5,7 @@
   <h1>Murmur</h1>
 
   <p>
-    <strong>Fast, local-first dictation studio for Windows — written in pure Rust.</strong>
+    <strong>Fast, local-first dictation studio for Windows — built in Rust.</strong>
   </p>
 
   <p>
@@ -67,12 +67,12 @@
 <p align="center">
   <img src="docs/images/vocab_wide_dark.png" alt="Murmur Vocabulary — Maximized Responsive Grid" width="48%" />
   &nbsp;
-  <img src="docs/images/models_wide_dark.png" alt="Murmur Models — Maximized 2-Column Workspace" width="48%" />
+  <img src="docs/images/vocab_commands_dark.png" alt="Murmur Editable Spoken Commands Studio" width="48%" />
 </p>
 <p align="center">
-  <img src="docs/images/models_custom_api_dark.png" alt="Murmur Models — Local .gguf/.tzf & OpenAI-Compatible API" width="48%" />
+  <img src="docs/images/models_wide_dark.png" alt="Murmur Models — Maximized 2-Column Workspace" width="48%" />
   &nbsp;
-  <img src="docs/images/models_dark.png" alt="Murmur 7-Family Speech Catalog" width="48%" />
+  <img src="docs/images/models_custom_api_dark.png" alt="Murmur Models — Local .gguf/.tzf & OpenAI-Compatible API" width="48%" />
 </p>
 <p align="center">
   <img src="docs/images/settings_dark.png" alt="Murmur Settings — 01 Dictation & Custom Shortcuts" width="48%" />
@@ -102,7 +102,7 @@
 | **Engine Freedom (Zero Lock-In)** | **7 offline families + BYOM `.gguf`/`.tzf` + OpenAI API** | Whisper / Parakeet | Proprietary cloud | Whisper / Parakeet | Proprietary cloud | Windows built-in |
 | **Live Cursor Streaming** | **Yes** (focus-locked + `~190 ms` stop) | Batch paste | Near-live paste | Batch paste | Yes | Yes |
 | **Medical & Engineering Vocab Packs** | **4,290+ editable terms + phonetic rescue + JSON share** | Basic | Auto-learned (cloud) | Prompts / model | Enterprise clinical | Limited |
-| **Spoken Commands & Clinical Formats** | **EN/AR punctuation, `120/80`, `scratch that`** | Basic | LLM-driven | Prompt-driven | Full clinical | Full OS commands |
+| **Spoken Commands & Clinical Formats** | **Editable command packs, `"delete last N words"`, EN/AR punctuation, `120/80`** | Basic | LLM-driven | Prompt-driven | Full clinical | Full OS commands |
 | **Floating Scratchpad (Quick Note)** | **Yes** (custom opacity, corners, RTL, Undo/Redo) | No | History buffer | Mode buffer | Dictation Box | No |
 | **Floating Indicator Styles** | **4 styles + size slider + hide from screenshots** | Minimal pill | Minimal pill | Mini window | Bar | Top bar |
 | **History Search & Views** | **Grid / List / Compact + typo-tolerant highlight + 5s Undo** | Basic list | Cloud history | Local history | EHR only | None |
@@ -114,9 +114,9 @@
 ## Key Capabilities
 
 - **Works with Any Engine — Never Locked to One Model:** Run ultra-light `~30–37 MB` pure-Rust streaming models ([`tinyasr`](https://github.com/dkaraush/tinyasr) + `TinyLID` automatic multi-language detection), heavier AVX2 GGUF engines (**NVIDIA Parakeet**, **Cohere Transcribe**, **NVIDIA Canary**, **NVIDIA Nemotron**, **Moonshine Streaming**, **OpenAI Whisper**), **Bring Your Own Model** (`.gguf` or `.tzf` straight from disk), or **any OpenAI-compatible `/v1/audio/transcriptions` endpoint** (local/LAN `whisper.cpp`, `speaches`, LocalAI, OpenAI, Groq). Every engine shares the exact same indicator, Quick Note, Vocabulary packs, spoken commands, and History.
-- **Focus-Safe Live Typing & Floating Quick Note:** Press your custom global shortcut (`Ctrl+Space` default, or record *any* key combo) to stream Unicode directly at your cursor with zero hook lag. Tabbing away pauses safely instead of typing into the wrong window, and manual edits seal without backspacing. Or trigger **Quick Note** (`Ctrl+Alt+Space`, customizable) for a clean translucent floating scratchpad with adjustable opacity/roundness/font size, RTL Arabic support, `Ctrl+Z`/`Ctrl+Y` undo, and persistent starring.
-- **4 Resizable Floating Indicator Styles + Screenshot Privacy:** Pick **Capsule**, **Mini Bar**, flush-bezel **Notch**, or **Orb**, scale its size (`75%–150%`), tune animation speed (`0.5×–2.0×`), anchor it to any of 6 screen corners/edges, drag it out of the way across a dictation session without snapping back or slipping behind windows, or hide it from screenshots & screen shares (`WDA_EXCLUDEFROMCAPTURE`).
-- **Unified Vocabulary Packs & Smart Error Correction:** Enable, search, and edit built-in **Medical & Clinical** (`3,060+` terms), **Software & Systems** (`629+`), **Science & Math**, **Finance & Legal**, **Arabic Clinical & Tech**, and **European (ES/FR/DE/IT/PT)** packs — or create your own, save modified built-ins as custom copies, restore factory defaults anytime, and import/export JSON presets. Combines top-64 decoder biasing with `<0.2 ms` deterministic exact rules and phonetic rescue (`"metaprolol"` → `"metoprolol"`, `"cube control"` → `"kubectl"`).
+- **Focus-Safe Live Typing & Floating Quick Note:** Press your custom global shortcut (`Ctrl+Shift+Space` conflict-free default, or bind *any* combo via Record or Type) to stream Unicode directly at your cursor. Locks onto the active window, browser/Electron tab, and editable textbox via Windows UI Automation — pausing cleanly if you switch tabs, click outside a textbox, hold `Ctrl`/`Alt`/`Win`, or move the cursor mid-paragraph. Or trigger **Quick Note** (`Ctrl+Alt+Space`, customizable) for a translucent floating scratchpad with RTL Arabic support, `Ctrl+Z`/`Ctrl+Y` undo, and persistent starring.
+- **4 Resizable Floating Indicator Styles + Live Status Chip:** Pick **Capsule**, **Mini Bar**, flush-bezel **Notch**, or **Orb**, preview the actual indicator live at `75%–150%` scale, place it at any of 6 home positions, keep it visible until typing completes with a configurable live status chip (`Working...`, `Typing...`), drag it across pauses within the same session, or hide it from screenshots & screen shares (`WDA_EXCLUDEFROMCAPTURE`).
+- **Unified Vocabulary Packs & Editable Spoken Commands Studio:** Enable, search, and edit built-in **Medical & Clinical**, **Software & Systems**, **Science & Math**, **Finance & Legal**, **Arabic Clinical & Tech**, and **European** packs — plus toggleable, editable **Spoken Command Packs** (including `"delete the last two words"`, `"scratch that"`, EN/AR punctuation, clinical ratios, and custom spoken macros). Combines top-64 decoder biasing with `<0.2 ms` exact rules and shielded phonetic rescue.
 - **Flexible History with Highlighted Search, Confirmation & 5-Second Undo:** Browse transcripts in **Grid**, **List**, or **Compact** views, search with **1-edit typo tolerance** and highlighted match terms (`"clothse"` → **`clothes`**), edit notes inline (`Ctrl+Z`/`Ctrl+Y`/`Ctrl+S`), protect important items with persistent stars, and bulk-clear unstarred notes with an inline confirmation prompt plus a **5-second lossless Undo popup**.
 - **Portable or Installed + Verified Updates:** Run completely self-contained from a folder or USB drive (`.\Data\`) or install normally (`%LOCALAPPDATA%\Murmur\Data\`). Switch between **Stable** and **Nightly** channels with `SHA256SUMS.txt` verification and downgrade protection, launch minimized in tray on startup, and control whether `×` hides to tray or quits (`Ctrl+Click ×` inverts anytime; `Ctrl+Q` quits).
 
@@ -179,7 +179,7 @@ winget install --manifest .\winget
 
 | Shortcut / Action | Behavior |
 | --- | --- |
-| **`Ctrl+Space`** *(fully customizable)* | Smart mode: tap to start/stop, or hold `>550 ms` for push-to-talk |
+| **`Ctrl+Shift+Space`** *(fully customizable via Record or Type)* | Smart mode: tap to start/stop, or hold `>550 ms` for push-to-talk |
 | **`Ctrl+Alt+Space`** *(fully customizable)* | Open floating Quick Note scratchpad & dictate directly into it |
 | **Hover Indicator → `■` / `×` or `Esc`** | Stop & keep (`■`) or discard (`×` / `Esc`); drag indicator to keep a custom position across pauses in the same session |
 | **Top-bar `⋯` menu · `×` · `Ctrl+Click ×` · `Ctrl+Q`** | `×` follows your preference (`Hide to Tray` or `Quit`); `Ctrl+Click ×` inverts it; `Ctrl+Q` quits cleanly |
@@ -193,6 +193,7 @@ winget install --manifest .\winget
 
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — End-to-end guide to the Front-End, Back-End, data flow, cloud builds, and Linux/macOS porting checklist.
 - **[docs/DICTATION-FEATURES-AND-ARCHITECTURE.md](docs/DICTATION-FEATURES-AND-ARCHITECTURE.md)** — Competitive analysis and spoken-command / vocabulary architecture notes.
+- **[docs/COMMUNITY-VOCAB-AND-PLUGINS.md](docs/COMMUNITY-VOCAB-AND-PLUGINS.md)** — Design brainstorm for a PR-driven Community Vocabulary Pack catalog and future plugin architecture.
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — Local build prerequisites and PR workflow.
 - **[CHANGELOG.md](CHANGELOG.md)** — Full version history.
 

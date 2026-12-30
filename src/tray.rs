@@ -58,7 +58,7 @@ impl Default for TrayMenuState {
             auto_lid_enabled: true,
             launch_at_startup: false,
             status: TrayStatus::Idle,
-            hotkey: "Ctrl+Space".into(),
+            hotkey: crate::hotkey::RECOMMENDED_DICTATION_HOTKEY.into(),
         }
     }
 }
@@ -1371,7 +1371,8 @@ pub fn force_show_main_window(hwnd: isize) {
         RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        BringWindowToTop, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, SW_RESTORE, SW_SHOW,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
     };
 
     if hwnd == 0 {
@@ -1384,6 +1385,11 @@ pub fn force_show_main_window(hwnd: isize) {
         } else {
             ShowWindow(h, SW_SHOW);
         }
+        // Briefly pulse HWND_TOPMOST -> HWND_NOTOPMOST so Windows reliably surfaces the window
+        // above Chrome/Electron even when triggered from a background global hotkey thread!
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
         let _ = BringWindowToTop(h);
         let _ = SetForegroundWindow(h);
         let _ = RedrawWindow(

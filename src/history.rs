@@ -255,28 +255,6 @@ impl HistoryStore {
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
-    #[allow(dead_code)]
-    pub fn delete(&self, id: i64) -> Result<()> {
-        let audio: Option<String> = {
-            let conn = self.conn.lock();
-            let a = conn
-                .query_row(
-                    "SELECT audio_file FROM transcriptions WHERE id = ?1",
-                    params![id],
-                    |r| r.get::<_, Option<String>>(0),
-                )
-                .ok()
-                .flatten();
-            conn.execute("DELETE FROM transcriptions WHERE id = ?1", params![id])?;
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-            a
-        };
-        if let Some(fname) = audio {
-            let _ = fs::remove_file(self.paths.recordings_dir.join(fname));
-        }
-        Ok(())
-    }
-
     /// Delete a single entry from SQLite while keeping its audio file temporarily on disk
     /// so a 5-second Undo popup can restore it 100% losslessly! Call [`finalize_deleted_audio`]
     /// once the Undo window expires.

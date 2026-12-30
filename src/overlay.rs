@@ -22,7 +22,7 @@
 //!   prevents any recording/toast surface from appearing until re-enabled.
 
 use crate::pill_capture::BackdropCrop;
-use crate::settings::{OverlayPosition, OverlayStyle};
+use crate::settings::{OverlayPosition, OverlayStatusChipMode, OverlayStyle};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -71,6 +71,8 @@ struct OverlayShared {
     scale: f32,
     anim_speed: f32,
     position: OverlayPosition,
+    status_chip_mode: OverlayStatusChipMode,
+    status_text: Option<String>,
     hide_from_screenshots: bool,
     /// Temporary session drag offset (retained across quick pause/resume cycles in the same
     /// window; resets cleanly on a new window, after 90 s idle, or when changing Home Position!).
@@ -129,6 +131,8 @@ impl FloatingOverlay {
                 scale: 1.0,
                 anim_speed: 1.0,
                 position: OverlayPosition::TopCenter,
+                status_chip_mode: OverlayStatusChipMode::Auto,
+                status_text: None,
                 hide_from_screenshots: false,
                 temp_offset_x: 0,
                 temp_offset_y: 0,
@@ -156,6 +160,7 @@ impl FloatingOverlay {
         scale: f32,
         anim_speed: f32,
         position: OverlayPosition,
+        status_chip_mode: OverlayStatusChipMode,
         hide_from_screenshots: bool,
         on_stop: Arc<dyn Fn() + Send + Sync>,
         on_discard: Arc<dyn Fn() + Send + Sync>,
@@ -167,6 +172,8 @@ impl FloatingOverlay {
             scale: scale.clamp(0.75, 1.50),
             anim_speed: anim_speed.clamp(0.5, 2.0),
             position,
+            status_chip_mode,
+            status_text: None,
             hide_from_screenshots,
             temp_offset_x: 0,
             temp_offset_y: 0,
@@ -223,6 +230,7 @@ impl FloatingOverlay {
     }
 
     /// Synchronize all appearance/behavior preferences live without restarting Murmur!
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_config(
         &self,
         enabled: bool,
@@ -230,6 +238,7 @@ impl FloatingOverlay {
         scale: f32,
         anim_speed: f32,
         position: OverlayPosition,
+        status_chip_mode: OverlayStatusChipMode,
         hide_from_screenshots: bool,
     ) {
         let mut s = self.shared.lock();
@@ -243,9 +252,11 @@ impl FloatingOverlay {
             s.temp_offset_y = 0;
             s.session_ended_at = None;
         }
+        s.status_chip_mode = status_chip_mode;
         s.hide_from_screenshots = hide_from_screenshots;
         if !enabled {
             s.mode = OverlayMode::Hidden;
+            s.status_text = None;
             s.levels = [0.0; 16];
             s.rms = 0.0;
             s.toast_until = None;
@@ -316,6 +327,7 @@ impl FloatingOverlay {
         s.session_ended_at = None;
         s.force_topmost = true;
         s.mode = OverlayMode::Recording;
+        s.status_text = None;
         s.toast_until = None;
         drop(s);
         self.notify_thread();
@@ -330,13 +342,33 @@ impl FloatingOverlay {
         s.rms = rms;
     }
 
+    /// Update the compact live status chip text without changing the active indicator mode
+    /// (e.g., `"Paused · tab changed"`, `"Cursor moved · background"`, `"Typing..."`).
+    pub fn set_status_text(&self, label: Option<&str>) {
+        let mut s = self.shared.lock();
+        if !s.enabled {
+            return;
+        }
+        let next = label.map(|t| t.to_string());
+        if s.status_text != next {
+            s.status_text = next;
+            drop(s);
+            self.notify_thread();
+        }
+    }
+
     pub fn show_transcribing(&self) {
+        self.show_transcribing_with_status("Finishing...");
+    }
+
+    pub fn show_transcribing_with_status(&self, label: &str) {
         let mut s = self.shared.lock();
         if !s.enabled {
             return;
         }
         s.force_topmost = true;
         s.mode = OverlayMode::Transcribing;
+        s.status_text = Some(label.to_string());
         s.toast_until = None;
         drop(s);
         self.notify_thread();
@@ -352,6 +384,7 @@ impl FloatingOverlay {
             message: message.to_string(),
             is_error,
         };
+        s.status_text = None;
         s.toast_until = Some(Instant::now() + Duration::from_millis(duration_ms));
         drop(s);
         self.notify_thread();
@@ -363,6 +396,7 @@ impl FloatingOverlay {
             s.session_ended_at = Some(Instant::now());
         }
         s.mode = OverlayMode::Hidden;
+        s.status_text = None;
         s.levels = [0.0; 16];
         s.rms = 0.0;
         s.toast_until = None;
@@ -1029,8 +1063,10 @@ pub fn render_morphing_pill_bgra(p: &PillRenderParams<'_>, out_bgra: &mut [u8]) 
     }
     out_bgra.fill(0);
 
-    // Precompute 1D wave curves ONCE per horizontal column (eliminates ~98% of trig calls!)
-    let mut col_waves = [ColWave::default(); 360];
+    // Precompute 1D wave curves ONCE per horizontal column (eliminates ~98% of trig calls!).
+    // Sized to 640 px so 150% desktop scale (`w=372`) and wide Appearance previews (`w<=640`)
+    // always draw the full pearlescent/rainbow acoustic waveform.
+    let mut col_waves = [ColWave::default(); 640];
     if p.is_recording && pill_morph > 0.01 && w <= col_waves.len() {
         for (px, cw) in col_waves.iter_mut().enumerate().take(bbox_x1).skip(bbox_x0) {
             let rel_x = px as f32 + 0.5 - cx;
@@ -1588,8 +1624,8 @@ mod win32_overlay {
     use windows_sys::Win32::Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
         BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-        DIB_RGB_COLORS, DEFAULT_CHARSET, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE,
-        DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_SWISS, FW_MEDIUM, GetDC,
+        DIB_RGB_COLORS, DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX,
+        DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_SWISS, FW_MEDIUM, GetDC,
         OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1719,6 +1755,7 @@ mod win32_overlay {
         dib: Option<PersistentDib>,
         text_scratch: Option<PersistentDib>,
         font_toast: *mut core::ffi::c_void,
+        font_chip: *mut core::ffi::c_void,
         cursor_arrow: *mut core::ffi::c_void,
         cursor_hand: *mut core::ffi::c_void,
         cursor_move: *mut core::ffi::c_void,
@@ -1818,6 +1855,22 @@ mod win32_overlay {
                 FF_SWISS as u32,
                 face.as_ptr(),
             );
+            let font_chip = CreateFontW(
+                -12,
+                0,
+                0,
+                0,
+                FW_MEDIUM as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                OUT_DEFAULT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32,
+                ANTIALIASED_QUALITY as u32,
+                FF_SWISS as u32,
+                face.as_ptr(),
+            );
 
             let now = Instant::now();
             let state = Box::new(WinState {
@@ -1837,6 +1890,7 @@ mod win32_overlay {
                 dib: PersistentDib::new(CANVAS_W, CANVAS_H),
                 text_scratch: None,
                 font_toast,
+                font_chip,
                 cursor_arrow,
                 cursor_hand,
                 cursor_move,
@@ -2134,6 +2188,8 @@ mod win32_overlay {
             scale_f,
             anim_speed,
             pos,
+            chip_mode,
+            status_text,
             hide_from_ss,
             offset_x,
             offset_y,
@@ -2156,6 +2212,8 @@ mod win32_overlay {
                 s.scale.clamp(0.75, 1.50),
                 s.anim_speed.clamp(0.5, 2.0),
                 s.position,
+                s.status_chip_mode,
+                s.status_text.clone(),
                 s.hide_from_screenshots,
                 s.temp_offset_x,
                 s.temp_offset_y,
@@ -2541,7 +2599,25 @@ mod win32_overlay {
             .map(|c| c.mean_luma < 0.48)
             .unwrap_or(true);
 
-        if is_toast && st.text_scratch.as_ref().map(|d| (d.w, d.h)) != Some((w, h)) {
+        // Resolve optional compact status chip underneath (or above if bottom-anchored) the pill
+        let active_chip_label: Option<String> = if is_toast || chip_mode == OverlayStatusChipMode::Off
+        {
+            None
+        } else if let Some(ref custom) = status_text {
+            Some(custom.clone())
+        } else if chip_mode == OverlayStatusChipMode::Always && is_rec {
+            Some("Listening".to_string())
+        } else if is_tr {
+            Some("Working...".to_string())
+        } else {
+            None
+        };
+        let hide_chip_for_hover_tip = (st.hover_stop || st.hover_discard) && st.hover_alpha > 0.25;
+        let show_chip_now = active_chip_label.is_some() && !hide_chip_for_hover_tip && !st.closing;
+
+        if (is_toast || show_chip_now)
+            && st.text_scratch.as_ref().map(|d| (d.w, d.h)) != Some((w, h))
+        {
             st.text_scratch = unsafe { PersistentDib::new(w, h) };
         }
 
@@ -2585,6 +2661,35 @@ mod win32_overlay {
                         h,
                         st.center_y,
                         is_dark_bg,
+                        op_clamped,
+                        slice,
+                    );
+                }
+            } else if show_chip_now
+                && let Some(ref chip_msg) = active_chip_label
+                && let Some(ref mut scratch) = st.text_scratch
+            {
+                let eff_cy = effective_center_y(
+                    style,
+                    st.center_y,
+                    st.body_h,
+                    if is_notch { st.notch_weld } else { 0.0 },
+                    from_top,
+                    h as f32,
+                );
+                let chip_cy = if from_top {
+                    (eff_cy + st.body_h * 0.5 + 15.0).min(h as f32 - 12.0)
+                } else {
+                    (eff_cy - st.body_h * 0.5 - 15.0).max(12.0)
+                };
+                unsafe {
+                    composite_status_chip_bgra(
+                        scratch,
+                        st.font_chip,
+                        chip_msg,
+                        w,
+                        h,
+                        chip_cy,
                         op_clamped,
                         slice,
                     );
@@ -2708,6 +2813,123 @@ mod win32_overlay {
                     dst_bgra[idx_or(i, 1)] = ((tg * a + dg * inv).clamp(0.0, 1.0) * 255.0) as u8;
                     dst_bgra[idx_or(i, 2)] = ((tr * a + dr * inv).clamp(0.0, 1.0) * 255.0) as u8;
                     dst_bgra[idx_or(i, 3)] = ((a + da * inv).clamp(0.0, 1.0) * 255.0) as u8;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn composite_status_chip_bgra(
+        scratch: &mut PersistentDib,
+        font_chip: *mut core::ffi::c_void,
+        label: &str,
+        w: i32,
+        h: i32,
+        chip_cy: f32,
+        opacity: f32,
+        dst_bgra: &mut [u8],
+    ) {
+        if opacity <= 0.02 || label.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            scratch.slice_mut().fill(0);
+            SetBkMode(scratch.mem_dc, TRANSPARENT as i32);
+            let old_f = SelectObject(scratch.mem_dc, font_chip);
+            let wide: Vec<u16> = label.encode_utf16().collect();
+
+            let mut calc = RECT {
+                left: 0,
+                top: 0,
+                right: (w - 28).max(40),
+                bottom: 24,
+            };
+            DrawTextW(
+                scratch.mem_dc,
+                wide.as_ptr(),
+                wide.len() as i32,
+                &mut calc,
+                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let text_w = (calc.right - calc.left).clamp(24, (w - 30).max(24));
+            let chip_hw = ((text_w as f32) * 0.5 + 11.0).min((w as f32) * 0.5 - 4.0);
+            let chip_hh = 9.5f32;
+            let cx = w as f32 * 0.5;
+
+            // Paint dark monochrome frosted glass capsule behind the label
+            let y0 = ((chip_cy - chip_hh - 2.0).floor() as isize).max(0) as usize;
+            let y1 = ((chip_cy + chip_hh + 2.0).ceil() as isize).min(h as isize) as usize;
+            let x0 = ((cx - chip_hw - 2.0).floor() as isize).max(0) as usize;
+            let x1 = ((cx + chip_hw + 2.0).ceil() as isize).min(w as isize) as usize;
+            let uw = w as usize;
+
+            for py in y0..y1 {
+                let ry = py as f32 + 0.5 - chip_cy;
+                for px in x0..x1 {
+                    let rx = px as f32 + 0.5 - cx;
+                    let (d, _, _) = sd_capsule(rx, ry, chip_hw, chip_hh, chip_hh);
+                    let cov = smoothstep(0.85, -0.85, d) * opacity;
+                    if cov <= 0.004 {
+                        continue;
+                    }
+                    let rim = (1.0 - ((-d).max(0.0) / 1.4).clamp(0.0, 1.0)) * 0.24;
+                    let br = 0.06 + rim * 0.72;
+                    let bg = 0.07 + rim * 0.74;
+                    let bb = 0.09 + rim * 0.78;
+                    let fg_a = cov * 0.86;
+                    let inv = 1.0 - fg_a;
+                    let idx = (py * uw + px) * 4;
+                    let db = dst_bgra[idx] as f32 / 255.0;
+                    let dg = dst_bgra[idx + 1] as f32 / 255.0;
+                    let dr = dst_bgra[idx + 2] as f32 / 255.0;
+                    let da = dst_bgra[idx + 3] as f32 / 255.0;
+                    dst_bgra[idx] = ((bb * fg_a + db * inv).clamp(0.0, 1.0) * 255.0) as u8;
+                    dst_bgra[idx + 1] = ((bg * fg_a + dg * inv).clamp(0.0, 1.0) * 255.0) as u8;
+                    dst_bgra[idx + 2] = ((br * fg_a + dr * inv).clamp(0.0, 1.0) * 255.0) as u8;
+                    dst_bgra[idx + 3] = ((fg_a + da * inv).clamp(0.0, 1.0) * 255.0) as u8;
+                }
+            }
+
+            // Composite crisp antialiased white text on top of the frosted chip
+            SetTextColor(scratch.mem_dc, rgb_colorref(255, 255, 255));
+            let mut tr = RECT {
+                left: ((cx - chip_hw + 7.0).round() as i32).max(2),
+                top: ((chip_cy - chip_hh).round() as i32).max(0),
+                right: ((cx + chip_hw - 7.0).round() as i32).min(w - 2),
+                bottom: ((chip_cy + chip_hh + 1.0).round() as i32).min(h),
+            };
+            DrawTextW(
+                scratch.mem_dc,
+                wide.as_ptr(),
+                wide.len() as i32,
+                &mut tr,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            SelectObject(scratch.mem_dc, old_f);
+
+            let ty0 = tr.top.clamp(0, h) as usize;
+            let ty1 = tr.bottom.clamp(0, h) as usize;
+            let tx0 = tr.left.clamp(0, w) as usize;
+            let tx1 = tr.right.clamp(0, w) as usize;
+            let mask_buf = scratch.slice_mut();
+
+            for py in ty0..ty1 {
+                for px in tx0..tx1 {
+                    let i = (py * uw + px) * 4;
+                    let cov = mask_buf[i + 1] as f32 / 255.0;
+                    if cov <= 0.004 {
+                        continue;
+                    }
+                    let a = (cov * opacity * 0.94).clamp(0.0, 1.0);
+                    let inv = 1.0 - a;
+                    let db = dst_bgra[i] as f32 / 255.0;
+                    let dg = dst_bgra[i + 1] as f32 / 255.0;
+                    let dr = dst_bgra[i + 2] as f32 / 255.0;
+                    let da = dst_bgra[i + 3] as f32 / 255.0;
+                    dst_bgra[i] = ((0.99 * a + db * inv).clamp(0.0, 1.0) * 255.0) as u8;
+                    dst_bgra[i + 1] = ((0.97 * a + dg * inv).clamp(0.0, 1.0) * 255.0) as u8;
+                    dst_bgra[i + 2] = ((0.96 * a + dr * inv).clamp(0.0, 1.0) * 255.0) as u8;
+                    dst_bgra[i + 3] = ((a + da * inv).clamp(0.0, 1.0) * 255.0) as u8;
                 }
             }
         }
@@ -3089,5 +3311,60 @@ mod tests {
             t0,
             true,
         ));
+    }
+
+    #[test]
+    fn render_at_max_scale_150_and_wide_preview_draws_waveform() {
+        let bins = [0.85f32; 16];
+        for (w, h, scale) in [(372usize, 186usize, 1.50f32), (529usize, 186usize, 1.25f32)] {
+            let (bw, bh, cy) =
+                scaled_style_metrics(OverlayStyle::Pill, false, true, h as f32, scale);
+            let mut bgra_rec = vec![0u8; w * h * 4];
+            let mut bgra_idle = vec![0u8; w * h * 4];
+            let p_rec = PillRenderParams {
+                win_x: 0,
+                win_y: 0,
+                w,
+                h,
+                t: 1.4,
+                style: OverlayStyle::Pill,
+                body_w: bw,
+                body_h: bh,
+                center_y: cy,
+                neck_k: 0.0,
+                from_top: true,
+                opacity: 1.0,
+                hover_alpha: 0.0,
+                hover_stop_hot: false,
+                hover_discard_hot: false,
+                levels: &bins,
+                rms: 0.04,
+                is_recording: true,
+                is_transcribing: false,
+                is_error_toast: false,
+                backdrop: None,
+            };
+            let p_idle = PillRenderParams {
+                is_recording: false,
+                ..p_rec
+            };
+            render_morphing_pill_bgra(&p_rec, &mut bgra_rec);
+            render_morphing_pill_bgra(&p_idle, &mut bgra_idle);
+
+            let diff_px = bgra_rec
+                .chunks_exact(4)
+                .zip(bgra_idle.chunks_exact(4))
+                .filter(|(a, b)| {
+                    a[3] > 20
+                        && (a[0].abs_diff(b[0]) > 25
+                            || a[1].abs_diff(b[1]) > 25
+                            || a[2].abs_diff(b[2]) > 25)
+                })
+                .count();
+            assert!(
+                diff_px > 120,
+                "Waveform disappeared at w={w}, scale={scale} (only {diff_px} differing pixels)"
+            );
+        }
     }
 }
