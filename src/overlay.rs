@@ -594,7 +594,7 @@ fn eval_pill_sdf(
 
 /// Normalize `neck_k` into `[0.0, 1.0]` bezel-weld strength for `OverlayStyle::Notch`.
 #[inline]
-fn notch_weld_factor(style: OverlayStyle, neck_k: f32) -> f32 {
+pub(crate) fn notch_weld_factor(style: OverlayStyle, neck_k: f32) -> f32 {
     if style == OverlayStyle::Notch && neck_k > 0.05 {
         (neck_k / NOTCH_WELD_FULL_K).clamp(0.0, 1.0)
     } else {
@@ -620,7 +620,7 @@ fn notch_radii(half_w: f32, body_h: f32, notch_weld: f32) -> (f32, f32) {
 /// Effective vertical center for wave ribbons, hover controls, and hit-testing.
 /// When a `Notch` is welded to the screen edge, centers cleanly at `body_h * 0.5` from the bezel.
 #[inline]
-fn effective_center_y(
+pub(crate) fn effective_center_y(
     style: OverlayStyle,
     center_y: f32,
     body_h: f32,
@@ -1769,6 +1769,8 @@ mod win32_overlay {
         shared: Arc<Mutex<OverlayShared>>,
         screenshot_frozen: Arc<AtomicBool>,
         capturer: PillCapturer,
+        #[cfg(feature = "gpu-indicator")]
+        gpu: crate::overlay_dcomp::Indicator,
         exclude_from_capture: bool,
         wave_time: f32,
         last_frame: Instant,
@@ -1844,8 +1846,14 @@ mod win32_overlay {
             };
             RegisterClassExW(&wc);
 
+            let style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            // Windows only accepts WS_EX_NOREDIRECTIONBITMAP at creation time.
+            // Keep the layered renderer available by toggling WS_EX_LAYERED.
+            #[cfg(feature = "gpu-indicator")]
+            let style =
+                style | windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_NOREDIRECTIONBITMAP;
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                style,
                 class_name.as_ptr(),
                 class_name.as_ptr(),
                 WS_POPUP,
@@ -1904,6 +1912,8 @@ mod win32_overlay {
                 shared,
                 screenshot_frozen,
                 capturer: PillCapturer::new(),
+                #[cfg(feature = "gpu-indicator")]
+                gpu: Default::default(),
                 exclude_from_capture: excluded,
                 wave_time: 0.0,
                 last_frame: now,
@@ -1966,7 +1976,11 @@ mod win32_overlay {
                     // Synchronize directly to Windows DWM VSync (`DwmFlush`) so we capture each
                     // scrolled desktop frame the exact millisecond DWM commits it — eliminating
                     // unsynchronized timer beat lag while keeping 0% CPU when hidden!
-                    if DwmFlush() != 0 {
+                    #[cfg(feature = "gpu-indicator")]
+                    let paced = (*state_raw).gpu.wait();
+                    #[cfg(not(feature = "gpu-indicator"))]
+                    let paced = false;
+                    if !paced && DwmFlush() != 0 {
                         MsgWaitForMultipleObjects(0, ptr::null(), 0, 8, QS_ALLINPUT);
                     }
                     while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
@@ -1998,6 +2012,46 @@ mod win32_overlay {
         let st = unsafe { &mut *ptr };
 
         match msg {
+            windows_sys::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE
+            | windows_sys::Win32::UI::WindowsAndMessaging::WM_DPICHANGED => {
+                st.locked_monitor = None;
+                st.capturer.release();
+                st.backdrop = None;
+                #[cfg(feature = "gpu-indicator")]
+                st.gpu.release(hwnd, st.exclude_from_capture);
+                0
+            }
+            #[cfg(feature = "gpu-indicator")]
+            windows_sys::Win32::UI::WindowsAndMessaging::WM_NCHITTEST if st.gpu.active() => {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{HTCLIENT, HTTRANSPARENT};
+                let x = (lparam as i16 as i32 - st.cur_x) as f32;
+                let y = ((lparam >> 16) as i16 as i32 - st.cur_y) as f32;
+                let cy = effective_center_y(
+                    st.cur_style,
+                    st.center_y,
+                    st.body_h,
+                    st.notch_weld,
+                    st.cur_from_top,
+                    st.cur_h as f32,
+                );
+                let (dist, _, _) = eval_indicator_sdf(
+                    x,
+                    y,
+                    st.cur_w as f32 * 0.5,
+                    cy,
+                    st.body_w * 0.5,
+                    st.body_h,
+                    st.cur_style,
+                    st.notch_weld * NOTCH_WELD_FULL_K,
+                    st.cur_from_top,
+                    st.cur_h as f32,
+                );
+                if dist <= 1.0 {
+                    HTCLIENT as isize
+                } else {
+                    HTTRANSPARENT as isize
+                }
+            }
             WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
             WM_WINDOWPOSCHANGING => {
                 // Keep our floating indicator strictly HWND_TOPMOST whenever visible so focus
@@ -2263,6 +2317,8 @@ mod win32_overlay {
             st.closing = false;
             st.backdrop = None;
             st.capturer.release();
+            #[cfg(feature = "gpu-indicator")]
+            st.gpu.release(hwnd, st.exclude_from_capture);
             return;
         }
 
@@ -2271,6 +2327,8 @@ mod win32_overlay {
                 st.timer_active = false;
                 st.backdrop = None;
                 st.capturer.release();
+                #[cfg(feature = "gpu-indicator")]
+                st.gpu.release(hwnd, st.exclude_from_capture);
                 st.closing = false;
                 return;
             }
@@ -2299,7 +2357,7 @@ mod win32_overlay {
 
         // Lock the active monitor once when opening from hidden (unless resuming a dragged
         // session on the same monitor) so switching windows / Alt+Tab never yanks or hides it!
-        if !st.visible && (st.locked_monitor.is_none() || (offset_x == 0 && offset_y == 0)) {
+        if st.locked_monitor.is_none() || (!st.visible && offset_x == 0 && offset_y == 0) {
             st.locked_monitor = Some(active_monitor_bounds());
         }
         let (mon_l, mon_t, mon_w, mon_h) = st
@@ -2397,9 +2455,6 @@ mod win32_overlay {
             st.hover_discard = false;
             st.cur_style = style;
             st.cur_from_top = from_top;
-            if let Some(crop) = st.capturer.poll_strip(x, y, w, h, OVERSCAN_PX, true) {
-                st.backdrop = Some(crop);
-            }
         } else {
             if from_top != st.cur_from_top {
                 st.center_y = h as f32 - st.center_y;
@@ -2407,11 +2462,6 @@ mod win32_overlay {
             }
             if is_notch && st.cur_style != OverlayStyle::Notch {
                 st.notch_weld = 0.0;
-            }
-            if st.exclude_from_capture
-                && let Some(crop) = st.capturer.poll_strip(x, y, w, h, OVERSCAN_PX, dims_changed)
-            {
-                st.backdrop = Some(crop);
             }
         }
 
@@ -2421,10 +2471,6 @@ mod win32_overlay {
         st.cur_y = y;
         st.cur_style = if is_toast { OverlayStyle::Pill } else { style };
         st.cur_from_top = from_top;
-
-        if st.dib.as_ref().map(|d| (d.w, d.h)) != Some((w, h)) {
-            st.dib = unsafe { PersistentDib::new(w, h) };
-        }
 
         if is_notch {
             let target_weld = if clamped_oy <= NOTCH_WELD_EDGE_PX {
@@ -2610,6 +2656,8 @@ mod win32_overlay {
             st.notch_weld = 1.0;
             st.backdrop = None;
             st.capturer.release();
+            #[cfg(feature = "gpu-indicator")]
+            st.gpu.release(hwnd, st.exclude_from_capture);
             return;
         }
 
@@ -2620,12 +2668,6 @@ mod win32_overlay {
             OverlayMode::Toast { is_error, .. } => (false, false, *is_error),
             OverlayMode::Hidden => (false, false, false),
         };
-        let is_dark_bg = st
-            .backdrop
-            .as_ref()
-            .map(|c| c.mean_luma < 0.48)
-            .unwrap_or(true);
-
         // Resolve optional compact status chip underneath (or above if bottom-anchored) the pill
         let active_chip_label: Option<String> = if is_toast || chip_mode == OverlayStatusChipMode::Off
         {
@@ -2649,30 +2691,101 @@ mod win32_overlay {
         }
 
         let op_clamped = st.opacity.clamp(0.0, 1.0);
+        let params = PillRenderParams {
+            win_x: x,
+            win_y: y,
+            w: w as usize,
+            h: h as usize,
+            t,
+            style: if is_toast { OverlayStyle::Pill } else { style },
+            body_w: st.body_w,
+            body_h: st.body_h,
+            center_y: st.center_y,
+            neck_k,
+            from_top,
+            opacity: op_clamped,
+            hover_alpha: st.hover_alpha.clamp(0.0, 1.0),
+            hover_stop_hot: st.hover_stop,
+            hover_discard_hot: st.hover_discard,
+            levels: &levels,
+            rms,
+            is_recording: is_rec,
+            is_transcribing: is_tr,
+            is_error_toast: is_err,
+            backdrop: None,
+        };
+
+        #[cfg(feature = "gpu-indicator")]
+        let gpu_frame = {
+            // Text and interactive hover controls still use the layered renderer.
+            // There can only be one duplication session per output in this process.
+            if !is_toast
+                && !show_chip_now
+                && !st.hovered
+                && st.hover_alpha < 0.01
+                && st.exclude_from_capture
+                && st.gpu.available()
+            {
+                st.capturer.release();
+                st.backdrop = None;
+                st.gpu.render(hwnd, &params)
+            } else {
+                st.gpu.release(hwnd, st.exclude_from_capture);
+                false
+            }
+        };
+        #[cfg(not(feature = "gpu-indicator"))]
+        let gpu_frame = false;
+
+        if !gpu_frame
+            && (!st.visible || st.exclude_from_capture)
+            && let Some(crop) =
+                st.capturer
+                    .poll_strip(x, y, w, h, OVERSCAN_PX, !st.visible || dims_changed)
+        {
+            st.backdrop = Some(crop);
+        }
+
+        unsafe {
+            let periodic_topmost =
+                now.saturating_duration_since(st.last_topmost_assert) >= Duration::from_millis(350);
+            if !st.visible || dims_changed || force_topmost || periodic_topmost {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                if !st.visible {
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+                st.visible = true;
+                st.last_topmost_assert = now;
+            }
+        }
+        st.timer_active = true;
+        if gpu_frame {
+            return;
+        }
+
+        if st.dib.as_ref().map(|d| (d.w, d.h)) != Some((w, h)) {
+            st.dib = unsafe { PersistentDib::new(w, h) };
+        }
+
+        let is_dark_bg = st
+            .backdrop
+            .as_ref()
+            .map(|c| c.mean_luma < 0.48)
+            .unwrap_or(true);
+
         if let Some(ref mut dib) = st.dib {
             let slice = unsafe { dib.slice_mut() };
             let params = PillRenderParams {
-                win_x: x,
-                win_y: y,
-                w: w as usize,
-                h: h as usize,
-                t,
-                style: if is_toast { OverlayStyle::Pill } else { style },
-                body_w: st.body_w,
-                body_h: st.body_h,
-                center_y: st.center_y,
-                neck_k,
-                from_top,
-                opacity: op_clamped,
-                hover_alpha: st.hover_alpha.clamp(0.0, 1.0),
-                hover_stop_hot: st.hover_stop,
-                hover_discard_hot: st.hover_discard,
-                levels: &levels,
-                rms,
-                is_recording: is_rec,
-                is_transcribing: is_tr,
-                is_error_toast: is_err,
                 backdrop: st.backdrop.as_ref(),
+                ..params
             };
             render_morphing_pill_bgra(&params, slice);
 
@@ -2730,25 +2843,6 @@ mod win32_overlay {
 
             unsafe {
                 let screen_dc = GetDC(ptr::null_mut());
-                let periodic_topmost =
-                    now.saturating_duration_since(st.last_topmost_assert) >= Duration::from_millis(350);
-                if !st.visible || dims_changed || force_topmost || periodic_topmost {
-                    SetWindowPos(
-                        hwnd,
-                        HWND_TOPMOST,
-                        x,
-                        y,
-                        w,
-                        h,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                    if !st.visible {
-                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    }
-                    st.visible = true;
-                    st.last_topmost_assert = now;
-                }
-
                 let dst_pt = POINT { x, y };
                 let size = SIZE { cx: w, cy: h };
                 let src_pt = POINT { x: 0, y: 0 };
@@ -2772,8 +2866,6 @@ mod win32_overlay {
                 ReleaseDC(ptr::null_mut(), screen_dc);
             }
         }
-
-        st.timer_active = true;
     }
 
     #[allow(clippy::too_many_arguments)]

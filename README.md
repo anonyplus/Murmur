@@ -114,7 +114,7 @@
 ## Key Capabilities
 
 - **Works with Any Engine — Never Locked to One Model:** Run ultra-light `~30–37 MB` pure-Rust streaming models ([`tinyasr`](https://github.com/dkaraush/tinyasr) + `TinyLID` automatic multi-language detection), heavier AVX2 GGUF engines (**NVIDIA Parakeet**, **Cohere Transcribe**, **NVIDIA Canary**, **NVIDIA Nemotron**, **Moonshine Streaming**, **OpenAI Whisper**), **Bring Your Own Model** (`.gguf` or `.tzf` straight from disk), or **any OpenAI-compatible `/v1/audio/transcriptions` endpoint** (local/LAN `whisper.cpp`, `speaches`, LocalAI, OpenAI, Groq). Every engine shares the exact same indicator, Quick Note, Vocabulary packs, spoken commands, and History.
-- **Focus-Safe Live Typing & Floating Quick Note:** Press your custom global shortcut (`Ctrl+Shift+Space` conflict-free default, or bind *any* combo via Record or Type) to stream Unicode directly at your cursor. Locks onto the active window, browser/Electron tab, and editable textbox via Windows UI Automation — pausing cleanly if you switch tabs, click outside a textbox, hold `Ctrl`/`Alt`/`Win`, or move the cursor mid-paragraph. Or trigger **Quick Note** (`Ctrl+Alt+Space`, customizable) for a translucent floating scratchpad with RTL Arabic support, `Ctrl+Z`/`Ctrl+Y` undo, and persistent starring.
+- **Focus-Safe Live Typing & Floating Quick Note:** Press your custom global shortcut (`Ctrl+Shift+Space` by default, or click the shortcut to record your own) to stream Unicode directly at your cursor. Locks onto the active window, browser/Electron tab, and editable textbox via Windows UI Automation — pausing cleanly if you switch tabs, click outside a textbox, hold `Ctrl`/`Alt`/`Win`, or move the cursor mid-paragraph. Or trigger **Quick Note** (`Ctrl+Alt+Space`, customizable) for a translucent floating scratchpad with RTL Arabic support, `Ctrl+Z`/`Ctrl+Y` undo, and persistent starring.
 - **4 Resizable Floating Indicator Styles + Live Status Chip:** Pick **Capsule**, **Mini Bar**, flush-bezel **Notch**, or **Orb**, preview the actual indicator live at `75%–150%` scale, place it at any of 6 home positions, keep it visible until typing completes with a configurable live status chip (`Working...`, `Typing...`), drag it across pauses within the same session, or hide it from screenshots & screen shares (`WDA_EXCLUDEFROMCAPTURE`).
 - **Unified Vocabulary Packs & Editable Spoken Commands Studio:** Enable, search, and edit built-in **Medical & Clinical**, **Software & Systems**, **Science & Math**, **Finance & Legal**, **Arabic Clinical & Tech**, and **European** packs — plus toggleable, editable **Spoken Command Packs** (including `"delete the last two words"`, `"scratch that"`, EN/AR punctuation, clinical ratios, and custom spoken macros). Combines top-64 decoder biasing with `<0.2 ms` exact rules and shielded phonetic rescue.
 - **Flexible History with Highlighted Search, Confirmation & 5-Second Undo:** Browse transcripts in **Grid**, **List**, or **Compact** views, search with **1-edit typo tolerance** and highlighted match terms (`"clothse"` → **`clothes`**), edit notes inline (`Ctrl+Z`/`Ctrl+Y`/`Ctrl+S`), protect important items with persistent stars, and bulk-clear unstarred notes with an inline confirmation prompt plus a **5-second lossless Undo popup**.
@@ -189,13 +189,17 @@ To bring your own `.gguf` or `.tzf`, choose **Full catalog → Custom Local Mode
 
 ## Controls & CLI Flags
 
+In **Settings → Dictation**, click anywhere on a shortcut and press your preferred combination. Press Esc to cancel. **Type keys** lets you enter key names manually. Quick Note scrolls with the mouse wheel, touchpad or keyboard and keeps its edges available for resizing.
+
 | Shortcut / Action | Behavior |
 | --- | --- |
-| **`Ctrl+Shift+Space`** *(fully customizable via Record or Type)* | Smart mode: tap to start/stop, or hold `>550 ms` for push-to-talk |
+| **`Ctrl+Shift+Space`** *(click to record or choose Type keys)* | Smart mode: tap to start/stop, or hold `>550 ms` for push-to-talk |
 | **`Ctrl+Alt+Space`** *(fully customizable)* | Open floating Quick Note scratchpad & dictate directly into it |
 | **Hover Indicator → `■` / `×` or `Esc`** | Stop & keep (`■`) or discard (`×` / `Esc`); drag indicator to keep a custom position across pauses in the same session |
 | **Top-bar `⋯` menu · `×` · `Ctrl+Click ×` · `Ctrl+Q`** | `×` follows your preference (`Hide to Tray` or `Quit`); `Ctrl+Click ×` inverts it; `Ctrl+Q` quits cleanly |
 | **Right-click Tray Icon** | Theme-matched menu (Open, Start/Stop, Auto Language Detection, Launch on Startup, Quit) |
+
+The [experimental GPU indicator](docs/gpu-indicator.md) is available in source builds with `--features gpu-indicator`.
 
 **CLI flags:** `--tray` / `--minimized` · `--portable` · `--verify-engines [report.txt]` · `--capture-demo [dir]` · `--version` · `--help`
 

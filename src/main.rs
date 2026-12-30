@@ -19,6 +19,8 @@ mod history;
 mod hotkey;
 mod live_typer;
 mod overlay;
+#[cfg(all(windows, feature = "gpu-indicator"))]
+mod overlay_dcomp;
 mod paste;
 mod pill_capture;
 mod portable;

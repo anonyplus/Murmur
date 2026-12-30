@@ -54,10 +54,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run unit tests
-        run: cargo test --verbose
+        run: cargo test --locked
+
+      - name: Test the optional DirectComposition renderer
+        run: cargo test --locked --features gpu-indicator overlay_dcomp
 
       - name: Run Clippy lints
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   cloud-portable-build:
     name: Windows x64 (Cloud Portable Build)

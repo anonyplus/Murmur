@@ -5,7 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+
+- An opt-in DirectComposition renderer for the floating indicator on Windows. Enable it with the Cargo feature `gpu-indicator`.
+
+### Changed
+
+- Studio Glass 0.3.2 makes the entire shortcut control start recording. Select **Type keys** to enter names manually.
+- Updated the Windows, audio engine, database, tray, synchronization and hashing dependencies.
+
 ### Fixed
+
+- Removed Quick Note’s permanent scrollbar and overlapping window borders. Precision wheel scrolling respects the Windows line or page setting.
 
 - Restored animated sections and language badges in the full model catalog.
 - Auto now checks the language before live transcription starts with a built-in GGUF model. An uncertain switch can take up to two seconds of audio to confirm. If confidence stays low, Murmur keeps the selected fallback language. Fixed mode starts immediately.
