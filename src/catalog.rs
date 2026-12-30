@@ -124,26 +124,173 @@ const COHERE_LANGS: &[(&str, &str)] = &[
     ("vi", "Vietnamese"),
 ];
 
-const WHISPER_LANGS: &[(&str, &str)] = &[
-    ("auto", "Auto-detect (99 langs)"),
-    ("en", "English"),
+/// Complete Whisper ISO-639 language list (Cantonese requires the v3 tokenizer).
+pub const WHISPER_LANGS: &[(&str, &str)] = &[
+    ("auto", "Auto-detect"),
+    ("af", "Afrikaans"),
+    ("sq", "Albanian"),
+    ("am", "Amharic"),
     ("ar", "Arabic"),
-    ("es", "Spanish"),
-    ("fr", "French"),
-    ("de", "German"),
-    ("it", "Italian"),
-    ("pt", "Portuguese"),
-    ("ru", "Russian"),
+    ("hy", "Armenian"),
+    ("as", "Assamese"),
+    ("az", "Azerbaijani"),
+    ("ba", "Bashkir"),
+    ("eu", "Basque"),
+    ("be", "Belarusian"),
+    ("bn", "Bengali"),
+    ("bs", "Bosnian"),
+    ("br", "Breton"),
+    ("bg", "Bulgarian"),
+    ("my", "Burmese"),
+    ("yue", "Cantonese"),
+    ("ca", "Catalan"),
     ("zh", "Chinese"),
-    ("ja", "Japanese"),
-    ("ko", "Korean"),
-    ("hi", "Hindi"),
-    ("tr", "Turkish"),
-    ("ur", "Urdu"),
-    ("fa", "Persian"),
+    ("hr", "Croatian"),
+    ("cs", "Czech"),
+    ("da", "Danish"),
     ("nl", "Dutch"),
+    ("en", "English"),
+    ("et", "Estonian"),
+    ("fo", "Faroese"),
+    ("fi", "Finnish"),
+    ("fr", "French"),
+    ("gl", "Galician"),
+    ("ka", "Georgian"),
+    ("de", "German"),
+    ("el", "Greek"),
+    ("gu", "Gujarati"),
+    ("ht", "Haitian Creole"),
+    ("ha", "Hausa"),
+    ("haw", "Hawaiian"),
+    ("he", "Hebrew"),
+    ("hi", "Hindi"),
+    ("hu", "Hungarian"),
+    ("is", "Icelandic"),
+    ("id", "Indonesian"),
+    ("it", "Italian"),
+    ("ja", "Japanese"),
+    ("jw", "Javanese"),
+    ("kn", "Kannada"),
+    ("kk", "Kazakh"),
+    ("km", "Khmer"),
+    ("ko", "Korean"),
+    ("lo", "Lao"),
+    ("la", "Latin"),
+    ("lv", "Latvian"),
+    ("ln", "Lingala"),
+    ("lt", "Lithuanian"),
+    ("lb", "Luxembourgish"),
+    ("mk", "Macedonian"),
+    ("mg", "Malagasy"),
+    ("ms", "Malay"),
+    ("ml", "Malayalam"),
+    ("mt", "Maltese"),
+    ("mi", "Maori"),
+    ("mr", "Marathi"),
+    ("mn", "Mongolian"),
+    ("ne", "Nepali"),
+    ("no", "Norwegian"),
+    ("nn", "Norwegian Nynorsk"),
+    ("oc", "Occitan"),
+    ("ps", "Pashto"),
+    ("fa", "Persian"),
     ("pl", "Polish"),
+    ("pt", "Portuguese"),
+    ("pa", "Punjabi"),
+    ("ro", "Romanian"),
+    ("ru", "Russian"),
+    ("sa", "Sanskrit"),
+    ("sr", "Serbian"),
+    ("sn", "Shona"),
+    ("sd", "Sindhi"),
+    ("si", "Sinhala"),
+    ("sk", "Slovak"),
+    ("sl", "Slovenian"),
+    ("so", "Somali"),
+    ("es", "Spanish"),
+    ("su", "Sundanese"),
+    ("sw", "Swahili"),
+    ("sv", "Swedish"),
+    ("tl", "Tagalog"),
+    ("tg", "Tajik"),
+    ("ta", "Tamil"),
+    ("tt", "Tatar"),
+    ("te", "Telugu"),
+    ("th", "Thai"),
+    ("bo", "Tibetan"),
+    ("tr", "Turkish"),
+    ("tk", "Turkmen"),
+    ("uk", "Ukrainian"),
+    ("ur", "Urdu"),
+    ("uz", "Uzbek"),
+    ("vi", "Vietnamese"),
+    ("cy", "Welsh"),
+    ("yi", "Yiddish"),
+    ("yo", "Yoruba"),
 ];
+
+/// Nemotron 3.5 multilingual decoder expects a region-qualified locale code.
+pub fn nemotron_locale(code: &str) -> Option<&'static str> {
+    match code {
+        "ar" => Some("ar-AR"),
+        "bg" => Some("bg-BG"),
+        "cs" => Some("cs-CZ"),
+        "da" => Some("da-DK"),
+        "de" => Some("de-DE"),
+        "en" => Some("en-US"),
+        "es" => Some("es-US"),
+        "et" => Some("et-EE"),
+        "fi" => Some("fi-FI"),
+        "fr" => Some("fr-FR"),
+        "hi" => Some("hi-IN"),
+        "hr" => Some("hr-HR"),
+        "hu" => Some("hu-HU"),
+        "it" => Some("it-IT"),
+        "ja" => Some("ja-JP"),
+        "ko" => Some("ko-KR"),
+        "nl" => Some("nl-NL"),
+        "no" => Some("nb-NO"),
+        "pl" => Some("pl-PL"),
+        "pt" => Some("pt-BR"),
+        "ro" => Some("ro-RO"),
+        "ru" => Some("ru-RU"),
+        "sk" => Some("sk-SK"),
+        "sv" => Some("sv-SE"),
+        "tr" => Some("tr-TR"),
+        "uk" => Some("uk-UA"),
+        "vi" => Some("vi-VN"),
+        "zh" => Some("zh-CN"),
+        _ => None,
+    }
+}
+
+/// True when `model` can transcribe the given ISO language `code`.
+pub fn supports_language(model: &ModelSpec, code: &str) -> bool {
+    if model.family == ModelFamily::Whisper {
+        return code != "auto"
+            && WHISPER_LANGS.iter().any(|&(c, _)| c == code)
+            && (code != "yue" || model.id.starts_with("whisper-large-v3"));
+    }
+    if model.id.starts_with("nemotron-3.5-") {
+        return nemotron_locale(code).is_some();
+    }
+    model.lang_codes.contains(&code)
+}
+
+/// Concise language-coverage badge for a model (e.g. `"Multilingual · 14 langs"`,
+/// `"Multilingual · 99 langs"`, `"Multilingual · 4 langs"`, or `"Single-lang pack"`).
+pub fn multilingual_badge_label(model: &ModelSpec) -> Option<String> {
+    if model.family == ModelFamily::Whisper {
+        return Some("Multilingual · 99 langs".into());
+    }
+    if model.id.starts_with("nemotron-3.5-") {
+        return Some("Multilingual · 28 langs".into());
+    }
+    if model.lang_codes.len() > 1 {
+        return Some(format!("Multilingual · {} langs", model.lang_codes.len()));
+    }
+    None
+}
 
 pub fn family_meta(family: ModelFamily) -> &'static FamilyMeta {
     match family {

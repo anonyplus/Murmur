@@ -1235,18 +1235,39 @@ pub fn render_morphing_pill_bgra(p: &PillRenderParams<'_>, out_bgra: &mut [u8]) 
                 (0.92, 0.94, 0.97)
             };
 
-            // 2. Dark crystal upper meniscus depth
-            let inner_top_shadow = if neg_d < 10.5 && ny_v < -0.08 {
-                let u = 1.0 - neg_d / 10.5;
-                u * u * (-ny_v) * 0.28
+            // 2. Dark crystal upper meniscus depth — or adaptive frosted readability veil for toasts
+            let is_toast_mode = !p.is_recording && !p.is_transcribing;
+            if is_toast_mode {
+                // High-contrast frosted glass veil so toast copy stays razor-sharp over pure white,
+                // pure black, AND busy mixed webpages while keeping live edge refraction & rim!
+                let (vr, vg, vb, va) = if is_dark_bg {
+                    if p.is_error_toast {
+                        (0.20f32, 0.055f32, 0.075f32, 0.84f32)
+                    } else {
+                        (0.055f32, 0.068f32, 0.098f32, 0.82f32)
+                    }
+                } else if p.is_error_toast {
+                    (0.99f32, 0.93f32, 0.94f32, 0.86f32)
+                } else {
+                    (0.96f32, 0.97f32, 0.99f32, 0.84f32)
+                };
+                let iv = 1.0 - va;
+                r = r * iv + vr * va;
+                g = g * iv + vg * va;
+                b = b * iv + vb * va;
             } else {
-                0.0
-            };
-            let dark_veil = (top_dark_alpha + inner_top_shadow).clamp(0.0, 0.78);
-            let idv = 1.0 - dark_veil;
-            r = r * idv + 0.012 * dark_veil;
-            g = g * idv + 0.016 * dark_veil;
-            b = b * idv + 0.028 * dark_veil;
+                let inner_top_shadow = if neg_d < 10.5 && ny_v < -0.08 {
+                    let u = 1.0 - neg_d / 10.5;
+                    u * u * (-ny_v) * 0.28
+                } else {
+                    0.0
+                };
+                let dark_veil = (top_dark_alpha + inner_top_shadow).clamp(0.0, 0.78);
+                let idv = 1.0 - dark_veil;
+                r = r * idv + 0.012 * dark_veil;
+                g = g * idv + 0.016 * dark_veil;
+                b = b * idv + 0.028 * dark_veil;
+            }
 
             // 3. Lower internal caustic bounce
             if ny > 0.22 && neg_d > 1.5 && neg_d < 14.0 {
@@ -1388,10 +1409,16 @@ pub fn render_morphing_pill_bgra(p: &PillRenderParams<'_>, out_bgra: &mut [u8]) 
                     b = b * ib + sb * bl;
                 }
             } else if p.is_error_toast {
-                let glow = fast_exp_neg(ny * ny * 4.5) * 0.24;
-                r = (r + glow * 0.95).min(1.0);
-                g = (g + glow * 0.22).min(1.0);
-                b = (b + glow * 0.20).min(1.0);
+                let rim_err = (1.0 - (neg_d / 5.5).clamp(0.0, 1.0)).powi(2) * 0.34;
+                let ir = 1.0 - rim_err;
+                let (er, eg, eb) = if is_dark_bg {
+                    (0.96f32, 0.28f32, 0.32f32)
+                } else {
+                    (0.84f32, 0.16f32, 0.22f32)
+                };
+                r = (r * ir + er * rim_err).clamp(0.0, 1.0);
+                g = (g * ir + eg * rim_err).clamp(0.0, 1.0);
+                b = (b * ir + eb * rim_err).clamp(0.0, 1.0);
             }
 
             // 6. Outer dark optical edge + dual-sided Fresnel specular
@@ -2649,7 +2676,11 @@ mod win32_overlay {
             };
             render_morphing_pill_bgra(&params, slice);
 
-            if let OverlayMode::Toast { ref message, .. } = render_mode
+            if let OverlayMode::Toast {
+                ref message,
+                is_error,
+                ..
+            } = render_mode
                 && let Some(ref mut scratch) = st.text_scratch
             {
                 unsafe {
@@ -2661,6 +2692,7 @@ mod win32_overlay {
                         h,
                         st.center_y,
                         is_dark_bg,
+                        is_error,
                         op_clamped,
                         slice,
                     );
@@ -2753,6 +2785,7 @@ mod win32_overlay {
         h: i32,
         center_y: f32,
         is_dark_bg: bool,
+        is_error: bool,
         opacity: f32,
         dst_bgra: &mut [u8],
     ) {
@@ -2783,11 +2816,7 @@ mod win32_overlay {
             );
             SelectObject(scratch.mem_dc, old_f);
 
-            let (tr, tg, tb) = if is_dark_bg {
-                (0.97f32, 0.98f32, 1.00f32)
-            } else {
-                (0.98f32, 0.99f32, 1.00f32)
-            };
+            let (tr, tg, tb) = super::toast_text_rgb(is_dark_bg, is_error);
 
             let y0 = r.top.clamp(0, h) as usize;
             let y1 = r.bottom.clamp(0, h) as usize;
@@ -2803,7 +2832,7 @@ mod win32_overlay {
                     if cov <= 0.004 {
                         continue;
                     }
-                    let a = (cov * opacity * 0.96).clamp(0.0, 1.0);
+                    let a = (cov * opacity * 0.98).clamp(0.0, 1.0);
                     let inv = 1.0 - a;
                     let db = dst_bgra[i] as f32 / 255.0;
                     let dg = dst_bgra[i + 1] as f32 / 255.0;
@@ -2971,6 +3000,23 @@ mod win32_overlay {
                 GetSystemMetrics(SM_CYSCREEN).max(240),
             )
         }
+    }
+}
+
+/// Adaptive high-contrast ink color for floating overlay toast messages so text stays
+/// razor-sharp on BOTH pure-white and pure-black desktop backgrounds.
+#[inline]
+pub(crate) fn toast_text_rgb(is_dark_bg: bool, is_error: bool) -> (f32, f32, f32) {
+    if is_dark_bg {
+        if is_error {
+            (1.00, 0.93, 0.95)
+        } else {
+            (0.97, 0.98, 1.00)
+        }
+    } else if is_error {
+        (0.62, 0.09, 0.14)
+    } else {
+        (0.07, 0.09, 0.13)
     }
 }
 
@@ -3352,8 +3398,10 @@ mod tests {
             render_morphing_pill_bgra(&p_idle, &mut bgra_idle);
 
             let diff_px = bgra_rec
-                .chunks_exact(4)
-                .zip(bgra_idle.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(bgra_idle.as_chunks::<4>().0.iter())
                 .filter(|(a, b)| {
                     a[3] > 20
                         && (a[0].abs_diff(b[0]) > 25
@@ -3365,6 +3413,68 @@ mod tests {
                 diff_px > 120,
                 "Waveform disappeared at w={w}, scale={scale} (only {diff_px} differing pixels)"
             );
+        }
+    }
+
+    #[test]
+    fn toast_contrast_high_on_both_white_and_black_backdrops() {
+        let w = 260usize;
+        let h = 92usize;
+        let bins = [0.0f32; 16];
+
+        let make_backdrop = |val: u8, mean_luma: f32| crate::pill_capture::BackdropCrop {
+            origin_x: 0,
+            origin_y: 0,
+            width: w as u32,
+            height: h as u32,
+            rgba: vec![val; w * h * 4],
+            mean_luma,
+        };
+
+        let rel_luma = |r: f32, g: f32, b: f32| 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+        for (is_dark_bg, bg_val, mean_luma) in [(false, 255u8, 1.0f32), (true, 0u8, 0.0f32)] {
+            let crop = make_backdrop(bg_val, mean_luma);
+            for is_error in [false, true] {
+                let mut out = vec![0u8; w * h * 4];
+                let p = PillRenderParams {
+                    w,
+                    h,
+                    win_x: 0,
+                    win_y: 0,
+                    t: 0.5,
+                    style: OverlayStyle::Pill,
+                    body_w: 220.0,
+                    body_h: 34.0,
+                    center_y: h as f32 * 0.5,
+                    neck_k: 0.0,
+                    from_top: true,
+                    opacity: 1.0,
+                    hover_alpha: 0.0,
+                    hover_stop_hot: false,
+                    hover_discard_hot: false,
+                    levels: &bins,
+                    rms: 0.0,
+                    is_recording: false,
+                    is_transcribing: false,
+                    is_error_toast: is_error,
+                    backdrop: Some(&crop),
+                };
+                render_morphing_pill_bgra(&p, &mut out);
+                let center_idx = ((h / 2) * w + (w / 2)) * 4;
+                let bg_luma = rel_luma(
+                    out[center_idx + 2] as f32 / 255.0,
+                    out[center_idx + 1] as f32 / 255.0,
+                    out[center_idx] as f32 / 255.0,
+                );
+                let (tr, tg, tb) = toast_text_rgb(is_dark_bg, is_error);
+                let fg_luma = rel_luma(tr, tg, tb);
+                let diff = (fg_luma - bg_luma).abs();
+                assert!(
+                    diff >= 0.58,
+                    "Low toast contrast (is_dark_bg={is_dark_bg}, is_error={is_error}): fg={fg_luma:.2}, bg={bg_luma:.2}"
+                );
+            }
         }
     }
 }

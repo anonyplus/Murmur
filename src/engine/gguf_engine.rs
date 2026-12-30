@@ -117,6 +117,12 @@ impl LoadedGguf {
             None
         };
 
+        let language = if self.model_id.starts_with("nemotron-3.5-") {
+            language.and_then(crate::catalog::nemotron_locale)
+        } else {
+            language
+        };
+
         let lang = pinned_lang.or_else(|| match language {
             Some("auto") | Some("") | None => None,
             Some(l) => Some(l.to_string()),

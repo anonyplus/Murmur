@@ -181,11 +181,17 @@ impl EngineManager {
             }
         };
         if let Some(spec) = find_model(&settings.active_model_id)
-            && is_model_installed(&self.paths, spec.id) {
+            && is_model_installed(&self.paths, spec.id)
+        {
+            push_lang(settings.primary_language(spec));
+            if spec.family != crate::catalog::ModelFamily::Whisper
+                || settings.guided_language.is_empty()
+            {
                 for &c in spec.lang_codes {
                     push_lang(c);
                 }
             }
+        }
         for pack in installed_tinyasr_packs(&self.paths) {
             for &c in pack.lang_codes {
                 push_lang(c);
@@ -440,30 +446,31 @@ impl EngineManager {
         primary: &'static crate::catalog::ModelSpec,
         settings: &AppSettings,
     ) -> (String, String) {
+        let default_lang = settings.primary_language(primary);
         if !self.bilingual_auto_ready(settings) {
-            return (primary.id.to_string(), primary.default_lang.to_string());
+            return (primary.id.to_string(), default_lang.to_string());
         }
 
         let candidates = self.installed_lid_candidates(settings);
         if candidates.len() < 2 {
-            return (primary.id.to_string(), primary.default_lang.to_string());
+            return (primary.id.to_string(), default_lang.to_string());
         }
 
         let Ok(lid) = self.ensure_lid() else {
-            return (primary.id.to_string(), primary.default_lang.to_string());
+            return (primary.id.to_string(), default_lang.to_string());
         };
 
         let Some((lang, prob)) = lid.detect(pcm, &candidates) else {
-            return (primary.id.to_string(), primary.default_lang.to_string());
+            return (primary.id.to_string(), default_lang.to_string());
         };
 
         // Keep primary default language unless detected language clears switch confidence!
-        let is_primary_default = lang == primary.default_lang;
+        let is_primary_default = lang == default_lang;
         let should_switch = !is_primary_default && prob >= settings.lid_arabic_threshold;
-        let chosen_lang = if should_switch || primary.default_lang == "auto" {
+        let chosen_lang = if should_switch || default_lang == "auto" {
             lang.as_str()
         } else {
-            primary.default_lang
+            default_lang
         };
 
         log::info!(
@@ -471,7 +478,7 @@ impl EngineManager {
             settings.lid_arabic_threshold
         );
 
-        if primary.multilingual_hintable && primary.lang_codes.contains(&chosen_lang) {
+        if primary.multilingual_hintable && crate::catalog::supports_language(primary, chosen_lang) {
             return (primary.id.to_string(), chosen_lang.to_string());
         }
 
@@ -479,7 +486,7 @@ impl EngineManager {
             return (target.id.to_string(), chosen_lang.to_string());
         }
 
-        (primary.id.to_string(), primary.default_lang.to_string())
+        (primary.id.to_string(), default_lang.to_string())
     }
 
     /// Spawn a live streaming worker for `TinyASR` (or streaming GGUF models) with
@@ -537,6 +544,7 @@ impl EngineManager {
         if spec.engine == EngineKind::TranscribeCpp {
             return self.start_gguf_preview_worker(
                 spec.id,
+                settings.primary_language(spec),
                 settings.vocab.clone(),
                 settings.gguf.clone(),
                 stop,
@@ -549,7 +557,7 @@ impl EngineManager {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
         let mgr = Arc::clone(self);
         let primary_model_id = spec.id.to_string();
-        let primary_lang = spec.default_lang.to_string();
+        let primary_lang = settings.primary_language(spec).to_string();
         let auto_lid = self.bilingual_auto_ready(settings);
         let lid_candidates = self.installed_lid_candidates(settings);
         let switch_threshold = settings.lid_arabic_threshold;
@@ -774,6 +782,7 @@ impl EngineManager {
     fn start_gguf_preview_worker(
         self: &Arc<Self>,
         model_id: &'static str,
+        language: &'static str,
         vocab: VocabConfig,
         gguf_opts: crate::settings::GgufEngineOptions,
         stop: Arc<AtomicBool>,
@@ -783,9 +792,8 @@ impl EngineManager {
     ) -> Option<LiveStreamHandle> {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
         let mgr = Arc::clone(self);
-        let default_lang = find_model(model_id)
-            .map(|s| s.default_lang.to_string())
-            .unwrap_or_else(|| "auto".into());
+        let default_lang = language.to_string();
+        let hint = (language != "auto").then_some(language);
 
         let handle = std::thread::Builder::new()
             .name("gguf-live".into())
@@ -811,7 +819,7 @@ impl EngineManager {
                     }
                 }
                 let gguf = gslot.as_mut()?;
-                let Ok(mut stream) = gguf.begin_stream(None, &vocab, &gguf_opts) else {
+                let Ok(mut stream) = gguf.begin_stream(hint, &vocab, &gguf_opts) else {
                     return None;
                 };
                 loop {
