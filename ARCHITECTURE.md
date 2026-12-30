@@ -6,7 +6,7 @@ Murmur is a **single native Rust binary** designed to feel instant, stay small (
 
 ## 1. The Big Picture (From Microphone to Screen in <200 ms)
 
-Here is what happens the moment you press your global shortcut (`Ctrl+Space` by default):
+Here is what happens the moment you press your global shortcut (`Ctrl+Shift+Space` by default):
 
 ```mermaid
 flowchart LR
@@ -18,12 +18,12 @@ flowchart LR
     subgraph Core["2. Back-End Coordinator (Zero UI Lock)"]
         COORD["AppCore State Machine<br/>src/coordinator.rs"]
         ENG["EngineManager (7 Local Families + BYOM + API)<br/>src/engine/mod.rs"]
-        VOCAB["Vocabulary, Spoken Commands & Phonetic Rescue<br/>src/vocab.rs"]
+        VOCAB["Vocabulary, Editable Command Packs & Phonetic Rescue<br/>src/vocab.rs · src/commands.rs"]
         DB["SQLite WAL History + 4:1 ADPCM Audio<br/>src/history.rs · src/storage_audio.rs"]
     end
 
     subgraph Output["3. Front-End & Text Delivery"]
-        TYPER["LiveTyper Anchored Streamer / Paste<br/>src/live_typer.rs · src/paste.rs"]
+        TYPER["LiveTyper + UIA Focus Lock / Checked Paste<br/>src/live_typer.rs · src/focus_lock.rs · src/paste.rs"]
         OV["Floating Indicator (4 Styles + Refraction)<br/>src/overlay.rs · src/pill_capture.rs"]
         QN["Floating Quick Note Scratchpad<br/>src/quick_note.rs"]
         UI["Main Dashboard (wgpu GPU UI)<br/>src/ui/"]
@@ -63,17 +63,17 @@ Murmur is **not** tied to TinyASR. Every engine plugs into the same `EngineManag
 | `src/engine/gguf_engine.rs` | Native AVX2 [`transcribe-cpp`](https://crates.io/crates/transcribe-cpp) for **NVIDIA Parakeet**, **Cohere Transcribe**, **NVIDIA Canary**, **NVIDIA Nemotron**, **Moonshine Streaming**, **OpenAI Whisper**, and **Bring Your Own `.gguf`** files. | Native streaming on Parakeet EN, Nemotron & Moonshine; batch on others | Top-64 `RunOptions.vocabulary` decoder hint + model-native PnC/ITN/Translate + 100% local `vocab.rs` post-processing |
 | `src/engine/api_engine.rs` | Any OpenAI-compatible `/v1/audio/transcriptions` server (local/LAN `whisper.cpp`, `speaches`, LocalAI, or cloud OpenAI/Groq). | Batch upload (16 kHz WAV) | Top-64 terms sent in API `prompt` + 100% local `vocab.rs` post-processing |
 
-### `src/vocab.rs` — Deterministic Post-Processing & Domain Packs (`< 0.2 ms`)
-Runs right after *any* speech engine emits text:
-1. **Spoken Commands (`DictationMode::Commands`):** Converts spoken punctuation (`"comma"`, `"period"`, `"new paragraph"`, Arabic `"فاصلة"` / `"نقطة"`), clinical numeric formats (`"120 over 80"` → `120/80`, `"37 point 5"` → `37.5`), and `"scratch that"` clause undo.
+### `src/vocab.rs` & `src/commands.rs` — Deterministic Post-Processing, Domain Packs & Editable Commands (`< 0.2 ms`)
+Runs right after *any* speech engine emits text (combining `committed` + `tentative` before post-processing during live streaming):
+1. **Editable Spoken Command Packs (`src/commands.rs`, `DictationMode::Commands`):** 4 built-in packs (**Editing & Undo**, **Punctuation & Symbols**, **Formatting & Clinical**, **Arabic Commands**) plus unlimited custom macro packs, individual per-rule toggles, dynamic `"delete [the] last <N> words"` (EN & AR, strictly deleting preceding words), and contextual guards preventing medical/conversational false positives (`"colon cancer"`, `"grace period"`, `"don't delete..."`).
 2. **Exact Rules (`spoken → written`):** Single-pass `O(N)` word-boundary phrase engine (handles both user standalone rules and all enabled Built-in / Custom packs).
 3. **Canonical Casing & Smart Phonetic Rescue (`VocabBiasMode::Smart`):** Repairs sound-alike errors on specialized clinical/technical terms (e.g. `"metaprolol"` → `"metoprolol"`, `"choly cystectomy"` → `"cholecystectomy"`) while protecting common dictionary words from false positives.
 4. **Non-Destructive Pack Overrides:** The 6 built-in compressed lexicons (`4,290+` terms · `381+` rules) live compressed in the binary (`flate2`); user additions/exclusions are stored as minimal JSON diffs (`BuiltinPackOverride`), so **Restore Defaults** and JSON export/import stay instantaneous.
 
-### `src/live_typer.rs` & `src/paste.rs` — Focus-Safe Textbox Streaming
-- **Pure Diff Engine (100% cross-platform, unit-tested):** Computes minimal longest-common-prefix backspaces + Unicode suffix insertions (`compute_lcp_diff`) using word n-gram boundary anchoring (`locate_anchor_end`).
-- **Locked Window Anchor:** Records the foreground `HWND` on dictation start. If you Alt-Tab to another app mid-sentence, live typing pauses without injecting into the new window and resumes safely on new speech when you return.
-- **Zero Clobbering & Zero Hook Lag:** All synthetic `SendInput` events carry `MURMUR_EXTRA_INFO` (`0x4D4D_4C54`). The passive low-level hook in `src/hotkey.rs` ignores tagged synthetic keys, dispatches manual-edit notifications off-hook via a non-blocking channel (never stalling Windows input or Alt-Tab focus switches), and `LiveTyper` drops its internal mutex before invoking `SendInput`.
+### `src/live_typer.rs`, `src/focus_lock.rs` & `src/paste.rs` — Focus-Locked & Modifier-Safe Text Delivery
+- **Pure Diff Engine (`live_typer.rs`):** Computes minimal longest-common-prefix backspaces + Unicode suffix insertions (`compute_lcp_diff`) using monotonic `seal_epoch` tracking, word n-gram boundary anchoring (`locate_anchor_end`), 200 ms anti-churn tentative backspace damping for heavy web editors (Perplexity/Lexical/Notion), fast single-paste finalization for large bursts, and automatic anchor rollback when spoken delete commands shorten text across an auto-frozen prefix.
+- **Window + Browser Tab + UI Automation Editability Lock (`focus_lock.rs`):** Locks onto the target window `HWND`, normalized browser/Electron tab title, child focus `HWND`, and off-thread MTA `IUIAutomation` editability classification (blocking non-editable webpages/buttons while allowing dynamic same-tab title updates in Perplexity/Gmail/Windows Terminal). Applies to both live streaming and batch paste.
+- **Modifier Safety & Mid-Paragraph Caret Protection:** Guards every 8-character micro-chunk and synthetic paste against held `Ctrl`/`Alt`/`Win` keys (never firing accidental app shortcuts or `Ctrl+V` in terminals). Moving the cursor mid-paragraph switches native Win32 `Edit`/`RichEdit` controls to UTF-16 out-of-caret appends (`EM_SETSEL`/`EM_REPLACESEL`) and detaches web/Electron sessions cleanly to background continuation + clipboard.
 
 ### `src/hotkey.rs` — Universal Shortcuts & Passive Observer
 - Uses `handy-keys` for blocking global hotkeys (Global Dictation, Quick Note, and recording-only `Escape` cancel).
@@ -101,7 +101,7 @@ Runs right after *any* speech engine emits text:
 ## 3. Front-End Layer (GPU Dashboard, Indicator, Quick Note & Tray)
 
 ### `src/ui/` & [`studio-glass`](https://github.com/anonyplus/studio-glass) — Main Frameless GPU Dashboard (`wgpu` + `winit`)
-- **Reusable Component Crate (`studio-glass`):** All core desktop controls live in the standalone open-source crate [`anonyplus/studio-glass`](https://github.com/anonyplus/studio-glass) — standardized `30 px` height and `6 px` chamfers across `studio_button`, `studio_segment`, `studio_picker`, `studio_search_input`, `studio_text_input`, `studio_password_input`, `studio_info_button`, single-convention `studio_toggle` (`|` / `○`), calibrated 5-tick `studio_slider`, `top_glass_nav`, `split_rail_item`, `studio_surface_id` (`Order::Background` exact-height backing), `centered_workspace`, `silent_scroll`, `studio_confirm_bar`, and `draw_undo_toast_bar`.
+- **Reusable Component Crate (`studio-glass` `v0.3.0`):** All core desktop controls live in the standalone open-source crate [`anonyplus/studio-glass`](https://github.com/anonyplus/studio-glass) — standardized `30 px` height and `6 px` chamfers across keyed animated controls (`studio_button_id`, `studio_toggle_id`, `studio_slider_id`, `studio_segment_id`, `studio_picker_id`), 2D gliding glass anchor selector (`studio_anchor_grid`), spring drawers (`studio_collapsible`), `studio_search_input`, `studio_text_input`, `studio_password_input`, `studio_info_button`, `top_glass_nav`, `split_rail_item`, `studio_surface_id` (`Order::Background` exact-height backing), `centered_workspace`, `silent_scroll`, `studio_confirm_bar`, and `draw_undo_toast_bar`.
 - **`src/ui/mod.rs`:** Frameless Windows 11 rounded window (`DwmSetWindowAttribute`), native 8-edge resize + maximize/restore subclass (`WM_NCHITTEST` / `WM_GETMINMAXINFO`), fast non-blocking boot (loads initial 48 history items immediately and computes recursive disk stats off-thread), top navigation bar, `⋯` App Menu, smart `×` / `Ctrl+Click ×` / `Ctrl+Q` close logic, and `System | Dark | Light` theme sync.
 - **`src/ui/history_view.rs`:** Centered responsive workspace (`<= 1380 px`), three synced layouts (**Grid**, **List**, **Compact**), pixel-accurate search highlighting via `TextLayout::caret`, inline multi-line editing (`Ctrl+Z`/`Ctrl+Y`/`Ctrl+S`), RTL detection, audio playback, Re-run, Star, `Clean up`, and inline `Clear all` confirmation followed by a 5-second lossless Undo bar.
 - **`src/ui/models_view.rs`:** Centered `1320 px` workspace with responsive 2-column grids on wide/maximized windows (BYOM + OpenAI API side-by-side; 6 GGUF families in a 2-column matrix), zero per-frame filesystem scanning, `TinyLID` controls, and live download progress.

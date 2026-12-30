@@ -2338,7 +2338,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "murmur"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4030,8 +4030,8 @@ checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
 
 [[package]]
 name = "studio-glass"
-version = "0.2.0"
-source = "git+https://github.com/anonyplus/studio-glass?tag=v0.2.0#12c017a47f7236f4cacd5ad404d1f7a40c7de26e"
+version = "0.3.0"
+source = "git+https://github.com/anonyplus/studio-glass?tag=v0.3.0#7be8f5cbcfed2c110c83ea52b8e20762f89f603b"
 dependencies = [
  "rust-glass",
 ]

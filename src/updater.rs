@@ -39,6 +39,7 @@ pub struct AvailableUpdate {
 pub struct UpdateCallbacks {
     pub wake_ui: Arc<dyn Fn() + Send + Sync>,
     pub on_notice: Arc<dyn Fn(String, bool) + Send + Sync>,
+    pub on_overlay_alert: Arc<dyn Fn(String, bool) + Send + Sync>,
     pub can_auto_install: Arc<dyn Fn() -> bool + Send + Sync>,
     pub on_request_exit: Arc<dyn Fn() + Send + Sync>,
 }
@@ -129,13 +130,16 @@ impl AppUpdater {
                         *this.state.lock() = UpdateStatus::Available(avail.clone());
                         (cb.wake_ui)();
                         if auto_install && (cb.can_auto_install)() {
-                            (cb.on_notice)(format!("Auto-updating Murmur to {label}..."), false);
+                            let msg = format!("Auto-updating Murmur to {label}...");
+                            (cb.on_notice)(msg.clone(), false);
+                            (cb.on_overlay_alert)(msg, false);
                             this.install_blocking(avail, paths, cb);
                         } else {
-                            (cb.on_notice)(
-                                format!("Update ready: {label} (install in Settings)"),
-                                false,
-                            );
+                            let msg = format!("Update ready: {label} (install in Settings → System)");
+                            (cb.on_notice)(msg.clone(), false);
+                            if !manual {
+                                (cb.on_overlay_alert)(msg, false);
+                            }
                         }
                     }
                     Ok(None) => {
@@ -228,33 +232,51 @@ impl AppUpdater {
             }
         };
 
-        // Cryptographically verify SHA-256 against release `SHA256SUMS.txt` whenever present!
-        if let Some(ref sums_url) = avail.sums_url {
-            match fetch_text(sums_url) {
-                Ok(sums_body) => {
-                    if let Some(expected) = parse_sha256_sums(&sums_body, &avail.asset_name)
-                        && !expected.eq_ignore_ascii_case(&actual_sha)
-                    {
-                        let _ = fs::remove_dir_all(&stage_dir);
-                        let msg = "SHA-256 checksum mismatch — aborted for safety".to_string();
-                        log::error!(
-                            "Update SHA-256 mismatch for {}: expected {expected}, got {actual_sha}",
-                            avail.asset_name
-                        );
-                        *self.state.lock() = UpdateStatus::Error(msg.clone());
-                        (cb.on_notice)(msg, true);
-                        (cb.wake_ui)();
-                        return;
-                    }
-                }
-                Err(e) => {
+        // Cryptographically verify SHA-256 against release `SHA256SUMS.txt` (fail closed!)
+        let Some(ref sums_url) = avail.sums_url else {
+            let _ = fs::remove_dir_all(&stage_dir);
+            let msg = "Release is missing SHA256SUMS.txt — aborted for safety".to_string();
+            log::error!("Update aborted: {} has no SHA256SUMS.txt asset", avail.tag);
+            *self.state.lock() = UpdateStatus::Error(msg.clone());
+            (cb.on_notice)(msg, true);
+            (cb.wake_ui)();
+            return;
+        };
+        match fetch_text(sums_url) {
+            Ok(sums_body) => match parse_sha256_sums(&sums_body, &avail.asset_name) {
+                Some(expected) if expected.eq_ignore_ascii_case(&actual_sha) => {}
+                Some(expected) => {
                     let _ = fs::remove_dir_all(&stage_dir);
-                    let msg = format!("Could not verify SHA256SUMS: {}", short_error(&e.to_string()));
+                    let msg = "SHA-256 checksum mismatch — aborted for safety".to_string();
+                    log::error!(
+                        "Update SHA-256 mismatch for {}: expected {expected}, got {actual_sha}",
+                        avail.asset_name
+                    );
                     *self.state.lock() = UpdateStatus::Error(msg.clone());
                     (cb.on_notice)(msg, true);
                     (cb.wake_ui)();
                     return;
                 }
+                None => {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    let msg = format!(
+                        "SHA256SUMS.txt has no entry for {} — aborted for safety",
+                        avail.asset_name
+                    );
+                    log::error!("{msg}");
+                    *self.state.lock() = UpdateStatus::Error(msg.clone());
+                    (cb.on_notice)(msg, true);
+                    (cb.wake_ui)();
+                    return;
+                }
+            },
+            Err(e) => {
+                let _ = fs::remove_dir_all(&stage_dir);
+                let msg = format!("Could not verify SHA256SUMS: {}", short_error(&e.to_string()));
+                *self.state.lock() = UpdateStatus::Error(msg.clone());
+                (cb.on_notice)(msg, true);
+                (cb.wake_ui)();
+                return;
             }
         }
 
@@ -317,6 +339,8 @@ struct GhRelease {
 struct GhAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    updated_at: Option<String>,
 }
 
 fn http_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
@@ -474,10 +498,21 @@ fn select_release(
                 if same_sha {
                     return false;
                 }
-                let nightly_epoch = n
+                // Rolling `nightly` releases edited via `gh release edit --clobber` keep their
+                // original `release.published_at`, while each re-uploaded asset bumps `updated_at`.
+                // Take the newest timestamp across `release.published_at` and the target asset!
+                let rel_epoch = n
                     .published_at
                     .as_deref()
                     .and_then(parse_iso8601_utc_epoch);
+                let asset_epoch = pick_release_assets(n, is_portable)
+                    .and_then(|(a, _)| a.updated_at.as_deref())
+                    .and_then(parse_iso8601_utc_epoch);
+                let nightly_epoch = match (rel_epoch, asset_epoch) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
                 if let (Some(ne), Some(se)) = (nightly_epoch, stable_epoch)
                     && ne <= se + 60
                 {
@@ -650,27 +685,64 @@ fn launch_update_installer(asset_path: &Path, stage_dir: &Path, paths: &Portable
     if lower.ends_with(".zip") {
         let pid = std::process::id();
         let exe_dir = &paths.exe_dir;
-        let exe_path: PathBuf = exe_dir.join("murmur.exe");
+        let exe_path: PathBuf = std::env::current_exe()
+            .ok()
+            .filter(|p| p.parent() == Some(exe_dir.as_path()))
+            .unwrap_or_else(|| exe_dir.join("murmur.exe"));
+        let log_path: PathBuf = paths.logs_dir.join("updater.log");
         let ps_path = stage_dir.join("apply_portable_update.ps1");
 
         let esc = |p: &Path| p.display().to_string().replace('\'', "''");
         let script = format!(
             "$ErrorActionPreference = 'Stop'\n\
-             $targetPid = {pid}\n\
-             for ($i = 0; $i -lt 150; $i++) {{\n\
-                 if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}\n\
+             $log = '{log_path}'\n\
+             function Write-Log($m) {{ Add-Content -LiteralPath $log -Value ('[' + (Get-Date -Format 'HH:mm:ss') + '] ' + $m) -ErrorAction SilentlyContinue }}\n\
+             $bakDir = Join-Path '{stage}' 'backup'\n\
+             $copied = @()\n\
+             try {{\n\
+               Write-Log 'Waiting for Murmur PID {pid} to exit...'\n\
+               $exited = $false\n\
+               for ($i = 0; $i -lt 200; $i++) {{\n\
+                 if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ $exited = $true; break }}\n\
                  Start-Sleep -Milliseconds 100\n\
-             }}\n\
-             Start-Sleep -Milliseconds 250\n\
-             $extractDir = Join-Path '{stage}' 'extracted'\n\
-             Expand-Archive -Path '{zip}' -DestinationPath $extractDir -Force\n\
-             foreach ($item in Get-ChildItem -Path $extractDir -File) {{\n\
+               }}\n\
+               if (-not $exited) {{ throw 'Timed out waiting for running Murmur process to exit' }}\n\
+               Start-Sleep -Milliseconds 350\n\
+               $extractDir = Join-Path '{stage}' 'extracted'\n\
+               Expand-Archive -LiteralPath '{zip}' -DestinationPath $extractDir -Force\n\
+               New-Item -ItemType Directory -Path $bakDir -Force | Out-Null\n\
+               foreach ($item in Get-ChildItem -LiteralPath $extractDir -File) {{\n\
                  if ($item.Name -ieq 'portable.mode') {{ continue }}\n\
-                 Copy-Item -Path $item.FullName -Destination (Join-Path '{exe_dir}' $item.Name) -Force\n\
-             }}\n\
-             Start-Process -FilePath '{exe_path}' -WorkingDirectory '{exe_dir}'\n\
-             Start-Sleep -Milliseconds 400\n\
-             Remove-Item -Path '{stage}' -Recurse -Force -ErrorAction SilentlyContinue\n",
+                 $dest = Join-Path '{exe_dir}' $item.Name\n\
+                 if (Test-Path -LiteralPath $dest) {{\n\
+                   Copy-Item -LiteralPath $dest -Destination (Join-Path $bakDir $item.Name) -Force\n\
+                 }}\n\
+                 for ($try = 0; $try -lt 25; $try++) {{\n\
+                   try {{\n\
+                     Copy-Item -LiteralPath $item.FullName -Destination $dest -Force\n\
+                     $copied += $item.Name\n\
+                     break\n\
+                   }} catch {{\n\
+                     if ($try -eq 24) {{ throw }}\n\
+                     Start-Sleep -Milliseconds 200\n\
+                   }}\n\
+                 }}\n\
+               }}\n\
+               Write-Log 'Update applied — relaunching Murmur'\n\
+               Start-Process -FilePath '{exe_path}' -WorkingDirectory '{exe_dir}'\n\
+               Start-Sleep -Milliseconds 400\n\
+               Remove-Item -LiteralPath '{stage}' -Recurse -Force -ErrorAction SilentlyContinue\n\
+             }} catch {{\n\
+               Write-Log ('Portable update FAILED: ' + $_.Exception.Message + ' — rolling back')\n\
+               if (Test-Path -LiteralPath $bakDir) {{\n\
+                 foreach ($bak in Get-ChildItem -LiteralPath $bakDir -File) {{\n\
+                   Copy-Item -LiteralPath $bak.FullName -Destination (Join-Path '{exe_dir}' $bak.Name) -Force -ErrorAction SilentlyContinue\n\
+                 }}\n\
+               }}\n\
+               Start-Process -FilePath '{exe_path}' -WorkingDirectory '{exe_dir}' -ErrorAction SilentlyContinue\n\
+             }}\n",
+            log_path = esc(&log_path),
+            pid = pid,
             stage = esc(stage_dir),
             zip = esc(asset_path),
             exe_dir = esc(exe_dir),
@@ -750,10 +822,12 @@ mod tests {
                     GhAsset {
                         name: "Murmur-nightly-windows-x64-portable.zip".into(),
                         browser_download_url: "https://example.invalid/nightly.zip".into(),
+                        updated_at: None,
                     },
                     GhAsset {
                         name: "SHA256SUMS.txt".into(),
                         browser_download_url: "https://example.invalid/SHA256SUMS.txt".into(),
+                        updated_at: None,
                     },
                 ],
             },
@@ -769,6 +843,7 @@ mod tests {
                 assets: vec![GhAsset {
                     name: "Murmur-v0.3.0-windows-x64-setup.exe".into(),
                     browser_download_url: "https://example.invalid/setup.exe".into(),
+                    updated_at: None,
                 }],
             },
         ];
@@ -831,6 +906,7 @@ mod tests {
                 assets: vec![GhAsset {
                     name: "Murmur-nightly-windows-x64-portable.zip".into(),
                     browser_download_url: "https://example.invalid/nightly.zip".into(),
+                    updated_at: None,
                 }],
             },
             GhRelease {
@@ -845,6 +921,7 @@ mod tests {
                 assets: vec![GhAsset {
                     name: "Murmur-v0.3.1-windows-x64-portable.zip".into(),
                     browser_download_url: "https://example.invalid/v0.3.1.zip".into(),
+                    updated_at: None,
                 }],
             },
         ];
@@ -894,5 +971,58 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn rolling_nightly_uses_asset_updated_at_when_release_published_at_is_frozen() {
+        // Simulates `gh release edit nightly` + `gh release upload --clobber`:
+        // release.published_at stays frozen at initial creation (Dec 29 11:59Z), while
+        // the newly uploaded ZIP asset has updated_at = Dec 30 03:00Z (newer than v0.3.2!).
+        let releases = vec![
+            GhRelease {
+                tag_name: "nightly".into(),
+                name: Some("Murmur Nightly (commit: 9999aaa)".into()),
+                body: Some("commit: 9999aaa".into()),
+                draft: false,
+                prerelease: true,
+                html_url: "https://github.com/anonyplus/Murmur/releases/tag/nightly".into(),
+                published_at: Some("2026-12-29T11:59:34Z".into()),
+                target_commitish: Some("main".into()),
+                assets: vec![GhAsset {
+                    name: "Murmur-nightly-windows-x64-portable.zip".into(),
+                    browser_download_url: "https://example.invalid/nightly.zip".into(),
+                    updated_at: Some("2026-12-30T03:00:00Z".into()),
+                }],
+            },
+            GhRelease {
+                tag_name: "v0.3.2".into(),
+                name: Some("Murmur v0.3.2".into()),
+                body: None,
+                draft: false,
+                prerelease: false,
+                html_url: "https://github.com/anonyplus/Murmur/releases/tag/v0.3.2".into(),
+                published_at: Some("2026-12-29T22:00:00Z".into()),
+                target_commitish: None,
+                assets: vec![GhAsset {
+                    name: "Murmur-v0.3.2-windows-x64-portable.zip".into(),
+                    browser_download_url: "https://example.invalid/v0.3.2.zip".into(),
+                    updated_at: Some("2026-12-29T22:00:00Z".into()),
+                }],
+            },
+        ];
+
+        let v032_epoch = parse_iso8601_utc_epoch("2026-12-29T22:00:00Z").unwrap();
+        let picked = select_release(
+            &releases,
+            UpdateChannel::Nightly,
+            true,
+            "0.3.2",
+            "stable",
+            "afae690",
+            v032_epoch,
+        )
+        .expect("Rolling nightly with newer asset.updated_at MUST be offered after Stable!");
+        assert_eq!(picked.tag, "nightly");
+        assert_eq!(picked.display_label, "Nightly (9999aaa)");
     }
 }

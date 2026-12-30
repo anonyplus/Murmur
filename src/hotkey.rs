@@ -1,14 +1,12 @@
-//! Global hotkey manager (`handy-keys`) + ultra-lightweight passive Win32 physical
-//! input & screenshot observer:
-//! - Handles global dictation shortcut (blocking, modifier-only, live UI rebinding)
+//! Global hotkey manager (`handy-keys`), universal custom shortcut parser/validator with
+//! OS/app clash detection, and passive Win32 physical input & screenshot observer:
+//! - Handles any custom shortcut (single key, modifier-only chord, mouse side buttons, or
+//!   up to 4 modifiers + 1 primary key = 5 simultaneous keys) via live recording OR typing
+//! - Temporarily suspends active hotkey firing while recording a new shortcut
+//! - Detects conflicts against Windows OS/popular app bindings AND live `RegisterHotKey` probes
 //! - Arms global `Escape` cancel ONLY while actively recording/transcribing
-//! - **Passive Screenshot Pre-Hook (`Win+Shift+S` / `PrintScreen`):** Detects screenshot
-//!   capture triggers in <0.05 ms (without blocking them!) so the 60 FPS DXGI Liquid Glass
-//!   pill can flip `WDA_NONE` BEFORE `ScreenClippingHost.exe` snapshots the screen!
-//! - **Concurrent Manual Typing & Click Observer:** While actively recording, detects real
-//!   physical user keystrokes and mouse clicks (filtering out `LLKHF_INJECTED`,
-//!   `MURMUR_EXTRA_INFO`, and the dictation hotkey itself!) so `LiveTyper` seals its
-//!   anchor and NEVER backspaces over manual user edits!
+//! - Passive Screenshot Pre-Hook (`Win+Shift+S` / `PrintScreen`)
+//! - Non-blocking physical typing & caret-navigation observer (`is_caret_navigation`)
 
 use anyhow::{Result, anyhow};
 use handy_keys::{Hotkey, HotkeyId, HotkeyManager, HotkeyState, KeyboardListener, Modifiers};
@@ -18,6 +16,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Conflict-free recommended defaults for Windows.
+pub const RECOMMENDED_DICTATION_HOTKEY: &str = "Ctrl+Shift+Space";
+pub const RECOMMENDED_NOTE_HOTKEY: &str = "Ctrl+Alt+Space";
+
+/// Maximum simultaneous keys in one Windows shortcut chord (4 modifiers + 1 primary key).
+pub const MAX_SIMULTANEOUS_SHORTCUT_KEYS: usize = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictSeverity {
+    /// OS-reserved, core editing shortcut, or duplicate of another Murmur shortcut.
+    High,
+    /// Commonly claimed by Windows shell, IME, browsers, PowerToys, or IDEs.
+    Warning,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotkeyConflict {
+    pub severity: ConflictSeverity,
+    pub message: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
@@ -32,12 +51,12 @@ pub enum HotkeyAction {
 pub enum PassiveInputEvent {
     /// User pressed `Win+Shift+S` or `PrintScreen` — prepare pill for screenshot!
     ScreenshotTriggered,
-    /// User physically typed a key or clicked the mouse while dictation is active.
-    /// `ended_with_whitespace` is `true` for Space/Enter/Tab/Backspace/Arrows/MouseClick,
-    /// `false` for normal characters.
+    /// User physically typed a key or clicked/navigated the mouse while dictation is active.
+    /// `is_caret_navigation` is `true` for clicks and Arrow/Home/End/PageUp/PageDown keys.
     UserManualEdit {
         ended_with_whitespace: bool,
         is_mouse_click: bool,
+        is_caret_navigation: bool,
     },
 }
 
@@ -54,9 +73,257 @@ enum Cmd {
     Shutdown,
 }
 
+/// Normalize human-typed shortcut syntax (e.g. `"RightAlt"`, `"RAlt"`, `"Control + Shift + Space"`,
+/// `"Mouse4"`, `"Win + H"`) into canonical Windows `handy-keys` notation and validate it.
+pub fn parse_and_normalize_hotkey(raw: &str) -> Result<(Hotkey, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Shortcut cannot be empty"));
+    }
+
+    let mut mapped_parts: Vec<String> = Vec::new();
+    for raw_part in trimmed.split('+') {
+        let p = raw_part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let low = p.to_ascii_lowercase().replace([' ', '-', '_'], "");
+        let canon = match low.as_str() {
+            "rightalt" | "ralt" | "altright" | "altgr" | "rightoption" | "ropt" => "AltRight",
+            "leftalt" | "lalt" | "altleft" | "leftoption" | "lopt" => "AltLeft",
+            "rightctrl" | "rctrl" | "ctrlright" | "rightcontrol" => "CtrlRight",
+            "leftctrl" | "lctrl" | "ctrlleft" | "leftcontrol" => "CtrlLeft",
+            "rightshift" | "rshift" | "shiftright" => "ShiftRight",
+            "leftshift" | "lshift" | "shiftleft" => "ShiftLeft",
+            "rightwin" | "rwin" | "winright" | "rightcmd" | "rightsuper" | "rightmeta" => {
+                "WinRight"
+            }
+            "leftwin" | "lwin" | "winleft" | "leftcmd" | "leftsuper" | "leftmeta" => "WinLeft",
+            "ctrl" | "control" => "Ctrl",
+            "alt" | "opt" | "option" => "Alt",
+            "shift" => "Shift",
+            "win" | "windows" | "super" | "meta" | "cmd" | "command" => "Win",
+            "esc" | "escape" => "Escape",
+            "space" | "spacebar" => "Space",
+            "enter" | "return" => "Return",
+            "del" | "delete" => "Delete",
+            "bs" | "backspace" => "Backspace",
+            "ins" | "insert" => "Insert",
+            "pgup" | "pageup" => "PageUp",
+            "pgdn" | "pagedown" => "PageDown",
+            "caps" | "capslock" => "CapsLock",
+            "scroll" | "scrolllock" => "ScrollLock",
+            "pause" | "break" => "Pause",
+            "mouse4" | "mousex1" | "xbutton1" | "backbutton" => "MouseX1",
+            "mouse5" | "mousex2" | "xbutton2" | "forwardbutton" => "MouseX2",
+            "mousemiddle" | "middleclick" => "MouseMiddle",
+            _ => p,
+        };
+        mapped_parts.push(canon.to_string());
+    }
+
+    if mapped_parts.len() > MAX_SIMULTANEOUS_SHORTCUT_KEYS {
+        return Err(anyhow!(
+            "At most {MAX_SIMULTANEOUS_SHORTCUT_KEYS} simultaneous keys (4 modifiers + 1 key) are supported"
+        ));
+    }
+
+    let joined = mapped_parts.join("+");
+    let hk = joined
+        .parse::<Hotkey>()
+        .map_err(|e| anyhow!("Invalid shortcut '{raw}': {e}"))?;
+    let formatted = format_windows_hotkey(hk.modifiers, hk.key);
+    Ok((hk, formatted))
+}
+
+/// Inspect a shortcut for internal duplicates, well-known Windows/app conflicts, or live
+/// OS `RegisterHotKey` ownership by another running application.
+pub fn analyze_hotkey_conflict(
+    binding: &str,
+    other_murmur_binding: &str,
+    probe_os: bool,
+) -> Option<HotkeyConflict> {
+    let trimmed = binding.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Ok((hk, canon)) = parse_and_normalize_hotkey(trimmed) else {
+        return Some(HotkeyConflict {
+            severity: ConflictSeverity::High,
+            message: "Unrecognized key syntax (e.g. Ctrl+Shift+Space, AltRight, F8)".into(),
+        });
+    };
+
+    if !other_murmur_binding.trim().is_empty()
+        && let Ok((other_hk, _)) = parse_and_normalize_hotkey(other_murmur_binding)
+        && hk == other_hk
+    {
+        return Some(HotkeyConflict {
+            severity: ConflictSeverity::High,
+            message: "Already assigned to Murmur's other shortcut".into(),
+        });
+    }
+
+    // Bare printable character keys without modifiers break normal typing everywhere!
+    if hk.modifiers.is_empty()
+        && let Some(key) = hk.key
+    {
+        let ks = key.to_string();
+        let is_single_alnum = ks.len() == 1 && ks.bytes().all(|b| b.is_ascii_alphanumeric());
+        let is_typing_key = matches!(
+            ks.as_str(),
+            "Space" | "Return" | "Tab" | "Backspace" | "Delete" | "Escape"
+        );
+        if is_single_alnum || is_typing_key {
+            return Some(HotkeyConflict {
+                severity: ConflictSeverity::High,
+                message: format!(
+                    "Bare '{ks}' blocks normal typing — add a modifier (e.g. Ctrl+Shift+{ks}) or use F8 / AltRight"
+                ),
+            });
+        }
+    }
+
+    let low = canon.to_ascii_lowercase();
+    let known: Option<(ConflictSeverity, &'static str)> = match low.as_str() {
+        "ctrl+alt+delete" => Some((ConflictSeverity::High, "Reserved by Windows Security (SAS)")),
+        "win+l" => Some((ConflictSeverity::High, "Reserved by Windows Lock Screen")),
+        "alt+tab" | "alt+shift+tab" => Some((ConflictSeverity::High, "Windows app switcher")),
+        "alt+f4" => Some((ConflictSeverity::High, "Closes the active Windows application")),
+        "ctrl+shift+escape" => Some((ConflictSeverity::High, "Windows Task Manager")),
+        "ctrl+c" | "ctrl+v" | "ctrl+x" | "ctrl+z" | "ctrl+y" | "ctrl+a" | "ctrl+s" | "ctrl+f"
+        | "ctrl+w" | "ctrl+t" | "ctrl+n" | "ctrl+p" => Some((
+            ConflictSeverity::High,
+            "Core Windows/app editing shortcut — pick a combo with Shift/Alt or F-key",
+        )),
+        "ctrl+space" => Some((
+            ConflictSeverity::Warning,
+            "Commonly clashes with Windows IME toggle and VS Code IntelliSense",
+        )),
+        "alt+space" => Some((
+            ConflictSeverity::Warning,
+            "Clashes with Windows window menu, PowerToys Run, or launcher apps",
+        )),
+        "win+space" => Some((
+            ConflictSeverity::Warning,
+            "Reserved by Windows keyboard layout switcher",
+        )),
+        "win+h" => Some((
+            ConflictSeverity::Warning,
+            "Clashes with built-in Windows Voice Typing",
+        )),
+        "win+shift+s" => Some((
+            ConflictSeverity::Warning,
+            "Clashes with Windows Snipping Tool",
+        )),
+        "win+v" | "win+d" | "win+e" | "win+r" | "win+tab" => Some((
+            ConflictSeverity::Warning,
+            "Clashes with built-in Windows Shell shortcut",
+        )),
+        "f1" => Some((ConflictSeverity::Warning, "Opens Help in most apps")),
+        "f5" => Some((ConflictSeverity::Warning, "Refreshes browsers and runs debuggers")),
+        "f11" => Some((ConflictSeverity::Warning, "Toggles fullscreen in browsers")),
+        "f12" => Some((ConflictSeverity::Warning, "Opens browser Developer Tools")),
+        _ => None,
+    };
+
+    if let Some((severity, msg)) = known {
+        return Some(HotkeyConflict {
+            severity,
+            message: msg.to_string(),
+        });
+    }
+
+    // Live Windows OS probe: detect if ANOTHER running process registered this combo via RegisterHotKey!
+    if probe_os && is_hotkey_claimed_by_other_os_app(hk) {
+        return Some(HotkeyConflict {
+            severity: ConflictSeverity::Warning,
+            message: "Currently claimed by another running Windows app — may clash or fire in elevated windows".into(),
+        });
+    }
+
+    None
+}
+
+#[cfg(windows)]
+fn is_hotkey_claimed_by_other_os_app(hk: Hotkey) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey,
+    };
+    let Some(key) = hk.key else {
+        return false;
+    };
+    let Some(vk) = handy_key_to_vk(&key.to_string()) else {
+        return false;
+    };
+    let mut fs_mods: u32 = MOD_NOREPEAT;
+    if hk.modifiers.intersects(Modifiers::CTRL) {
+        fs_mods |= MOD_CONTROL;
+    }
+    if hk.modifiers.intersects(Modifiers::OPT) {
+        fs_mods |= MOD_ALT;
+    }
+    if hk.modifiers.intersects(Modifiers::SHIFT) {
+        fs_mods |= MOD_SHIFT;
+    }
+    if hk.modifiers.intersects(Modifiers::CMD) {
+        fs_mods |= MOD_WIN;
+    }
+    const PROBE_ID: i32 = 0x5B4D;
+    unsafe {
+        if RegisterHotKey(std::ptr::null_mut(), PROBE_ID, fs_mods, vk) != 0 {
+            UnregisterHotKey(std::ptr::null_mut(), PROBE_ID);
+            false
+        } else {
+            // ERROR_HOTKEY_ALREADY_REGISTERED (1409) means another app/shell owns this chord!
+            let err = windows_sys::Win32::Foundation::GetLastError();
+            err == 1409
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn is_hotkey_claimed_by_other_os_app(_hk: Hotkey) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn handy_key_to_vk(key_name: &str) -> Option<u32> {
+    if key_name.len() == 1 {
+        let b = key_name.as_bytes()[0];
+        if b.is_ascii_uppercase() || b.is_ascii_digit() {
+            return Some(b as u32);
+        }
+    }
+    if let Some(num) = key_name.strip_prefix('F')
+        && let Ok(n) = num.parse::<u32>()
+        && (1..=24).contains(&n)
+    {
+        return Some(0x70 + n - 1);
+    }
+    match key_name {
+        "Space" => Some(0x20),
+        "Return" => Some(0x0D),
+        "Tab" => Some(0x09),
+        "Backspace" => Some(0x08),
+        "Delete" => Some(0x2E),
+        "Insert" => Some(0x2D),
+        "Home" => Some(0x24),
+        "End" => Some(0x23),
+        "PageUp" => Some(0x21),
+        "PageDown" => Some(0x22),
+        "Escape" => Some(0x1B),
+        "Pause" => Some(0x13),
+        "ScrollLock" => Some(0x91),
+        "CapsLock" => Some(0x14),
+        _ => None,
+    }
+}
+
 pub struct GlobalHotkeyService {
     tx: Mutex<Sender<Cmd>>,
     capturing: Arc<AtomicBool>,
+    suspended: Arc<AtomicBool>,
     capture_preview: Arc<Mutex<String>>,
     #[cfg(windows)]
     observer: Option<win_input_observer::PassiveObserver>,
@@ -73,6 +340,10 @@ impl GlobalHotkeyService {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let init_str = initial_binding.to_string();
         let init_note_str = initial_note_binding.to_string();
+        let capturing = Arc::new(AtomicBool::new(false));
+        let capturing_thread = Arc::clone(&capturing);
+        let suspended = Arc::new(AtomicBool::new(false));
+        let suspended_thread = Arc::clone(&suspended);
 
         thread::Builder::new()
             .name("global-hotkey".into())
@@ -89,28 +360,28 @@ impl GlobalHotkeyService {
                 let mut note_dictation_id: Option<HotkeyId> = None;
                 let mut escape_id: Option<HotkeyId> = None;
 
-                if let Ok(hk) = init_str.parse::<Hotkey>() {
+                if let Ok((hk, canon)) = parse_and_normalize_hotkey(&init_str) {
                     match manager.register(hk) {
                         Ok(id) => {
                             dictation_id = Some(id);
-                            log::info!("Registered global hotkey: {init_str}");
+                            log::info!("Registered global hotkey: {canon}");
                         }
-                        Err(e) => log::warn!("Could not register initial hotkey '{init_str}': {e}"),
+                        Err(e) => log::warn!("Could not register initial hotkey '{canon}': {e}"),
                     }
                 }
                 if !init_note_str.trim().is_empty()
-                    && !init_note_str.eq_ignore_ascii_case(&init_str)
-                    && let Ok(hk) = init_note_str.parse::<Hotkey>()
+                    && let Ok((hk, canon)) = parse_and_normalize_hotkey(&init_note_str)
+                    && parse_and_normalize_hotkey(&init_str)
+                        .map(|(main_hk, _)| main_hk != hk)
+                        .unwrap_or(true)
                 {
                     match manager.register(hk) {
                         Ok(id) => {
                             note_dictation_id = Some(id);
-                            log::info!("Registered Quick Note hotkey: {init_note_str}");
+                            log::info!("Registered Quick Note hotkey: {canon}");
                         }
                         Err(e) => {
-                            log::warn!(
-                                "Could not register Quick Note hotkey '{init_note_str}': {e}"
-                            );
+                            log::warn!("Could not register Quick Note hotkey '{canon}': {e}");
                         }
                     }
                 }
@@ -118,6 +389,12 @@ impl GlobalHotkeyService {
 
                 loop {
                     while let Some(ev) = manager.try_recv() {
+                        // Never fire dictation actions while recording or typing a new shortcut!
+                        if capturing_thread.load(Ordering::Acquire)
+                            || suspended_thread.load(Ordering::Acquire)
+                        {
+                            continue;
+                        }
                         let ev_at = Instant::now();
                         if Some(ev.id) == dictation_id {
                             match ev.state {
@@ -152,17 +429,16 @@ impl GlobalHotkeyService {
                             if let Some(old) = dictation_id.take() {
                                 let _ = manager.unregister(old);
                             }
-                            let res = binding
-                                .parse::<Hotkey>()
-                                .map_err(|e| anyhow!("Invalid hotkey '{binding}': {e}"))
-                                .and_then(|hk| {
+                            let res = parse_and_normalize_hotkey(&binding)
+                                .and_then(|(hk, canon)| {
                                     manager
                                         .register(hk)
-                                        .map_err(|e| anyhow!("Register '{binding}' failed: {e}"))
+                                        .map_err(|e| anyhow!("Register '{canon}' failed: {e}"))
+                                        .map(|id| (id, canon))
                                 })
-                                .map(|id| {
+                                .map(|(id, canon)| {
                                     dictation_id = Some(id);
-                                    log::info!("Updated global hotkey: {binding}");
+                                    log::info!("Updated global hotkey: {canon}");
                                 });
                             let _ = reply.send(res);
                         }
@@ -173,17 +449,20 @@ impl GlobalHotkeyService {
                             let res = if binding.trim().is_empty() {
                                 Ok(())
                             } else {
-                                binding
-                                    .parse::<Hotkey>()
-                                    .map_err(|e| anyhow!("Invalid Quick Note hotkey '{binding}': {e}"))
-                                    .and_then(|hk| {
-                                        manager.register(hk).map_err(|e| {
-                                            anyhow!("Register Quick Note hotkey '{binding}' failed: {e}")
-                                        })
+                                parse_and_normalize_hotkey(&binding)
+                                    .and_then(|(hk, canon)| {
+                                        manager
+                                            .register(hk)
+                                            .map_err(|e| {
+                                                anyhow!(
+                                                    "Register Quick Note hotkey '{canon}' failed: {e}"
+                                                )
+                                            })
+                                            .map(|id| (id, canon))
                                     })
-                                    .map(|id| {
+                                    .map(|(id, canon)| {
                                         note_dictation_id = Some(id);
-                                        log::info!("Updated Quick Note hotkey: {binding}");
+                                        log::info!("Updated Quick Note hotkey: {canon}");
                                     })
                             };
                             let _ = reply.send(res);
@@ -191,13 +470,15 @@ impl GlobalHotkeyService {
                         Ok(Cmd::SetEscapeArmed(arm)) => {
                             if arm && escape_id.is_none() {
                                 if let Ok(esc) = "Escape".parse::<Hotkey>()
-                                    && let Ok(id) = manager.register(esc) {
-                                        escape_id = Some(id);
-                                    }
-                            } else if !arm
-                                && let Some(id) = escape_id.take() {
-                                    let _ = manager.unregister(id);
+                                    && let Ok(id) = manager.register(esc)
+                                {
+                                    escape_id = Some(id);
                                 }
+                            } else if !arm
+                                && let Some(id) = escape_id.take()
+                            {
+                                let _ = manager.unregister(id);
+                            }
                         }
                         Ok(Cmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -226,7 +507,8 @@ impl GlobalHotkeyService {
 
         Ok(Self {
             tx: Mutex::new(cmd_tx),
-            capturing: Arc::new(AtomicBool::new(false)),
+            capturing,
+            suspended,
             capture_preview: Arc::new(Mutex::new(String::new())),
             #[cfg(windows)]
             observer,
@@ -261,8 +543,6 @@ impl GlobalHotkeyService {
             .map_err(|_| anyhow!("No reply from hotkey service"))?
     }
 
-    /// Arm/disarm the global `Escape` cancel shortcut AND toggle active dictation
-    /// manual-input/mouse observation (zero mouse-hook overhead when idle!).
     pub fn set_escape_armed(&self, armed: bool) {
         let _ = self.tx.lock().send(Cmd::SetEscapeArmed(armed));
         #[cfg(windows)]
@@ -271,8 +551,6 @@ impl GlobalHotkeyService {
         }
     }
 
-    /// Inform the passive observer of the floating pill HWND so clicks on the pill
-    /// itself don't count as manual textbox clicks.
     pub fn set_overlay_hwnd(&self, hwnd: isize) {
         #[cfg(windows)]
         if let Some(ref obs) = self.observer {
@@ -286,24 +564,24 @@ impl GlobalHotkeyService {
         self.capturing.load(Ordering::Relaxed)
     }
 
-    /// Live preview string of currently held keys during shortcut recording (e.g. `"Ctrl+Alt+…"`).
+    /// Suspend active global hotkey firing (e.g. while typing a custom shortcut in Settings).
+    pub fn set_suspended(&self, suspend: bool) {
+        self.suspended.store(suspend, Ordering::SeqCst);
+    }
+
     pub fn capture_preview_text(&self) -> String {
         self.capture_preview.lock().clone()
     }
 
-    /// Cancel an active shortcut recording cleanly.
     pub fn cancel_capture(&self) {
         self.capturing.store(false, Ordering::SeqCst);
         self.capture_preview.lock().clear();
     }
 
-    /// Capture ANY pressed key combination (multi-modifier + key, function key, single key,
-    /// or modifier-only chord released cleanly) for Settings UI hotkey rebinding!
-    ///
-    /// Unlike naive keydown capture (which exits on the first `Ctrl` keydown before you can
-    /// finish pressing `Ctrl+Shift+D`), this waits through modifier presses, displays live
-    /// held modifiers, and commits immediately on any non-modifier key (or on full release
-    /// if a modifier-only combo was held). Pressing bare `Escape` cancels.
+    /// Capture ANY pressed key combination (multi-modifier + key up to 5 simultaneous keys,
+    /// function key, single key, mouse side button, or modifier-only chord released cleanly).
+    /// Suspends active Murmur hotkey firing while recording (and across a short drain grace)
+    /// so pressing existing bindings never starts dictation accidentally.
     pub fn capture_next_hotkey(
         &self,
         on_progress: Arc<dyn Fn() + Send + Sync>,
@@ -324,60 +602,59 @@ impl GlobalHotkeyService {
 
                 if let Ok(listener) = KeyboardListener::new() {
                     let deadline = std::time::Instant::now() + Duration::from_secs(12);
+                    let mut captured_done = false;
                     while capturing.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
                         while let Some(ev) = listener.try_recv() {
                             if ev.is_key_down {
                                 if let Ok(hk) = ev.as_hotkey() {
                                     if let Some(key) = hk.key {
-                                        // Bare Escape cancels cleanly; Ctrl/Alt+Escape or any other combo commits!
                                         if hk.modifiers.is_empty()
                                             && key.to_string().eq_ignore_ascii_case("Escape")
                                         {
-                                            capturing.store(false, Ordering::SeqCst);
                                             result = None;
+                                            captured_done = true;
                                             break;
                                         }
                                         let norm_mods = normalize_either_side_modifiers(hk.modifiers);
                                         let formatted = format_windows_hotkey(norm_mods, Some(key));
                                         result = Some(formatted);
-                                        capturing.store(false, Ordering::SeqCst);
+                                        captured_done = true;
                                         break;
                                     } else if !hk.modifiers.is_empty() {
-                                        // Pure modifier held so far — keep waiting for the main key!
                                         let bits = hk.modifiers.bits().count_ones();
                                         let disp = format_windows_hotkey(
-                                            normalize_either_side_modifiers(hk.modifiers),
+                                            if bits == 1 {
+                                                hk.modifiers
+                                            } else {
+                                                normalize_either_side_modifiers(hk.modifiers)
+                                            },
                                             None,
                                         );
                                         if bits >= max_mod_bits {
                                             max_mod_bits = bits;
-                                            best_mod_only = Some(format_windows_hotkey(
-                                                if bits == 1 {
-                                                    hk.modifiers
-                                                } else {
-                                                    normalize_either_side_modifiers(hk.modifiers)
-                                                },
-                                                None,
-                                            ));
+                                            best_mod_only = Some(disp.clone());
                                         }
                                         *preview.lock() = format!("{disp}+…");
                                         on_progress();
                                     }
                                 }
                             } else if ev.modifiers.is_empty() && best_mod_only.is_some() {
-                                // All keys released after holding a modifier-only chord (e.g. Ctrl+Win or Right Alt)!
                                 result = best_mod_only.take();
-                                capturing.store(false, Ordering::SeqCst);
+                                captured_done = true;
                                 break;
                             }
                         }
-                        if !capturing.load(Ordering::SeqCst) {
+                        if captured_done || !capturing.load(Ordering::SeqCst) {
                             break;
                         }
                         thread::sleep(Duration::from_millis(12));
                     }
                 }
                 preview.lock().clear();
+                // Keep `capturing == true` for a brief drain window so `global-hotkey`'s
+                // 5 ms loop flushes any queued Pressed/Released events from the recorded chord
+                // before re-enabling normal dictation firing!
+                thread::sleep(Duration::from_millis(140));
                 capturing.store(false, Ordering::SeqCst);
                 on_captured(result);
             })
@@ -393,7 +670,6 @@ impl GlobalHotkeyService {
     }
 }
 
-/// Convert side-specific flags (`CtrlLeft`) into ergonomic either-side flags (`Ctrl`) for multi-key combos.
 fn normalize_either_side_modifiers(m: Modifiers) -> Modifiers {
     let mut out = Modifiers::empty();
     if m.intersects(Modifiers::CTRL) {
@@ -414,8 +690,6 @@ fn normalize_either_side_modifiers(m: Modifiers) -> Modifiers {
     out
 }
 
-/// Format a `handy-keys` hotkey using natural Windows labels (`Alt`, `Win`, `Ctrl`, `Shift`)
-/// that parse cleanly back via `str::parse::<Hotkey>()`.
 fn format_windows_hotkey(mods: Modifiers, key: Option<handy_keys::Key>) -> String {
     let mut parts: Vec<String> = Vec::new();
     if mods.contains(Modifiers::CTRL) {
@@ -483,8 +757,6 @@ mod win_input_observer {
     static DICTATION_ACTIVE: AtomicBool = AtomicBool::new(false);
     static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
     static CALLBACK_SLOT: OnceLock<Mutex<Option<PassiveCallback>>> = OnceLock::new();
-    /// Dedicated non-blocking channel so `WH_KEYBOARD_LL` & `WH_MOUSE_LL` NEVER acquire
-    /// `CALLBACK_SLOT` / `LiveTyper` / disk logger locks synchronously inside Windows' input hook!
     static ASYNC_EDIT_TX: OnceLock<std::sync::mpsc::Sender<PassiveInputEvent>> = OnceLock::new();
 
     pub struct PassiveObserver {
@@ -502,10 +774,30 @@ mod win_input_observer {
                     .name("murmur-input-dispatch".into())
                     .spawn(move || {
                         while let Ok(ev) = rx.recv() {
-                            // Coalesce burst typing/click notifications while preserving latest state
+                            // Preserve any caret-navigation/mouse flag when coalescing bursts!
                             let mut latest = ev;
                             while let Ok(next) = rx.try_recv() {
-                                latest = next;
+                        if let (
+                            PassiveInputEvent::UserManualEdit {
+                                is_mouse_click: prev_mouse,
+                                is_caret_navigation: prev_nav,
+                                ..
+                            },
+                            PassiveInputEvent::UserManualEdit {
+                                ended_with_whitespace,
+                                is_mouse_click,
+                                is_caret_navigation,
+                            },
+                        ) = (latest, next)
+                        {
+                            latest = PassiveInputEvent::UserManualEdit {
+                                ended_with_whitespace,
+                                is_mouse_click: prev_mouse || is_mouse_click,
+                                is_caret_navigation: prev_nav || is_caret_navigation,
+                            };
+                        } else {
+                            latest = next;
+                        }
                             }
                             if let Some(slot) = CALLBACK_SLOT.get() {
                                 let cb = slot.lock().clone();
@@ -594,8 +886,6 @@ mod win_input_observer {
         }
     }
 
-    /// Non-blocking off-hook dispatch for `UserManualEdit` so keyboard/mouse hooks always
-    /// return to Windows in <0.01 ms with ZERO typing or window-switching lag!
     fn emit_async(ev: PassiveInputEvent) {
         if let Some(tx) = ASYNC_EDIT_TX.get() {
             let _ = tx.send(ev);
@@ -614,8 +904,6 @@ mod win_input_observer {
             let injected = (info.flags & LLKHF_INJECTED) != 0
                 || info.dwExtraInfo == MURMUR_EXTRA_INFO;
 
-            // 1. Passive screenshot capture trigger (PrintScreen or Win+Shift+S)!
-            //    Fires synchronously in <0.05 ms BEFORE Windows Snipping Tool captures!
             let is_screenshot = vk == VK_SNAPSHOT
                 || (vk == b'S' as u16
                     && unsafe {
@@ -626,8 +914,6 @@ mod win_input_observer {
                 emit_sync(PassiveInputEvent::ScreenshotTriggered);
             }
 
-            // 2. While dictation is active, observe real physical user typing so LiveTyper
-            //    seals its anchor and NEVER backspaces over manual user edits!
             if !injected && DICTATION_ACTIVE.load(Ordering::Relaxed) {
                 let is_pure_modifier = matches!(
                     vk,
@@ -650,16 +936,41 @@ mod win_input_observer {
                         || key_down(VK_LWIN)
                         || key_down(VK_RWIN)
                 };
-                // Ignore pure modifiers and command shortcuts (like Ctrl+Space stop or Alt+Tab!)
                 if !is_pure_modifier && !ctrl_or_alt_or_win {
-                    let ended_with_ws = matches!(
+                    let is_nav = matches!(
                         vk,
-                        VK_SPACE
-                            | VK_RETURN
-                            | VK_TAB
-                            | VK_BACK
-                            | VK_DELETE
-                            | VK_LEFT
+                        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT
+                    );
+                    let is_field_switch = vk == VK_TAB;
+                    let ended_with_ws = is_nav
+                        || matches!(vk, VK_SPACE | VK_RETURN | VK_TAB | VK_BACK | VK_DELETE);
+                    emit_async(PassiveInputEvent::UserManualEdit {
+                        ended_with_whitespace: ended_with_ws,
+                        is_mouse_click: is_field_switch,
+                        is_caret_navigation: is_nav,
+                    });
+                } else if ctrl_or_alt_or_win
+                    && matches!(vk, 0x56 | 0x58 | 0x5A | 0x41 | VK_BACK | VK_DELETE)
+                {
+                    // Ctrl+V/X/Z/A, Ctrl+Backspace, Ctrl+Delete edit text -> seal anchor cleanly
+                    emit_async(PassiveInputEvent::UserManualEdit {
+                        ended_with_whitespace: true,
+                        is_mouse_click: false,
+                        is_caret_navigation: false,
+                    });
+                } else if ctrl_or_alt_or_win
+                    && matches!(vk, 0x54 | 0x57 | 0x4C | VK_TAB)
+                {
+                    // Ctrl+T / Ctrl+W / Ctrl+L / Ctrl+Tab switch browser tabs or focus address bar
+                    emit_async(PassiveInputEvent::UserManualEdit {
+                        ended_with_whitespace: true,
+                        is_mouse_click: true,
+                        is_caret_navigation: false,
+                    });
+                } else if ctrl_or_alt_or_win
+                    && matches!(
+                        vk,
+                        VK_LEFT
                             | VK_RIGHT
                             | VK_UP
                             | VK_DOWN
@@ -667,16 +978,13 @@ mod win_input_observer {
                             | VK_END
                             | VK_PRIOR
                             | VK_NEXT
-                    );
-                    emit_async(PassiveInputEvent::UserManualEdit {
-                        ended_with_whitespace: ended_with_ws,
-                        is_mouse_click: false,
-                    });
-                } else if ctrl_or_alt_or_win && matches!(vk, 0x56 | 0x58 | 0x5A | 0x41) {
-                    // User pasted, cut, undid, or selected all manually -> protect immediately!
+                    )
+                {
+                    // Ctrl+Arrow / Ctrl+Home / Ctrl+PageUp/Down moves cursor mid-paragraph!
                     emit_async(PassiveInputEvent::UserManualEdit {
                         ended_with_whitespace: true,
                         is_mouse_click: false,
+                        is_caret_navigation: true,
                     });
                 }
             }
@@ -692,7 +1000,6 @@ mod win_input_observer {
             let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
             let pt: POINT = info.pt;
 
-            // Ignore clicks inside our own floating indicator (those are Stop/Discard/Drag controls!)
             let mut on_pill = false;
             let pill_h = OVERLAY_HWND.load(Ordering::Relaxed);
             if pill_h != 0 {
@@ -719,9 +1026,63 @@ mod win_input_observer {
                 emit_async(PassiveInputEvent::UserManualEdit {
                     ended_with_whitespace: true,
                     is_mouse_click: true,
+                    is_caret_navigation: true,
                 });
             }
         }
         unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_shortcut_parser_handles_human_aliases_and_rejects_excess_keys() {
+        let (_, c1) = parse_and_normalize_hotkey("RightAlt").unwrap();
+        assert_eq!(c1, "AltRight");
+
+        let (_, c2) = parse_and_normalize_hotkey("control + shift + space").unwrap();
+        assert_eq!(c2, "Ctrl+Shift+Space");
+
+        let (_, c3) = parse_and_normalize_hotkey("Ctrl+Alt+Shift+Win+F9").unwrap();
+        assert_eq!(c3, "Ctrl+Alt+Shift+Win+F9");
+
+        let (_, c4) = parse_and_normalize_hotkey("Mouse4").unwrap();
+        assert_eq!(c4, "MouseX1");
+
+        // 6 keys exceeds the Windows 4-modifier + 1-key simultaneous limit
+        assert!(parse_and_normalize_hotkey("Ctrl+Alt+Shift+Win+A+B").is_err());
+    }
+
+    #[test]
+    fn conflict_detector_flags_os_app_and_internal_clashes() {
+        // Internal clash
+        let dup = analyze_hotkey_conflict("Ctrl+Shift+Space", "ctrl+shift+space", false).unwrap();
+        assert_eq!(dup.severity, ConflictSeverity::High);
+
+        // Bare letter blocks typing
+        let bare = analyze_hotkey_conflict("K", "", false).unwrap();
+        assert_eq!(bare.severity, ConflictSeverity::High);
+
+        // OS / IDE / IME clashes
+        assert_eq!(
+            analyze_hotkey_conflict("Ctrl+Space", "", false).unwrap().severity,
+            ConflictSeverity::Warning
+        );
+        assert_eq!(
+            analyze_hotkey_conflict("Ctrl+C", "", false).unwrap().severity,
+            ConflictSeverity::High
+        );
+        assert_eq!(
+            analyze_hotkey_conflict("Win+L", "", false).unwrap().severity,
+            ConflictSeverity::High
+        );
+
+        // Clean recommended shortcuts have no built-in clashes
+        assert!(analyze_hotkey_conflict(RECOMMENDED_DICTATION_HOTKEY, RECOMMENDED_NOTE_HOTKEY, false).is_none());
+        assert!(analyze_hotkey_conflict("AltRight", RECOMMENDED_NOTE_HOTKEY, false).is_none());
+        assert!(analyze_hotkey_conflict("F8", RECOMMENDED_NOTE_HOTKEY, false).is_none());
     }
 }

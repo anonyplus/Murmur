@@ -124,35 +124,182 @@ const COHERE_LANGS: &[(&str, &str)] = &[
     ("vi", "Vietnamese"),
 ];
 
-const WHISPER_LANGS: &[(&str, &str)] = &[
-    ("auto", "Auto-detect (99 langs)"),
-    ("en", "English"),
+/// Complete Whisper ISO-639 language list (Cantonese requires the v3 tokenizer).
+pub const WHISPER_LANGS: &[(&str, &str)] = &[
+    ("auto", "Auto-detect"),
+    ("af", "Afrikaans"),
+    ("sq", "Albanian"),
+    ("am", "Amharic"),
     ("ar", "Arabic"),
-    ("es", "Spanish"),
-    ("fr", "French"),
-    ("de", "German"),
-    ("it", "Italian"),
-    ("pt", "Portuguese"),
-    ("ru", "Russian"),
+    ("hy", "Armenian"),
+    ("as", "Assamese"),
+    ("az", "Azerbaijani"),
+    ("ba", "Bashkir"),
+    ("eu", "Basque"),
+    ("be", "Belarusian"),
+    ("bn", "Bengali"),
+    ("bs", "Bosnian"),
+    ("br", "Breton"),
+    ("bg", "Bulgarian"),
+    ("my", "Burmese"),
+    ("yue", "Cantonese"),
+    ("ca", "Catalan"),
     ("zh", "Chinese"),
-    ("ja", "Japanese"),
-    ("ko", "Korean"),
-    ("hi", "Hindi"),
-    ("tr", "Turkish"),
-    ("ur", "Urdu"),
-    ("fa", "Persian"),
+    ("hr", "Croatian"),
+    ("cs", "Czech"),
+    ("da", "Danish"),
     ("nl", "Dutch"),
+    ("en", "English"),
+    ("et", "Estonian"),
+    ("fo", "Faroese"),
+    ("fi", "Finnish"),
+    ("fr", "French"),
+    ("gl", "Galician"),
+    ("ka", "Georgian"),
+    ("de", "German"),
+    ("el", "Greek"),
+    ("gu", "Gujarati"),
+    ("ht", "Haitian Creole"),
+    ("ha", "Hausa"),
+    ("haw", "Hawaiian"),
+    ("he", "Hebrew"),
+    ("hi", "Hindi"),
+    ("hu", "Hungarian"),
+    ("is", "Icelandic"),
+    ("id", "Indonesian"),
+    ("it", "Italian"),
+    ("ja", "Japanese"),
+    ("jw", "Javanese"),
+    ("kn", "Kannada"),
+    ("kk", "Kazakh"),
+    ("km", "Khmer"),
+    ("ko", "Korean"),
+    ("lo", "Lao"),
+    ("la", "Latin"),
+    ("lv", "Latvian"),
+    ("ln", "Lingala"),
+    ("lt", "Lithuanian"),
+    ("lb", "Luxembourgish"),
+    ("mk", "Macedonian"),
+    ("mg", "Malagasy"),
+    ("ms", "Malay"),
+    ("ml", "Malayalam"),
+    ("mt", "Maltese"),
+    ("mi", "Maori"),
+    ("mr", "Marathi"),
+    ("mn", "Mongolian"),
+    ("ne", "Nepali"),
+    ("no", "Norwegian"),
+    ("nn", "Norwegian Nynorsk"),
+    ("oc", "Occitan"),
+    ("ps", "Pashto"),
+    ("fa", "Persian"),
     ("pl", "Polish"),
+    ("pt", "Portuguese"),
+    ("pa", "Punjabi"),
+    ("ro", "Romanian"),
+    ("ru", "Russian"),
+    ("sa", "Sanskrit"),
+    ("sr", "Serbian"),
+    ("sn", "Shona"),
+    ("sd", "Sindhi"),
+    ("si", "Sinhala"),
+    ("sk", "Slovak"),
+    ("sl", "Slovenian"),
+    ("so", "Somali"),
+    ("es", "Spanish"),
+    ("su", "Sundanese"),
+    ("sw", "Swahili"),
+    ("sv", "Swedish"),
+    ("tl", "Tagalog"),
+    ("tg", "Tajik"),
+    ("ta", "Tamil"),
+    ("tt", "Tatar"),
+    ("te", "Telugu"),
+    ("th", "Thai"),
+    ("bo", "Tibetan"),
+    ("tr", "Turkish"),
+    ("tk", "Turkmen"),
+    ("uk", "Ukrainian"),
+    ("ur", "Urdu"),
+    ("uz", "Uzbek"),
+    ("vi", "Vietnamese"),
+    ("cy", "Welsh"),
+    ("yi", "Yiddish"),
+    ("yo", "Yoruba"),
 ];
+
+/// Nemotron 3.5 multilingual decoder expects a region-qualified locale code.
+pub fn nemotron_locale(code: &str) -> Option<&'static str> {
+    match code {
+        "ar" => Some("ar-AR"),
+        "bg" => Some("bg-BG"),
+        "cs" => Some("cs-CZ"),
+        "da" => Some("da-DK"),
+        "de" => Some("de-DE"),
+        "en" => Some("en-US"),
+        "es" => Some("es-US"),
+        "et" => Some("et-EE"),
+        "fi" => Some("fi-FI"),
+        "fr" => Some("fr-FR"),
+        "hi" => Some("hi-IN"),
+        "hr" => Some("hr-HR"),
+        "hu" => Some("hu-HU"),
+        "it" => Some("it-IT"),
+        "ja" => Some("ja-JP"),
+        "ko" => Some("ko-KR"),
+        "nl" => Some("nl-NL"),
+        "no" => Some("nb-NO"),
+        "pl" => Some("pl-PL"),
+        "pt" => Some("pt-BR"),
+        "ro" => Some("ro-RO"),
+        "ru" => Some("ru-RU"),
+        "sk" => Some("sk-SK"),
+        "sv" => Some("sv-SE"),
+        "tr" => Some("tr-TR"),
+        "uk" => Some("uk-UA"),
+        "vi" => Some("vi-VN"),
+        "zh" => Some("zh-CN"),
+        _ => None,
+    }
+}
+
+/// True when `model` can transcribe the given ISO language `code`.
+pub fn supports_language(model: &ModelSpec, code: &str) -> bool {
+    if model.family == ModelFamily::Whisper {
+        return code != "auto"
+            && WHISPER_LANGS.iter().any(|&(c, _)| c == code)
+            && (code != "yue" || model.id.starts_with("whisper-large-v3"));
+    }
+    if model.id.starts_with("nemotron-3.5-") {
+        return nemotron_locale(code).is_some();
+    }
+    model.lang_codes.contains(&code)
+}
+
+/// Concise language-coverage badge for a model (e.g. `"Multilingual · 14 langs"`,
+/// `"Multilingual · 99 langs"`, `"Multilingual · 4 langs"`, or `"Single-lang pack"`).
+pub fn multilingual_badge_label(model: &ModelSpec) -> Option<String> {
+    if model.family == ModelFamily::Whisper {
+        return Some("Multilingual · 99 langs".into());
+    }
+    if model.id.starts_with("nemotron-3.5-") {
+        return Some("Multilingual · 28 langs".into());
+    }
+    if model.lang_codes.len() > 1 {
+        return Some(format!("Multilingual · {} langs", model.lang_codes.len()));
+    }
+    None
+}
 
 pub fn family_meta(family: ModelFamily) -> &'static FamilyMeta {
     match family {
         ModelFamily::TinyAsr => &FamilyMeta {
             family: ModelFamily::TinyAsr,
             name: "TinyASR",
-            tagline: "~31 MB / language  ·  ~50× RT AVX2  ·  Live Streaming  ·  Native Hotwords",
-            description: "Upstream pure-Rust streaming engine (dkaraush/tinyasr · GPL-3.0) with ~31 MB on-demand language packs fetched from TelegramMessenger/TinyASR. Download only the languages you speak.",
-            size_range: "30–37 MB / lang",
+            tagline: "Live streaming  ·  Per-language packs (~31 MB each)  ·  Hotwords",
+            description: "Modular streaming engine. Each ~31 MB pack adds offline recognition for its listed languages (no languages are bundled until you download a pack). Install 2+ packs to switch languages automatically.",
+            size_range: "30–37 MB / pack",
             variant_noun: "Language Pack",
             supports_translate: false,
             supports_language_pin: false,
@@ -164,8 +311,8 @@ pub fn family_meta(family: ModelFamily) -> &'static FamilyMeta {
         ModelFamily::Parakeet => &FamilyMeta {
             family: ModelFamily::Parakeet,
             name: "NVIDIA Parakeet",
-            tagline: "EN & 25 European Langs  ·  3.99% EN WER  ·  Live Streaming (Unified)",
-            description: "NVIDIA's fastest high-accuracy ASR family — pick ultra-light 110M, live-streaming Unified EN 0.6B, or 25-language European TDT v3 in Q4 or Q8 precision.",
+            tagline: "English or 25 European languages  ·  Live streaming (Unified)",
+            description: "Built-in languages depend on variant: 110M & Unified 0.6B support English natively; TDT v3 includes 25 European languages in one download (no separate language packs needed).",
             size_range: "86–705 MB",
             variant_noun: "Model Variant",
             supports_translate: false,
@@ -178,8 +325,8 @@ pub fn family_meta(family: ModelFamily) -> &'static FamilyMeta {
         ModelFamily::Cohere => &FamilyMeta {
             family: ModelFamily::Cohere,
             name: "Cohere Transcribe",
-            tagline: "14 Languages (EN, AR, EU, CJK)  ·  Best Accuracy/MB  ·  Verbatim / Clean",
-            description: "Exceptional multilingual punctuation and accuracy across English, Arabic, European, and East Asian languages — from 319 MB Nano to full 2B and Arabic specialist.",
+            tagline: "14 languages built in (EN, AR, EU, CJK)  ·  Verbatim / Clean style",
+            description: "Built-in support for 14 languages (English, Arabic, French, German, Spanish, Italian, Portuguese, Dutch, Polish, Greek, Japanese, Chinese, Korean, Vietnamese) in one download, plus an Arabic-focused variant.",
             size_range: "319 MB–1.49 GB",
             variant_noun: "Model Variant",
             supports_translate: false,
@@ -192,8 +339,8 @@ pub fn family_meta(family: ModelFamily) -> &'static FamilyMeta {
         ModelFamily::Canary => &FamilyMeta {
             family: ModelFamily::Canary,
             name: "NVIDIA Canary",
-            tagline: "4–25 European Langs  ·  Speech-to-English Translation  ·  Q4 / Q8",
-            description: "Multilingual European encoder-decoder that transcribes natively OR translates spoken German, French, Spanish, and 20+ EU languages directly into English.",
+            tagline: "4–25 European languages built in  ·  Translate to English",
+            description: "Built-in support for 4 languages (180M: EN, DE, ES, FR) or 25 European languages (1B v2) in one file, with optional speech-to-English translation.",
             size_range: "133 MB–1.09 GB",
             variant_noun: "Model Variant",
             supports_translate: true,
@@ -206,8 +353,8 @@ pub fn family_meta(family: ModelFamily) -> &'static FamilyMeta {
         ModelFamily::Nemotron => &FamilyMeta {
             family: ModelFamily::Nemotron,
             name: "NVIDIA Nemotron",
-            tagline: "32 Languages + Auto LID  ·  Native Low-Latency Live Streaming",
-            description: "Purpose-built real-time streaming transducer for instant live textbox dictation across 32 languages or ultra-low-latency English.",
+            tagline: "English or 32 languages built in  ·  Live streaming",
+            description: "Real-time streaming models with either English-only or 32 built-in languages and automatic language detection in a single file (no extra language packs needed).",
             size_range: "453–716 MB",
             variant_noun: "Model Variant",
             supports_translate: false,
@@ -220,8 +367,8 @@ pub fn family_meta(family: ModelFamily) -> &'static FamilyMeta {
         ModelFamily::Moonshine => &FamilyMeta {
             family: ModelFamily::Moonshine,
             name: "Moonshine Streaming",
-            tagline: "Compact English Live Streaming  ·  Q8_0 Precision  ·  Fast CPU",
-            description: "Compact real-time streaming English models tuned for low-latency CPU dictation — Tiny (48 MB), Small (189 MB), and Medium (282 MB).",
+            tagline: "English built in  ·  Compact live streaming",
+            description: "Lightweight English-only streaming models in Tiny (48 MB), Small (189 MB), and Medium (282 MB) sizes.",
             size_range: "48–282 MB",
             variant_noun: "Model Variant",
             supports_translate: false,
@@ -234,8 +381,8 @@ pub fn family_meta(family: ModelFamily) -> &'static FamilyMeta {
         ModelFamily::Whisper => &FamilyMeta {
             family: ModelFamily::Whisper,
             name: "OpenAI Whisper",
-            tagline: "99 Languages  ·  Translate-to-English  ·  Tiny through Large v3 Turbo",
-            description: "The universal 99-language fallback with built-in speech-to-English translation — scale smoothly from 42 MB Tiny up to Large v3 Turbo.",
+            tagline: "99 languages built in  ·  Translate to English",
+            description: "Single-file multilingual models with 99 built-in languages and speech-to-English translation (no separate language packs needed), from 42 MB Tiny up to Large v3 Turbo.",
             size_range: "42–845 MB",
             variant_noun: "Model Variant",
             supports_translate: true,
@@ -716,7 +863,7 @@ pub const GGUF_MODELS: &[ModelSpec] = &[
         family: ModelFamily::Parakeet,
         name: "Parakeet TDT-CTC 110M · Q4_K_M",
         short_chip: "110M EN · Q4",
-        subtitle: "Ultra-lightweight English · fast CPU",
+        subtitle: "Compact English · fast on CPU",
         engine: EngineKind::TranscribeCpp,
         filename: "parakeet-tdt_ctc-110m-Q4_K_M.gguf",
         download_url: "https://huggingface.co/handy-computer/parakeet-tdt_ctc-110m-gguf/resolve/main/parakeet-tdt_ctc-110m-Q4_K_M.gguf",
@@ -920,9 +1067,9 @@ pub const GGUF_MODELS: &[ModelSpec] = &[
     ModelSpec {
         id: "cohere-transcribe-2.0-q4",
         family: ModelFamily::Cohere,
-        name: "Cohere Transcribe 2.0 (2B Flagship) · Q4_K_M",
+        name: "Cohere Transcribe 2.0 (2B) · Q4_K_M",
         short_chip: "2.0 2B · Q4",
-        subtitle: "Full 2B flagship accuracy · 14 languages",
+        subtitle: "2B multilingual accuracy · 14 languages",
         engine: EngineKind::TranscribeCpp,
         filename: "cohere-transcribe-2.0-Q4_K_M.gguf",
         download_url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/main/cohere-transcribe-2.0-Q4_K_M.gguf",
@@ -946,7 +1093,7 @@ pub const GGUF_MODELS: &[ModelSpec] = &[
         family: ModelFamily::Cohere,
         name: "Cohere Transcribe Arabic Specialist · Q4_K_M",
         short_chip: "Arabic 2B · Q4",
-        subtitle: "Dedicated Arabic & dialect flagship",
+        subtitle: "Dedicated 2B Arabic & dialects",
         engine: EngineKind::TranscribeCpp,
         filename: "cohere-transcribe-arabic-07-2026-Q4_K_M.gguf",
         download_url: "https://huggingface.co/handy-computer/cohere-transcribe-arabic-07-2026-gguf/resolve/main/cohere-transcribe-arabic-07-2026-Q4_K_M.gguf",
@@ -1126,7 +1273,7 @@ pub const GGUF_MODELS: &[ModelSpec] = &[
         family: ModelFamily::Nemotron,
         name: "Nemotron Speech Streaming EN 0.6B · Q4_K_M",
         short_chip: "Speech EN · Q4",
-        subtitle: "Ultra-low-latency English Live Streaming",
+        subtitle: "Low-latency English Live Streaming",
         engine: EngineKind::TranscribeCpp,
         filename: "nemotron-speech-streaming-en-0.6b-Q4_K_M.gguf",
         download_url: "https://huggingface.co/handy-computer/nemotron-speech-streaming-en-0.6b-gguf/resolve/main/nemotron-speech-streaming-en-0.6b-Q4_K_M.gguf",
@@ -1172,7 +1319,7 @@ pub const GGUF_MODELS: &[ModelSpec] = &[
         family: ModelFamily::Moonshine,
         name: "Moonshine Streaming Tiny · Q8_0",
         short_chip: "Tiny · Q8",
-        subtitle: "48 MB · Ultra-fast Live Streaming English",
+        subtitle: "48 MB · Fast Live Streaming English",
         engine: EngineKind::TranscribeCpp,
         filename: "moonshine-streaming-tiny-Q8_0.gguf",
         download_url: "https://huggingface.co/handy-computer/moonshine-streaming-tiny-gguf/resolve/main/moonshine-streaming-tiny-Q8_0.gguf",
@@ -1328,7 +1475,7 @@ pub const GGUF_MODELS: &[ModelSpec] = &[
         family: ModelFamily::Whisper,
         name: "Whisper Large v3 Turbo (99 Langs) · Q4_K_M",
         short_chip: "Large v3 Turbo · Q4",
-        subtitle: "511 MB · Fast 99-language flagship + Translate → EN",
+        subtitle: "511 MB · Fast 99-language model + Translate → EN",
         engine: EngineKind::TranscribeCpp,
         filename: "whisper-large-v3-turbo-Q4_K_M.gguf",
         download_url: "https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf/resolve/main/whisper-large-v3-turbo-Q4_K_M.gguf",
@@ -1571,7 +1718,7 @@ impl DownloadManager {
     }
 
     pub fn has_active_downloads(&self) -> bool {
-        !self.active.lock().is_empty()
+        self.active.lock().values().any(|a| !a.progress.finished)
     }
 
     pub fn progress_snapshot(&self) -> HashMap<String, DownloadProgress> {
@@ -1709,7 +1856,10 @@ fn run_model_download(
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(60 * 30))
-        .user_agent("Murmur/0.1 (Portable Local Rust ASR)")
+        .user_agent(format!(
+            "Murmur/{} (Local Rust ASR)",
+            env!("CARGO_PKG_VERSION")
+        ))
         .build()?;
 
     if spec.engine == EngineKind::TinyAsr

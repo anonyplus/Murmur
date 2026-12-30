@@ -394,6 +394,35 @@ impl OverlayPosition {
     }
 }
 
+/// Configurable compact status chip rendered below (or above when bottom-anchored) the
+/// floating dictation indicator to show live working/typing/paused states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum OverlayStatusChipMode {
+    /// Show status chip automatically when working, typing, or paused (default).
+    #[default]
+    Auto,
+    /// Show status chip during listening as well as working/typing/paused states.
+    Always,
+    /// Hide the status chip (show only the indicator waveform).
+    Off,
+}
+
+impl OverlayStatusChipMode {
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::Always, Self::Off];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Auto => 0,
+            Self::Always => 1,
+            Self::Off => 2,
+        }
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or(Self::Auto)
+    }
+}
+
 /// Visual form factor for the floating live dictation status indicator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum OverlayStyle {
@@ -501,10 +530,11 @@ pub struct AppSettings {
     pub config_version: u32,
     /// Active primary model ID (`tinyasr-en`, `parakeet-unified-en-0.6b`, etc.).
     pub active_model_id: String,
-    /// When true and both an English model & `tinyasr-ar` are installed, TinyLID
-    /// automatically detects EN vs AR and routes each utterance without switching!
+    /// Enable TinyLID automatic language switching across installed models/packs.
     pub auto_bilingual_en_ar: bool,
-    /// Minimum TinyLID confidence (0.45..=0.90) to route to Arabic.
+    /// Preferred primary language for the active model (`""` = model default).
+    pub guided_language: String,
+    /// Minimum TinyLID confidence (0.45..=0.90) to switch away from primary language.
     pub lid_arabic_threshold: f32,
     /// Stream recognized words live directly into the focused textbox while speaking!
     pub live_stream_to_textbox: bool,
@@ -553,8 +583,6 @@ pub struct AppSettings {
     pub close_to_tray: bool,
     /// Start hidden in the system tray (for silent background startup).
     pub start_in_tray: bool,
-    /// Appearance mode: legacy compatibility field (`theme_mode` drives System/Dark/Light cleanly).
-    pub appearance_mode: usize,
     /// Theme preference: follow Windows system theme, or force Dark / Light mode.
     pub theme_mode: ThemeMode,
     /// Dark canvas (`true`) vs Light canvas (`false`) when forced.
@@ -567,10 +595,6 @@ pub struct AppSettings {
     pub liquidity: f32,
     /// Animation speed multiplier across UI springs and the floating indicator (`0.5` relaxed .. `2.0` snappy, default `1.0`).
     pub animation_speed: f32,
-    /// Legacy refraction field kept for JSON compatibility.
-    pub refraction_strength: f32,
-    /// Always defaulted to calm reduced motion (kept in JSON only for backwards compatibility).
-    pub reduce_motion: bool,
     /// Show the floating live status indicator during dictation.
     pub show_overlay: bool,
     /// Visual style for the floating live status indicator (`Pill`, `EdgeBar`, `Notch`, `CompactOrb`).
@@ -581,6 +605,8 @@ pub struct AppSettings {
     /// Dragging during a dictation moves it temporarily for that transcript only; the next
     /// dictation always appears cleanly at this chosen position.
     pub overlay_position: OverlayPosition,
+    /// Compact status chip shown below/above the floating indicator (`Auto`, `Always`, `Off`).
+    pub overlay_status_chip: OverlayStatusChipMode,
     /// Permanently hide the floating indicator from screenshots, Snipping Tool & screen shares (`WDA_EXCLUDEFROMCAPTURE`).
     pub hide_overlay_from_screenshots: bool,
     /// History display layout (`Grid`, `List`, or `Compact`).
@@ -603,11 +629,12 @@ impl Default for AppSettings {
             config_version: 5,
             active_model_id: "tinyasr-en".into(),
             auto_bilingual_en_ar: true,
+            guided_language: String::new(),
             lid_arabic_threshold: 0.58,
             live_stream_to_textbox: true,
             live_streaming_preview: true,
-            hotkey: "Ctrl+Space".into(),
-            note_hotkey: "Ctrl+Alt+Space".into(),
+            hotkey: crate::hotkey::RECOMMENDED_DICTATION_HOTKEY.into(),
+            note_hotkey: crate::hotkey::RECOMMENDED_NOTE_HOTKEY.into(),
             activation_mode: ActivationMode::HoldOrToggle,
             mic_device: None,
             min_duration_ms: 260,
@@ -631,19 +658,17 @@ impl Default for AppSettings {
             auto_update_mode: AutoUpdateMode::Notify,
             close_to_tray: true,
             start_in_tray: false,
-            appearance_mode: 0,
             theme_mode: ThemeMode::System,
             dark_mode: true,
             color_theme: ColorTheme::Monochrome,
             glass_tint: 0.30,
             liquidity: 0.72,
             animation_speed: 1.0,
-            refraction_strength: 1.0,
-            reduce_motion: true,
             show_overlay: true,
             overlay_style: OverlayStyle::Pill,
             overlay_scale: 1.0,
             overlay_position: OverlayPosition::TopCenter,
+            overlay_status_chip: OverlayStatusChipMode::Auto,
             hide_overlay_from_screenshots: false,
             history_layout: HistoryLayout::Grid,
             quick_note: QuickNoteAppearance::default(),
@@ -656,6 +681,26 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Select a model directly and restore its own default language behavior.
+    pub fn select_model(&mut self, id: impl Into<String>) {
+        self.active_model_id = id.into();
+        self.guided_language.clear();
+    }
+
+    /// Preferred language for `spec` when active, falling back to `spec.default_lang`.
+    pub fn primary_language(&self, spec: &crate::catalog::ModelSpec) -> &'static str {
+        if spec.id == self.active_model_id
+            && !self.guided_language.is_empty()
+            && crate::catalog::supports_language(spec, &self.guided_language)
+            && let Some(&(lang, _)) = crate::catalog::WHISPER_LANGS
+                .iter()
+                .find(|&&(code, _)| code == self.guided_language)
+        {
+            return lang;
+        }
+        spec.default_lang
+    }
+
     /// Resolve whether Dark Mode is currently active (honoring `ThemeMode::System`).
     pub fn effective_dark_mode(&self) -> bool {
         match self.theme_mode {
@@ -717,11 +762,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_use_reduced_motion_and_monochrome() {
+    fn defaults_use_monochrome_and_conflict_free_shortcuts() {
         let s = AppSettings::default();
-        assert!(s.reduce_motion);
         assert_eq!(s.color_theme, ColorTheme::Monochrome);
         assert!(s.custom_models.is_empty());
+        // Fresh default shortcuts must NEVER trigger Murmur's own conflict warning!
+        assert!(
+            crate::hotkey::analyze_hotkey_conflict(&s.hotkey, &s.note_hotkey, false).is_none(),
+            "Default hotkey '{}' must be conflict-free",
+            s.hotkey
+        );
+        assert!(
+            crate::hotkey::analyze_hotkey_conflict(&s.note_hotkey, &s.hotkey, false).is_none(),
+            "Default note hotkey '{}' must be conflict-free",
+            s.note_hotkey
+        );
     }
 
     #[test]

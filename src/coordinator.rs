@@ -13,7 +13,7 @@ use crate::catalog::DownloadManager;
 use crate::engine::{EngineManager, LivePreview, TranscriptionResult};
 use crate::history::{HistoryEntry, HistoryStore};
 use crate::hotkey::GlobalHotkeyService;
-use crate::live_typer::{LiveTyper, combine_live_text};
+use crate::live_typer::{FinalizeOutcome, LiveTyper, combine_live_text};
 use crate::overlay::FloatingOverlay;
 use crate::paste;
 use crate::portable::PortablePaths;
@@ -251,6 +251,7 @@ pub struct AppCore {
     ui_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     tray_cb: Mutex<Option<TrayCallback>>,
     exit_cb: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    open_models_cb: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     history_dirty: AtomicBool,
 }
 
@@ -296,6 +297,7 @@ impl AppCore {
                 settings.overlay_scale,
                 settings.animation_speed,
                 settings.overlay_position,
+                settings.overlay_status_chip,
                 settings.hide_overlay_from_screenshots,
                 // Click indicator body OR hover Stop (`■`): STOP & KEEP transcription cleanly!
                 Arc::new(move || {
@@ -408,6 +410,7 @@ impl AppCore {
             ui_wake: Mutex::new(None),
             tray_cb: Mutex::new(None),
             exit_cb: Mutex::new(None),
+            open_models_cb: Mutex::new(None),
             history_dirty: AtomicBool::new(true),
         });
         *core_weak.lock() = Some(Arc::downgrade(&core));
@@ -439,18 +442,28 @@ impl AppCore {
                 })
                 .ok();
 
-            // Quiet delayed GitHub Releases check (6 s after launch — zero startup delay!).
+            // Quiet delayed GitHub Releases check (6 s after launch, then every 4 hours — 0% CPU!).
             let upd_weak = Arc::downgrade(&core);
             std::thread::Builder::new()
                 .name("update-autocheck".into())
                 .spawn(move || {
                     std::thread::sleep(Duration::from_secs(6));
-                    let Some(c) = upd_weak.upgrade() else {
-                        return;
-                    };
-                    let mode = c.settings.lock().auto_update_mode;
-                    if mode != AutoUpdateMode::Off {
-                        c.check_for_updates(mode == AutoUpdateMode::Auto, false);
+                    loop {
+                        let Some(c) = upd_weak.upgrade() else {
+                            break;
+                        };
+                        let mode = c.settings.lock().auto_update_mode;
+                        if mode != AutoUpdateMode::Off {
+                            c.check_for_updates(mode == AutoUpdateMode::Auto, false);
+                        }
+                        drop(c);
+                        // Sleep in 60 s slices so shutdown exits promptly without holding strong ref.
+                        for _ in 0..240 {
+                            std::thread::sleep(Duration::from_secs(60));
+                            if upd_weak.strong_count() == 0 {
+                                return;
+                            }
+                        }
                     }
                 })
                 .ok();
@@ -486,12 +499,21 @@ impl AppCore {
     }
 
     /// Forward real physical user typing / mouse clicks to the active `LiveTyper`
-    /// so Murmur NEVER backspaces over the user's manual edits!
-    pub fn notify_user_manual_edit(&self, ended_with_whitespace: bool, is_mouse_click: bool) {
+    /// so Murmur never backspaces over manual edits or injects into a moved mid-paragraph caret.
+    pub fn notify_user_manual_edit(
+        &self,
+        ended_with_whitespace: bool,
+        is_mouse_click: bool,
+        is_caret_navigation: bool,
+    ) {
         if let Some(ref state) = *self.active.lock() {
-            state
-                .live_typer()
-                .on_user_manual_edit(ended_with_whitespace, is_mouse_click);
+            state.live_typer().on_user_manual_edit(
+                ended_with_whitespace,
+                is_mouse_click,
+                is_caret_navigation,
+            );
+            let hint = state.live_typer().status_hint();
+            self.overlay.set_status_text(hint);
         }
     }
 
@@ -509,14 +531,24 @@ impl AppCore {
         *self.exit_cb.lock() = Some(cb);
     }
 
+    pub fn set_open_models_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.open_models_cb.lock() = Some(cb);
+    }
+
     fn update_callbacks(self: &Arc<Self>) -> UpdateCallbacks {
         let c1 = Arc::clone(self);
         let c2 = Arc::clone(self);
         let c3 = Arc::clone(self);
         let c4 = Arc::clone(self);
+        let c5 = Arc::clone(self);
         UpdateCallbacks {
             wake_ui: Arc::new(move || c1.wake_ui()),
             on_notice: Arc::new(move |msg, is_err| c2.set_notice(msg, is_err)),
+            on_overlay_alert: Arc::new(move |msg, is_err| {
+                if c5.settings.lock().show_overlay {
+                    c5.overlay.show_toast(&msg, is_err, 4200);
+                }
+            }),
             can_auto_install: Arc::new(move || {
                 c3.ui_state.lock().stage == CoordinatorStage::Idle
             }),
@@ -589,6 +621,7 @@ impl AppCore {
             s.overlay_scale,
             s.animation_speed,
             s.overlay_position,
+            s.overlay_status_chip,
             s.hide_overlay_from_screenshots,
         );
         let dark = s.effective_dark_mode();
@@ -712,13 +745,17 @@ impl AppCore {
         let settings = self.settings.lock().clone();
         let Some(model_id) = self.engines.effective_model_id(&settings) else {
             self.trigger.lock().reset();
-            let msg = "No model installed — open Models to download TinyASR (31 MB)";
+            let msg = "No speech model downloaded — choose a model in Models to start dictating";
             self.set_notice(msg, true);
             if target == DictationTarget::QuickNote {
                 self.quick_note.show();
                 self.quick_note.set_recording_state(false, false, msg);
             } else if settings.show_overlay {
-                self.overlay.show_toast(msg, true, 3200);
+                self.overlay
+                    .show_toast("Download a model in Models to start dictating", true, 3800);
+            }
+            if let Some(cb) = self.open_models_cb.lock().clone() {
+                cb();
             }
             return;
         };
@@ -744,9 +781,13 @@ impl AppCore {
         // For Quick Note target: open & focus the floating scratchpad and disable external
         // Win32 SendInput typing so words stream exclusively into the Quick Note!
         let main_hwnd = self.main_hwnd.load(Ordering::Acquire);
-        let enable_external_typing =
-            target == DictationTarget::External && settings.live_stream_to_textbox;
-        let live_typer = Arc::new(LiveTyper::begin(enable_external_typing, main_hwnd));
+        let is_external = target == DictationTarget::External;
+        let enable_external_typing = is_external && settings.live_stream_to_textbox;
+        let live_typer = Arc::new(LiveTyper::begin_for_target(
+            enable_external_typing,
+            is_external,
+            main_hwnd,
+        ));
 
         if target == DictationTarget::QuickNote {
             self.quick_note.open_for_dictation();
@@ -792,8 +833,11 @@ impl AppCore {
             .spawn(move || {
                 // Start live streaming worker + off-audio-thread LiveTyper modifier flush tick.
                 let live_core = Arc::clone(&core);
+                let tick_core = Arc::clone(&core);
                 let typer_stream = Arc::clone(&live_typer);
                 let typer_tick = Arc::clone(&live_typer);
+                let stop_preview = Arc::clone(&live_stop);
+                let stop_tick = Arc::clone(&live_stop);
                 let (live_tx, live_join) = match core.engines.start_live_preview_worker(
                     &settings,
                     Arc::clone(&live_stop),
@@ -804,6 +848,11 @@ impl AppCore {
                             live_core.quick_note.update_live_text(&full_live);
                         } else {
                             typer_stream.update_live(&full_live);
+                            if !stop_preview.load(Ordering::Relaxed) {
+                                live_core
+                                    .overlay
+                                    .set_status_text(typer_stream.status_hint());
+                            }
                         }
                         {
                             let mut st = live_core.ui_state.lock();
@@ -816,6 +865,11 @@ impl AppCore {
                     }),
                     Arc::new(move || {
                         typer_tick.flush_if_modifiers_clear();
+                        if target == DictationTarget::External
+                            && !stop_tick.load(Ordering::Relaxed)
+                        {
+                            tick_core.overlay.set_status_text(typer_tick.status_hint());
+                        }
                     }),
                 ) {
                     Some((tx, handle)) => (Some(tx), Some(handle)),
@@ -1102,37 +1156,85 @@ impl AppCore {
                         }
 
                         core.ui_state.lock().stage = CoordinatorStage::Pasting;
+                        if settings.show_overlay {
+                            core.overlay.show_transcribing_with_status("Typing...");
+                        }
                         core.wake_ui();
 
-                        // If we already streamed live into the focused textbox, apply ONLY the
-                        // smooth final tail polish diff — NEVER re-paste `&tr.text` on top of
-                        // already-typed live text (prevents duplicate full-utterance pastes!).
-                        let delivered = if live_typer.has_typed() {
-                            if live_typer.finalize(&tr.text) {
-                                Ok(true)
-                            } else {
-                                let _ = paste::copy_to_clipboard(&tr.text);
-                                Ok(false)
-                            }
-                        } else if !live_typer.external_window_focused() {
-                            // User clicked Start/Stop inside Murmur's own dashboard -> copy cleanly
-                            // to clipboard instead of sending Ctrl+V into Murmur!
-                            let _ = paste::copy_to_clipboard(&tr.text);
-                            Ok(false)
-                        } else {
-                            // External textbox focused, no live chars emitted yet (e.g., short hold
-                            // Push-to-Talk or non-streaming model) -> deliver normally!
-                            paste::deliver_text(
+                        // Keep the indicator visible through ALL final diff typing / pasting AND
+                        // a brief queue-drain margin so the pill never hides while text is still
+                        // visibly appearing in the target app!
+                        let wait_core = Arc::clone(&core);
+                        let delivery_res = if live_typer.has_typed() {
+                            match live_typer.finalize(
                                 &tr.text,
                                 settings.paste_method,
                                 settings.restore_clipboard,
                                 settings.clipboard_restore_delay_ms,
-                            )
-                            .map(|()| true)
+                                move || {
+                                    wait_core
+                                        .overlay
+                                        .show_transcribing_with_status("Release Ctrl/Alt...");
+                                },
+                            ) {
+                                FinalizeOutcome::Delivered { injected_chars } => {
+                                    if injected_chars >= 10 {
+                                        let drain_ms = (injected_chars as u64 * 4).clamp(80, 380);
+                                        std::thread::sleep(Duration::from_millis(drain_ms));
+                                    }
+                                    Ok(None)
+                                }
+                                FinalizeOutcome::Detached {
+                                    text_to_copy,
+                                    reason,
+                                } => {
+                                    let _ = paste::copy_to_clipboard(&text_to_copy);
+                                    Ok(Some(reason))
+                                }
+                                FinalizeOutcome::NotTyped => Ok(None),
+                            }
+                        } else {
+                            match live_typer.external_target_ready_for_paste() {
+                                Err(reason) => {
+                                    let _ = paste::copy_to_clipboard(&tr.text);
+                                    Ok(Some(reason))
+                                }
+                                Ok(()) => {
+                                    // Avoid sending Ctrl+V into terminal windows (prints ^V); use DirectType there!
+                                    let effective_method = if live_typer.target_is_terminal()
+                                        && settings.paste_method == crate::settings::PasteMethod::CtrlV
+                                    {
+                                        crate::settings::PasteMethod::DirectType
+                                    } else {
+                                        settings.paste_method
+                                    };
+                                    let focus_guard = || live_typer.external_target_ready_for_paste().is_ok();
+                                    match paste::deliver_text_exact_checked(
+                                        tr.text.trim(),
+                                        effective_method,
+                                        settings.restore_clipboard,
+                                        settings.clipboard_restore_delay_ms,
+                                        Some(&focus_guard),
+                                    ) {
+                                        Ok(()) => {
+                                            let drain_ms = if effective_method
+                                                == crate::settings::PasteMethod::DirectType
+                                            {
+                                                (tr.text.chars().count() as u64 * 4).clamp(60, 380)
+                                            } else {
+                                                60
+                                            };
+                                            std::thread::sleep(Duration::from_millis(drain_ms));
+                                            Ok(None)
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                            }
                         };
 
-                        match delivered {
-                            Ok(true) => {
+                        match delivery_res {
+                            Ok(None) => {
                                 log::info!(
                                     "Transcription delivered (lang={}, chars={}, latency={} ms)",
                                     tr.language,
@@ -1146,23 +1248,16 @@ impl AppCore {
                                 );
                                 core.finish_to_idle(Some((info, false)), false);
                             }
-                            Ok(false) => {
+                            Ok(Some(reason)) => {
                                 log::info!(
-                                    "Transcription copied to clipboard & saved (lang={}, chars={}, latency={} ms)",
+                                    "Transcription copied to clipboard ({reason}; lang={}, chars={}, latency={} ms)",
                                     tr.language,
                                     tr.text.chars().count(),
                                     tr.latency_ms
                                 );
                                 core.finish_to_idle(
-                                    Some((
-                                        format!(
-                                            "Copied & saved ({} · {} ms)",
-                                            tr.language.to_uppercase(),
-                                            tr.latency_ms
-                                        ),
-                                        false,
-                                    )),
-                                    false,
+                                    Some((reason.to_string(), false)),
+                                    settings.show_overlay,
                                 );
                             }
                             Err(e) => {
