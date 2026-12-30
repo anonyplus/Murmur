@@ -12,12 +12,12 @@ use anyhow::{Result, anyhow};
 use handy_keys::{Hotkey, HotkeyId, HotkeyManager, HotkeyState, KeyboardListener, Modifiers};
 use parking_lot::Mutex;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Conflict-free recommended defaults for Windows.
+/// Recommended defaults for Windows. Other programs can claim either shortcut.
 pub const RECOMMENDED_DICTATION_HOTKEY: &str = "Ctrl+Shift+Space";
 pub const RECOMMENDED_NOTE_HOTKEY: &str = "Ctrl+Alt+Space";
 
@@ -320,9 +320,40 @@ fn handy_key_to_vk(key_name: &str) -> Option<u32> {
     }
 }
 
+// The listener owns the capture until queued key events have drained. A
+// cancelled listener must never save a result or clear a newer recording.
+#[derive(Default)]
+struct CaptureState(AtomicU8);
+
+impl CaptureState {
+    const IDLE: u8 = 0;
+    const RECORDING: u8 = 1;
+    const CANCELLED: u8 = 2;
+
+    fn begin(&self) -> bool {
+        self.0.compare_exchange(Self::IDLE, Self::RECORDING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    fn busy(&self) -> bool {
+        self.0.load(Ordering::Acquire) != Self::IDLE
+    }
+
+    fn recording(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::RECORDING
+    }
+
+    fn cancel(&self) {
+        let _ = self.0.compare_exchange(Self::RECORDING, Self::CANCELLED, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    fn finish(&self) -> bool {
+        self.0.swap(Self::IDLE, Ordering::AcqRel) == Self::RECORDING
+    }
+}
+
 pub struct GlobalHotkeyService {
     tx: Mutex<Sender<Cmd>>,
-    capturing: Arc<AtomicBool>,
+    capturing: Arc<CaptureState>,
     suspended: Arc<AtomicBool>,
     capture_preview: Arc<Mutex<String>>,
     #[cfg(windows)]
@@ -340,7 +371,7 @@ impl GlobalHotkeyService {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let init_str = initial_binding.to_string();
         let init_note_str = initial_note_binding.to_string();
-        let capturing = Arc::new(AtomicBool::new(false));
+        let capturing = Arc::new(CaptureState::default());
         let capturing_thread = Arc::clone(&capturing);
         let suspended = Arc::new(AtomicBool::new(false));
         let suspended_thread = Arc::clone(&suspended);
@@ -390,7 +421,7 @@ impl GlobalHotkeyService {
                 loop {
                     while let Some(ev) = manager.try_recv() {
                         // Never fire dictation actions while recording or typing a new shortcut!
-                        if capturing_thread.load(Ordering::Acquire)
+                        if capturing_thread.busy()
                             || suspended_thread.load(Ordering::Acquire)
                         {
                             continue;
@@ -561,7 +592,7 @@ impl GlobalHotkeyService {
     }
 
     pub fn is_capturing(&self) -> bool {
-        self.capturing.load(Ordering::Relaxed)
+        self.capturing.busy()
     }
 
     /// Suspend active global hotkey firing (e.g. while typing a custom shortcut in Settings).
@@ -574,7 +605,7 @@ impl GlobalHotkeyService {
     }
 
     pub fn cancel_capture(&self) {
-        self.capturing.store(false, Ordering::SeqCst);
+        self.capturing.cancel();
         self.capture_preview.lock().clear();
     }
 
@@ -587,13 +618,13 @@ impl GlobalHotkeyService {
         on_progress: Arc<dyn Fn() + Send + Sync>,
         on_captured: Arc<dyn Fn(Option<String>) + Send + Sync>,
     ) {
-        if self.capturing.swap(true, Ordering::SeqCst) {
+        if !self.capturing.begin() {
             return;
         }
         self.capture_preview.lock().clear();
         let capturing = Arc::clone(&self.capturing);
         let preview = Arc::clone(&self.capture_preview);
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("hotkey-capture".into())
             .spawn(move || {
                 let mut result: Option<String> = None;
@@ -603,7 +634,7 @@ impl GlobalHotkeyService {
                 if let Ok(listener) = KeyboardListener::new() {
                     let deadline = std::time::Instant::now() + Duration::from_secs(12);
                     let mut captured_done = false;
-                    while capturing.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                    while capturing.recording() && std::time::Instant::now() < deadline {
                         while let Some(ev) = listener.try_recv() {
                             if ev.is_key_down {
                                 if let Ok(hk) = ev.as_hotkey() {
@@ -644,7 +675,7 @@ impl GlobalHotkeyService {
                                 break;
                             }
                         }
-                        if captured_done || !capturing.load(Ordering::SeqCst) {
+                        if captured_done || !capturing.recording() {
                             break;
                         }
                         thread::sleep(Duration::from_millis(12));
@@ -655,10 +686,12 @@ impl GlobalHotkeyService {
                 // 5 ms loop flushes any queued Pressed/Released events from the recorded chord
                 // before re-enabling normal dictation firing!
                 thread::sleep(Duration::from_millis(140));
-                capturing.store(false, Ordering::SeqCst);
-                on_captured(result);
-            })
-            .ok();
+                on_captured(if capturing.finish() { result } else { None });
+            });
+        if let Err(error) = worker {
+            self.capturing.finish();
+            log::warn!("Could not start shortcut capture: {error}");
+        }
     }
 
     pub fn shutdown(&self) {
@@ -1037,6 +1070,20 @@ mod win_input_observer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_during_the_key_drain_discards_the_result() {
+        let state = super::CaptureState::default();
+        assert!(state.begin());
+        state.cancel();
+        assert!(!state.recording());
+        assert!(state.busy());
+        assert!(!state.begin());
+        assert!(!state.finish());
+        assert!(state.begin());
+        assert!(state.finish());
+        assert!(!state.busy());
+    }
 
     #[test]
     fn custom_shortcut_parser_handles_human_aliases_and_rejects_excess_keys() {

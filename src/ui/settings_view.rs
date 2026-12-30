@@ -30,7 +30,7 @@ use crate::ui::{
     studio_slider_id, studio_text_input, studio_toggle_id, subtle_surface_id, to_studio_palette,
 };
 use crate::updater::{BUILD_CHANNEL, UpdateStatus, current_build_label};
-use rust_glass::context::{Cursor, Sense};
+
 use rust_glass::prelude::*;
 use std::sync::Arc;
 
@@ -207,76 +207,6 @@ pub fn show(app: &mut MurmurApp, ui: &mut Ui) {
     }
 }
 
-/// Interactive fixed-width glass keycap readout — click to switch into direct typing mode.
-fn draw_shortcut_keycap(
-    ui: &mut Ui,
-    id_key: &str,
-    text: &str,
-    recording: bool,
-    disabled: bool,
-) -> Response {
-    let dark = ui.ctx.theme.dark;
-    let pal = active_palette(ui.ctx);
-    let accent = pal.accent;
-    let w = 152.0f32;
-    let h = 30.0f32;
-    let id = ui.make_id(("shortcut-keycap", id_key));
-    let rect = ui.allocate_fixed(vec2(w, h));
-    let r = ui.interact(id, rect, Sense::Click);
-    if r.hovered && !recording {
-        ui.ctx.cursor = Cursor::Pointer;
-        tooltip(ui.ctx, id, rect, "Click to type a custom shortcut directly");
-    }
-    let hov = ui
-        .ctx
-        .animate_bool(id.with("h"), r.hovered && !recording, anim_tuning(0.11));
-
-    let style = TextStyle::new(12.0)
-        .weight(if disabled {
-            Weight::Regular
-        } else {
-            Weight::Semibold
-        })
-        .truncate(w - 18.0);
-    let layout = ui.layout_text(text, &style);
-    let txt_col = if recording {
-        accent
-    } else if disabled {
-        ui.surface.secondary_color().fade(0.55)
-    } else {
-        ui.surface.text_color()
-    };
-
-    let mut p = ui.painter();
-    let fill = if recording {
-        accent.alpha(if dark { 0.16 } else { 0.12 })
-    } else {
-        pal.surface_tint.alpha(if dark {
-            0.055 + 0.03 * hov
-        } else {
-            0.050 + 0.025 * hov
-        })
-    };
-    let border = if recording {
-        accent.alpha(0.75)
-    } else {
-        pal.border_tint.alpha(if dark {
-            0.14 + 0.10 * hov
-        } else {
-            0.15 + 0.10 * hov
-        })
-    };
-    p.fill(rect, 6.0, fill);
-    p.stroke(rect, 6.0, if recording { 1.3 } else { 1.0 }, border);
-    let spec = Rect::from_min_size(
-        vec2(rect.min.x + 8.0, rect.min.y + 0.6),
-        vec2(rect.width() - 16.0, 1.0),
-    );
-    p.fill(spec, 0.0, pal.spec_tint.alpha(if dark { 0.14 } else { 0.65 }));
-    p.text_centered(rect, &layout, txt_col, 1.0);
-    r
-}
-
 /// Apply a user-recorded or user-typed shortcut, normalizing aliases and probing for OS clashes.
 #[allow(clippy::too_many_arguments)]
 fn apply_shortcut_binding(
@@ -381,18 +311,6 @@ fn shortcut_recorder_row(
     } else {
         String::new()
     };
-    let keycap_text = if capturing_this {
-        if live_preview.is_empty() {
-            "Press keys... (Esc)".to_string()
-        } else {
-            live_preview
-        }
-    } else if current.trim().is_empty() {
-        "Disabled".to_string()
-    } else {
-        current.clone()
-    };
-
     let mut want_apply_typed: Option<String> = None;
     let mut want_reset = false;
     let mut want_disable = false;
@@ -433,39 +351,27 @@ fn shortcut_recorder_row(
                 ui.ctx.request_relayout();
             }
         } else {
-            if draw_shortcut_keycap(
+            if studio_glass::studio_shortcut_id(
                 ui,
                 id_key,
-                &keycap_text,
+                if capturing_this {
+                    &live_preview
+                } else {
+                    current.as_str()
+                },
                 capturing_this,
-                !capturing_this && current.trim().is_empty(),
+                212.0,
             )
             .clicked()
-                && !is_capturing
-            {
-                if is_note {
-                    app.note_hotkey_text_buf = current.clone();
-                    app.hotkey_editing_note = true;
-                } else {
-                    app.hotkey_text_buf = current.clone();
-                    app.hotkey_editing_main = true;
-                }
-                ui.ctx.request_relayout();
-            }
-
-            let rec_lbl = if capturing_this { "Cancel" } else { "Record" };
-            let rec_style = if capturing_this {
-                MurmurBtn::Danger
-            } else {
-                MurmurBtn::Primary
-            };
-            if studio_button_id(ui, (id_key, "rec"), rec_lbl, rec_style, 68.0).clicked()
                 && let Some(hk) = app.core.hotkeys()
             {
                 if capturing_this {
                     hk.cancel_capture();
                     ui.ctx.request_repaint();
                 } else if !is_capturing {
+                    app.hotkey_editing_main = false;
+                    app.hotkey_editing_note = false;
+                    hk.set_suspended(false);
                     app.capturing_note_hotkey = is_note;
                     let core = Arc::clone(&app.core);
                     let hk_clone = Arc::clone(&hk);
@@ -531,13 +437,17 @@ fn shortcut_recorder_row(
                 }
             }
 
-            if studio_button_id(ui, (id_key, "type"), "Type", MurmurBtn::Quiet, 52.0).clicked()
-                && !is_capturing
+            if is_capturing {
+                return;
+            }
+            if studio_button_id(ui, (id_key, "type"), "Type keys", MurmurBtn::Quiet, 72.0).clicked()
             {
                 if is_note {
+                    app.hotkey_editing_main = false;
                     app.note_hotkey_text_buf = current.clone();
                     app.hotkey_editing_note = true;
                 } else {
+                    app.hotkey_editing_note = false;
                     app.hotkey_text_buf = current.clone();
                     app.hotkey_editing_main = true;
                 }
@@ -656,7 +566,7 @@ fn show_dictation_pane(
     );
     setting_hint(
         ui,
-        "Click Record to press any combo (up to 4 modifiers + 1 key, modifier-only like AltRight/Ctrl+Win, F-keys, or MouseX1/X2) — or click Type to enter key names directly. Recommended conflict-free defaults: Ctrl+Shift+Space and Ctrl+Alt+Space.",
+        "Click a shortcut, then press your keys. Esc cancels. Choose Type keys to enter names like AltRight, Ctrl+Shift+Space or MouseX1. Use up to 4 modifiers and one key.",
     );
 
     hairline(ui);

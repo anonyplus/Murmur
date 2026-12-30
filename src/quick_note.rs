@@ -3,7 +3,7 @@
 //! Designed for dedicated dictation directly into an editable scratchpad without injecting
 //! keystrokes into background apps:
 //! - Frameless Win11 DWM rounded-corner Studio Glass frame (`#0E1015` dark / `#F6F7FA` light)
-//!   with 1 px top specular catchlight, draggable header (`HTCAPTION`), 8-edge resize handles,
+//!   with a draggable header (`HTCAPTION`), 8-edge resize handles,
 //!   and per-monitor DPI scaling (`WM_DPICHANGED`).
 //! - Native Win32 multiline `"EDIT"` control with `"Segoe UI Variable Text"` typography,
 //!   automatic Arabic RTL + English LTR bidirectional alignment, `Ctrl+A` select all,
@@ -793,7 +793,7 @@ mod win32_note {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::Controls::{
-        EM_LIMITTEXT, EM_SCROLLCARET, EM_SETMARGINS, EM_SETSEL, WM_MOUSELEAVE,
+        EM_LIMITTEXT, EM_LINESCROLL, EM_SCROLLCARET, EM_SETMARGINS, EM_SETSEL, WM_MOUSELEAVE,
     };
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -815,10 +815,11 @@ mod win32_note {
         SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WA_INACTIVE,
         WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
         WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
-        WM_PAINT, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WNDPROC,
-        WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_RIGHT, WS_EX_RTLREADING, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
+        WM_NCDESTROY, WM_NCHITTEST, WM_NCPAINT, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT,
+        WM_SIZE, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED,
+        WS_EX_RIGHT, WS_EX_RTLREADING, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+        WS_VISIBLE,
     };
 
     pub const WM_NOTE_SYNC: u32 = WM_APP + 51;
@@ -905,8 +906,6 @@ mod win32_note {
         editor_fg: (u8, u8, u8),
         editor_border: (u8, u8, u8),
         divider: (u8, u8, u8),
-        catchlight: (u8, u8, u8),
-        dwm_border: (u8, u8, u8),
         text_primary: (u8, u8, u8),
         text_secondary: (u8, u8, u8),
         text_muted: (u8, u8, u8),
@@ -917,7 +916,7 @@ mod win32_note {
         btn_pressed_bg: (u8, u8, u8),
     }
 
-    fn build_palette(dark: bool, theme: ColorTheme, accent: (u8, u8, u8)) -> ThemePalette {
+    fn build_palette(dark: bool, theme: ColorTheme) -> ThemePalette {
         // Match Murmur's main Studio Glass dashboard palettes closely (subtle tonal depth,
         // calm obsidian/chalk backgrounds, crisp chamfered edges, zero harsh opaque boxes!).
         let frame_bg = match (theme, dark) {
@@ -938,8 +937,6 @@ mod win32_note {
                 editor_fg: (241, 244, 250),
                 editor_border: blend_rgb(frame_bg, (255, 255, 255), 0.095),
                 divider: blend_rgb(frame_bg, (255, 255, 255), 0.070),
-                catchlight: blend_rgb(frame_bg, (255, 255, 255), 0.24),
-                dwm_border: blend_rgb(blend_rgb(frame_bg, (255, 255, 255), 0.14), accent, 0.12),
                 text_primary: (243, 245, 250),
                 text_secondary: (152, 160, 176),
                 text_muted: (106, 114, 130),
@@ -957,8 +954,6 @@ mod win32_note {
                 editor_fg: (18, 22, 30),
                 editor_border: blend_rgb(frame_bg, (0, 0, 0), 0.095),
                 divider: blend_rgb(frame_bg, (0, 0, 0), 0.075),
-                catchlight: (255, 255, 255),
-                dwm_border: blend_rgb(blend_rgb(frame_bg, (0, 0, 0), 0.14), accent, 0.10),
                 text_primary: (18, 22, 30),
                 text_secondary: (84, 92, 108),
                 text_muted: (122, 130, 146),
@@ -971,7 +966,95 @@ mod win32_note {
         }
     }
 
+    unsafe fn create_editor(hwnd: HWND, font: HFONT) -> HWND {
+        unsafe {
+            let edit_cls = to_wide_null("EDIT");
+            let empty_str = to_wide_null("");
+            let edit_style = WS_CHILD
+                | WS_VISIBLE
+                | (ES_MULTILINE as u32)
+                | (ES_AUTOVSCROLL as u32)
+                | (ES_WANTRETURN as u32)
+                | (ES_NOHIDESEL as u32);
+            let edit_hwnd = CreateWindowExW(
+                0,
+                edit_cls.as_ptr(),
+                empty_str.as_ptr(),
+                edit_style,
+                0,
+                0,
+                100,
+                100,
+                hwnd,
+                ptr::null_mut(),
+                GetModuleHandleW(ptr::null()),
+                ptr::null(),
+            );
+
+            if !edit_hwnd.is_null() {
+                SendMessageW(edit_hwnd, WM_SETFONT, font as usize, 0);
+                // Remove Win32's default ~30 KB EDIT text limit.
+                SendMessageW(edit_hwnd, EM_LIMITTEXT, 0, 0);
+
+                // Subclass child EDIT for Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z / Ctrl+A support.
+                let proc_addr = edit_subclass_proc as *const () as isize;
+                let orig_proc = SetWindowLongPtrW(edit_hwnd, GWLP_WNDPROC, proc_addr);
+                let sub_data = Box::new(EditSubclassData {
+                    wheel_delta: 0,
+                    parent_hwnd: hwnd,
+                    orig_proc,
+                });
+                SetWindowLongPtrW(edit_hwnd, GWLP_USERDATA, Box::into_raw(sub_data) as isize);
+            }
+
+            edit_hwnd
+        }
+    }
+
+    #[test]
+    fn note_editor_scrolls_without_a_native_frame_or_scrollbar() {
+        use windows_sys::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW, WS_BORDER, WS_VSCROLL,
+        };
+        unsafe {
+            let parent = CreateWindowExW(
+                0,
+                to_wide_null("STATIC").as_ptr(),
+                ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                240,
+                120,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            );
+            assert!(!parent.is_null());
+            let edit = create_editor(parent, ptr::null_mut());
+            assert!(!edit.is_null());
+            assert_eq!(
+                GetWindowLongW(edit, GWL_STYLE) as u32 & (WS_BORDER | WS_VSCROLL),
+                0
+            );
+            SetWindowTextW(edit, to_wide_null(&"test\r\n".repeat(50)).as_ptr());
+            SendMessageW(edit, EM_LINESCROLL, 0, -100);
+            let first = || SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+            let half = (-60i16 as u16 as usize) << 16;
+            SendMessageW(edit, WM_MOUSEWHEEL, half, 0);
+            assert_eq!(first(), 0);
+            SendMessageW(edit, WM_MOUSEWHEEL, half, 0);
+            let mut lines = 3u32;
+            SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0);
+            assert_eq!(first() > 0, lines != 0);
+            DestroyWindow(parent);
+        }
+    }
+
     struct EditSubclassData {
+        wheel_delta: i32,
         parent_hwnd: HWND,
         orig_proc: isize,
     }
@@ -1010,6 +1093,50 @@ mod win32_note {
         let (parent_hwnd, orig_proc) = unsafe { ((*data_ptr).parent_hwnd, (*data_ptr).orig_proc) };
 
         match msg {
+            WM_MOUSEWHEEL => {
+                // The multiline EDIT has no scrollbar. Accumulate precision wheel deltas
+                // and preserve the user's Windows lines-per-notch setting.
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
+                };
+                let delta = unsafe { (*data_ptr).wheel_delta } + (wparam >> 16) as i16 as i32;
+                unsafe {
+                    (*data_ptr).wheel_delta = delta % 120;
+                }
+                let steps = delta / 120;
+                if steps != 0 {
+                    let mut lines = 3u32;
+                    unsafe {
+                        SystemParametersInfoW(
+                            SPI_GETWHEELSCROLLLINES,
+                            0,
+                            (&raw mut lines).cast(),
+                            0,
+                        );
+                        if lines == u32::MAX {
+                            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                                SB_PAGEDOWN, SB_PAGEUP, WM_VSCROLL,
+                            };
+                            for _ in 0..steps.unsigned_abs() {
+                                SendMessageW(
+                                    hwnd,
+                                    WM_VSCROLL,
+                                    if steps > 0 { SB_PAGEUP } else { SB_PAGEDOWN } as usize,
+                                    0,
+                                );
+                            }
+                        } else {
+                            SendMessageW(
+                                hwnd,
+                                EM_LINESCROLL,
+                                0,
+                                -(steps as isize) * lines as isize,
+                            );
+                        }
+                    }
+                }
+                return 0;
+            }
             WM_KEYDOWN => {
                 let ctrl = (unsafe { GetKeyState(VK_CONTROL as i32) } as u16 & 0x8000) != 0;
                 let shift = (unsafe { GetKeyState(VK_SHIFT as i32) } as u16 & 0x8000) != 0;
@@ -1176,7 +1303,7 @@ mod win32_note {
 
     impl WindowState {
         fn palette(&self) -> ThemePalette {
-            build_palette(self.dark_mode, self.color_theme, self.accent_rgb)
+            build_palette(self.dark_mode, self.color_theme)
         }
 
         fn header_buttons(&self, client_w: i32) -> [ButtonHit; 5] {
@@ -1287,7 +1414,7 @@ mod win32_note {
                     std::mem::size_of::<i32>() as u32,
                 );
 
-                let border_col: COLORREF = rgb_tuple(self.palette().dwm_border);
+                let border_col: COLORREF = 0xffff_fffe; // DWMWA_COLOR_NONE
                 let _ = DwmSetWindowAttribute(
                     self.hwnd,
                     DWMWA_BORDER_COLOR as u32,
@@ -1988,28 +2115,6 @@ mod win32_note {
                 FillRect(dc, &frame_rc, bg_brush);
                 DeleteObject(bg_brush);
 
-                // 2. Crisp Studio Glass outer rounded hairline frame + top specular catchlight
-                let outer_r = scale(self.appearance.corner_style.radius_px(), dpi);
-                if self.appearance.corner_style != QuickNoteCorner::Crisp {
-                    let pen = CreatePen(PS_SOLID, 1, rgb_tuple(pal.dwm_border));
-                    let old_p = SelectObject(dc, pen);
-                    let old_b = SelectObject(dc, GetStockObject(NULL_BRUSH));
-                    RoundRect(dc, 0, 0, w, h, outer_r * 2, outer_r * 2);
-                    SelectObject(dc, old_p);
-                    SelectObject(dc, old_b);
-                    DeleteObject(pen);
-                }
-                let catch_inset = outer_r.max(scale(14, dpi));
-                let catch_rc = RECT {
-                    left: catch_inset,
-                    top: 1,
-                    right: (w - catch_inset).max(catch_inset),
-                    bottom: 2,
-                };
-                let catch_brush = CreateSolidBrush(rgb_tuple(pal.catchlight));
-                FillRect(dc, &catch_rc, catch_brush);
-                DeleteObject(catch_brush);
-
                 // 3. Recessed rounded glass editor well matching Murmur's subtle_surface cards
                 let well_x = scale(12, dpi);
                 let well_top = header_h + scale(2, dpi);
@@ -2469,7 +2574,10 @@ mod win32_note {
     ) -> LRESULT {
         let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
 
-        if msg == WM_NCCALCSIZE && wparam != 0 {
+        if msg == WM_NCACTIVATE {
+            return 1;
+        }
+        if msg == WM_NCCALCSIZE || msg == WM_NCPAINT {
             // Suppress default Win32 titlebar while retaining DWM rounded corners & shadow.
             return 0;
         }
@@ -2898,47 +3006,10 @@ mod win32_note {
                 if d == 0 { 96 } else { d }
             };
 
-            let edit_cls = to_wide_null("EDIT");
-            let empty_str = to_wide_null("");
-            let edit_style = WS_CHILD
-                | WS_VISIBLE
-                | WS_VSCROLL
-                | (ES_MULTILINE as u32)
-                | (ES_AUTOVSCROLL as u32)
-                | (ES_WANTRETURN as u32)
-                | (ES_NOHIDESEL as u32);
-            let edit_hwnd = CreateWindowExW(
-                0,
-                edit_cls.as_ptr(),
-                empty_str.as_ptr(),
-                edit_style,
-                0,
-                0,
-                100,
-                100,
-                hwnd,
-                ptr::null_mut(),
-                hinst,
-                ptr::null(),
-            );
-
             let fonts = Fonts::create(dpi, appearance.font_size);
-            if !edit_hwnd.is_null() {
-                SendMessageW(edit_hwnd, WM_SETFONT, fonts.edit as usize, 0);
-                // Remove Win32's default ~30 KB EDIT text limit.
-                SendMessageW(edit_hwnd, EM_LIMITTEXT, 0, 0);
+            let edit_hwnd = create_editor(hwnd, fonts.edit);
 
-                // Subclass child EDIT for Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z / Ctrl+A support.
-                let proc_addr = edit_subclass_proc as *const () as isize;
-                let orig_proc = SetWindowLongPtrW(edit_hwnd, GWLP_WNDPROC, proc_addr);
-                let sub_data = Box::new(EditSubclassData {
-                    parent_hwnd: hwnd,
-                    orig_proc,
-                });
-                SetWindowLongPtrW(edit_hwnd, GWLP_USERDATA, Box::into_raw(sub_data) as isize);
-            }
-
-            let pal = build_palette(dark_mode, color_theme, accent_rgb);
+            let pal = build_palette(dark_mode, color_theme);
             let edit_bg_brush = CreateSolidBrush(rgb_tuple(pal.editor_bg));
 
             let state = Box::new(WindowState {
