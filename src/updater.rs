@@ -389,7 +389,12 @@ fn download_with_progress(
         }
     }
     file.flush()?;
-    Ok(format!("{:x}", hasher.finalize()))
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for b in hasher.finalize() {
+        write!(&mut hex, "{b:02x}")?;
+    }
+    Ok(hex)
 }
 
 fn fetch_update_for_channel(
