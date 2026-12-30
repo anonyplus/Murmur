@@ -128,23 +128,55 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
-          $notes = @(
+          $ver = "${{ steps.meta.outputs.version }}"
+
+          # Extract matching `## [<ver>]` section from CHANGELOG.md so every release ships full notes (see #13)
+          $changelogSection = ""
+          if (Test-Path ".\CHANGELOG.md") {
+            $lines = Get-Content -Path ".\CHANGELOG.md" -Encoding UTF8
+            $inSection = $false
+            $buf = @()
+            foreach ($line in $lines) {
+              if ($line -match "^## \[v?$([regex]::Escape($ver))\]") {
+                $inSection = $true
+                continue
+              }
+              if ($inSection -and $line -match "^## \[") {
+                break
+              }
+              if ($inSection) {
+                $buf += $line
+              }
+            }
+            $changelogSection = ($buf -join "`n").Trim()
+          }
+
+          if ($changelogSection -notmatch '(?m)^- .+') {
+            throw "Missing release notes for $tag. Add a versioned CHANGELOG.md section before publishing."
+          }
+
+          $header = @(
             "## Murmur $tag",
             "",
-            "Pure-Rust, 100% local Windows dictation studio with locked-anchor live textbox streaming, 4 resizable floating indicator styles, floating Quick Note scratchpad, 7 offline speech engine families + BYOM + OpenAI-compatible API mode, and editable domain vocabulary packs.",
+            "Local-first Windows dictation studio in Rust with focus-locked live textbox streaming, 4 resizable floating indicator styles, floating Quick Note scratchpad, 7 offline speech engine families + BYOM + OpenAI-compatible API mode, and editable vocabulary & spoken command packs."
+          )
+          $header += @("", $changelogSection)
+          $download = "https://github.com/${{ github.repository }}/releases/download/$tag"
+          $footer = @(
             "",
             "### Downloads",
-            "- **Windows Installer (``Murmur-$tag-windows-x64-setup.exe``)** — Standard installer (user or machine scope). Stores your settings, models, and history safely in ``%LOCALAPPDATA%\Murmur\Data`` across upgrades.",
-            "- **Portable Bundle (``Murmur-$tag-windows-x64-portable.zip``)** — Zero-install archive with ``portable.mode``. Extract anywhere (including USB drives); all state stays inside ``.\Data\``.",
-            "- **WinGet Manifests (``Murmur-$tag-winget-manifests.zip``)** — Ready-to-install / ready-to-submit Microsoft WinGet 1.9.0 package manifests (``anonyplus.Murmur``).",
-            "- **Checksums (``SHA256SUMS.txt``)** — SHA-256 hashes for all release binaries.",
+            "- **[Windows Installer]($download/Murmur-$tag-windows-x64-setup.exe)** — Standard installer (user or machine scope). Stores your settings, models, and history safely in ``%LOCALAPPDATA%\Murmur\Data`` across upgrades.",
+            "- **[Portable Bundle]($download/Murmur-$tag-windows-x64-portable.zip)** — Zero-install archive with ``portable.mode``. Extract anywhere (including USB drives); all state stays inside ``.\Data\``.",
+            "- **[WinGet Manifests]($download/Murmur-$tag-winget-manifests.zip)** — Validated Microsoft WinGet 1.9.0 package manifests (``anonyplus.Murmur``).",
+            "- **[Checksums]($download/SHA256SUMS.txt)** — SHA-256 hashes verified automatically by Murmur's built-in updater.",
             "",
             "### Verify Integrity",
             '```powershell',
             "Get-FileHash .\Murmur-$tag-windows-x64-setup.exe -Algorithm SHA256",
             "Get-FileHash .\Murmur-$tag-windows-x64-portable.zip -Algorithm SHA256",
             '```'
-          ) -join "`n"
+          )
+          $notes = ($header + $footer) -join "`n"
           $notesFile = ".\dist\release-notes.md"
           [System.IO.File]::WriteAllText($notesFile, $notes, (New-Object System.Text.UTF8Encoding($false)))
 

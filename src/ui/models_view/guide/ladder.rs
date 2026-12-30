@@ -1,6 +1,7 @@
 use super::{benchmarks, pack_for};
 use crate::catalog::{
-    ModelSpec, TINYASR_PACKS, WHISPER_LANGS, find_model, short_model_name, supports_language,
+    ModelFamily, ModelSpec, TINYASR_PACKS, WHISPER_LANGS, find_model, short_model_name,
+    supports_language,
 };
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -20,7 +21,7 @@ fn step(spec: &'static ModelSpec, role: &'static str, detail: impl Into<String>)
     let title = match spec.id {
         "parakeet-tdt-ctc-110m-q4" => "Parakeet 110M · Q4".into(),
         "canary-180m-flash" => "Canary 180M Flash · Q4".into(),
-        _ if spec.family == crate::catalog::ModelFamily::TinyAsr => "TinyASR".into(),
+        _ if spec.family == ModelFamily::TinyAsr => "TinyASR".into(),
         _ => short_model_name(spec.id),
     };
     Step {
@@ -35,20 +36,22 @@ fn model(id: &str) -> &'static ModelSpec {
     find_model(id).expect("guide references an existing catalog model")
 }
 
+fn usage(spec: &ModelSpec) -> &'static str {
+    if spec.family == ModelFamily::TinyAsr {
+        "Live typing with vocabulary hints."
+    } else if spec.streaming {
+        "Streams text live."
+    } else {
+        "Transcribes after you stop."
+    }
+}
+
 type Point = (&'static ModelSpec, u16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Axis {
     Size,
     Speed,
-}
-
-pub(super) fn comparable(lang: &str, view: usize) -> bool {
-    (view == BATCH
-        && (lang == "en"
-            || benchmarks::fleurs(lang)
-                .is_some_and(|(_, scores)| scores[1..].iter().any(|&v| v > 0))))
-        || (lang == "en" && view == STREAM)
 }
 
 // A costlier model must cut error by at least 3% to earn a step. This keeps
@@ -146,8 +149,11 @@ pub(crate) fn listing(id: &str) -> Option<&'static str> {
         .copied()
 }
 
-fn ranked(points: Vec<Point>, metric: &str, picks: bool, axis: Axis) -> Vec<Step> {
-    let points = frontier(points, axis);
+// The guide ranks by download size so its relative labels stay useful on any
+// machine. Speed still contributes to which models are offered for download
+// through `listing`.
+fn ranked(points: Vec<Point>, metric: &str, picks: bool) -> Vec<Step> {
+    let points = frontier(points, Axis::Size);
     let count = points.len();
     let mut result = Vec::new();
     for (i, (m, error)) in points.into_iter().enumerate() {
@@ -157,34 +163,15 @@ fn ranked(points: Vec<Point>, metric: &str, picks: bool, axis: Axis) -> Vec<Step
         let role = if count == 1 {
             "Recommended"
         } else if i == 0 {
-            if axis == Axis::Speed {
-                "Fastest"
-            } else {
-                "Smallest"
-            }
+            "Smallest"
         } else if i == count - 1 {
-            if axis == Axis::Speed {
-                "Best accuracy"
-            } else {
-                "Lowest error"
-            }
+            "Best accuracy"
         } else if picks || i == count / 2 {
             "Balanced"
         } else {
             "Step up"
         };
-        let mut detail = format!("{:.2}% {metric}", f32::from(error) / 100.0);
-        if let Some(speed) = benchmarks::speed(m.id) {
-            detail.push_str(&format!(
-                " · {:.2}× real time on Ryzen 4750U (family reference)",
-                f32::from(speed) / 100.0
-            ));
-            if axis == Axis::Speed && count > 1 && i == count - 1 {
-                detail.push_str(" · Slowest in this ladder");
-            }
-        } else {
-            detail.push_str(" · Live typing with vocabulary hints.");
-        }
+        let detail = format!("{:.2}% {metric} · {}", f32::from(error) / 100.0, usage(m));
         result.push(step(m, role, detail));
     }
     result
@@ -199,31 +186,27 @@ const FAMILIES: [&str; 6] = [
     "cohere-transcribe-2.0-q4",
 ];
 
-pub(super) fn ladder(lang: &str, view: usize, axis: Axis) -> (&'static str, Vec<Step>) {
+pub(super) fn ladder(lang: &str, view: usize) -> (&'static str, Vec<Step>) {
+    debug_assert!(view <= BATCH);
     let tiny = pack_for(lang);
-    let axis = if comparable(lang, view) {
-        axis
-    } else {
-        Axis::Size
-    };
     if lang == "en" && view == PICKS {
         return (
-            "English laptop frontier · Three picks from small T480 tests. Wait and word error were measured separately.",
+            "English top picks · Small test sample. Lower word error rate (WER) is better.",
             vec![
                 step(
                     model("tinyasr-en"),
-                    "Fastest response",
-                    "439 ms · 13.86% WER. Live typing with vocabulary hints.",
+                    "Fastest",
+                    "13.86% WER · Live typing with vocabulary hints.",
                 ),
                 step(
                     model("parakeet-tdt-ctc-110m-q4"),
                     "Balanced",
-                    "490 ms · 12.38% WER. Fastest batch option tested.",
+                    "12.38% WER · Slightly slower than TinyASR, better accuracy.",
                 ),
                 step(
                     model("canary-180m-flash"),
                     "Best accuracy",
-                    "785 ms · 9.90% WER. Lowest error and longest wait of these three.",
+                    "9.90% WER · Slowest of the three, lowest error.",
                 ),
             ],
         );
@@ -235,44 +218,39 @@ pub(super) fn ladder(lang: &str, view: usize, axis: Axis) -> (&'static str, Vec<
             .map(|&(id, score)| (model(id), score))
             .filter(|(m, _)| m.streaming == live && supports_language(m, lang))
             .collect();
-        let mut steps = ranked(points, "WER", false, axis);
+        let mut steps = ranked(points, "WER", false);
         if live {
+            if let Some(first) = steps.first_mut() {
+                first.role = "Step up";
+            }
             steps.insert(
                 0,
                 step(
                     model("tinyasr-en"),
-                    "Start here",
-                    "Lightweight live typing. No matching LibriSpeech score.",
+                    "Fastest",
+                    "Live typing with vocabulary hints. No matching LibriSpeech score.",
                 ),
             );
         }
         return (
-            "GGUF frontier · LibriSpeech test-clean. Offline reference scores, lower is better.",
+            "GGUF frontier · LibriSpeech test-clean. Lower WER is better.",
             steps,
         );
     }
     if view == STREAM {
         let mut steps = vec![];
         if let Some(pack) = tiny {
-            steps.push(step(
-                pack,
-                "Lightweight",
-                "Live typing with vocabulary hints. Start here on a laptop.",
-            ));
+            steps.push(step(pack, "Fastest", usage(pack)));
         }
         let nemo = model("nemotron-3.5-asr-streaming-0.6b");
         if supports_language(nemo, lang) {
-            steps.push(step(
-                nemo,
-                "Multilingual",
-                "Larger streaming model. Select Fixed for this language.",
-            ));
+            steps.push(step(nemo, "Step up", usage(nemo)));
         }
         return (
             if steps.is_empty() {
                 "No compatible streaming model here. Choose On stop for batch options."
             } else {
-                "Live options by download size. No directly comparable streaming accuracy scores."
+                "Live options by download size. No comparable streaming accuracy scores."
             },
             steps,
         );
@@ -284,29 +262,53 @@ pub(super) fn ladder(lang: &str, view: usize, axis: Axis) -> (&'static str, Vec<
         if picks && let Some(pack) = tiny {
             points.push((pack, scores[0]));
         }
-        let steps = ranked(points, metric, picks, axis);
+        let steps = ranked(points, metric, picks);
         if !steps.is_empty() {
             return (
-                "Language frontier · FLEURS family scores, lower is better. Quantized results may differ.",
+                "Language frontier · FLEURS family scores. Lower is better. Quantized results may differ.",
                 steps,
             );
         }
     }
 
-    let mut steps = Vec::new();
+    let mut specs: Vec<&'static ModelSpec> = Vec::new();
     if picks && let Some(pack) = tiny {
-        steps.push(step(pack, "Live", "Types as you speak."));
+        specs.push(pack);
     }
-    for (id, role) in [
-        ("whisper-tiny-q4", "Smallest batch"),
-        ("whisper-small-q4", "Mid-size"),
-        ("whisper-large-v3-turbo-q4", "Large"),
+    for id in [
+        "whisper-tiny-q4",
+        "whisper-small-q4",
+        "whisper-large-v3-turbo-q4",
     ] {
         let m = model(id);
         if supports_language(m, lang) {
-            steps.push(step(m, role, "Transcribes the recording after release."));
+            specs.push(m);
         }
     }
+    let count = specs.len();
+    let steps = specs
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let role = if count == 1 {
+                "Recommended"
+            } else if i == 0 && m.family == ModelFamily::TinyAsr {
+                "Fastest"
+            } else if i == 0 {
+                "Smallest"
+            } else if i == count - 1 {
+                "Largest"
+            } else {
+                "Step up"
+            };
+            let detail = if m.family == ModelFamily::TinyAsr {
+                format!("No comparable score · {}", usage(m))
+            } else {
+                usage(m).to_string()
+            };
+            step(m, role, detail)
+        })
+        .collect();
     (
         "Compatible models by size. No comparable accuracy ranking for this language.",
         steps,
@@ -317,6 +319,16 @@ pub(super) fn ladder(lang: &str, view: usize, axis: Axis) -> (&'static str, Vec<
 mod tests {
     use super::*;
     use crate::catalog::{ModelFamily, models_in_family};
+
+    fn ids(lang: &str, view: usize) -> Vec<&'static str> {
+        ladder(lang, view).1.iter().map(|r| r.spec.id).collect()
+    }
+
+    fn assert_no_machine_speed(text: &str) {
+        assert!(!text.contains(" ms"), "{text}");
+        assert!(!text.contains("×"), "{text}");
+        assert!(!text.contains("real time"), "{text}");
+    }
 
     #[test]
     fn downloads_keep_frontier_models_and_named_specialists_only() {
@@ -381,49 +393,36 @@ mod tests {
     }
 
     #[test]
-    fn every_language_and_filter_returns_compatible_models() {
+    fn every_language_and_filter_returns_compatible_models_without_speed_claims() {
         for &(code, _) in &WHISPER_LANGS[1..] {
-            for (view, axis) in [
-                (PICKS, Axis::Size),
-                (STREAM, Axis::Size),
-                (BATCH, Axis::Size),
-                (STREAM, Axis::Speed),
-                (BATCH, Axis::Speed),
-            ] {
-                let (_, rows) = ladder(code, view, axis);
+            for view in [PICKS, STREAM, BATCH] {
+                let (explanation, rows) = ladder(code, view);
+                assert_no_machine_speed(explanation);
                 assert!(view == STREAM || !rows.is_empty(), "{code}");
                 for row in rows {
                     assert!(supports_language(row.spec, code), "{code} {}", row.spec.id);
                     assert!(view == PICKS || row.spec.streaming == (view == STREAM));
+                    assert_no_machine_speed(&row.detail);
+                    assert!(
+                        row.detail.contains("WER")
+                            || row.detail.contains("CER")
+                            || row.detail.contains("Live typing")
+                            || row.detail.contains("Streams text")
+                            || row.detail.contains("Transcribes after"),
+                        "{code} {}: {}",
+                        row.spec.id,
+                        row.detail
+                    );
                 }
             }
         }
     }
 
     #[test]
-    fn speed_and_size_answer_different_questions() {
-        let (_, rows) = ladder("en", BATCH, Axis::Speed);
-        assert_eq!(rows[0].spec.id, "parakeet-tdt-ctc-110m-q4");
-        assert_eq!(rows[0].role, "Fastest");
-        assert_eq!(rows.last().unwrap().spec.id, "cohere-transcribe-2.0-q4");
-        assert_eq!(ids("en", BATCH)[0], "whisper-tiny-q4");
-        for pair in rows.windows(2) {
-            assert!(benchmarks::speed(pair[0].spec.id) > benchmarks::speed(pair[1].spec.id));
-        }
-    }
-
-    fn ids(lang: &str, view: usize) -> Vec<&'static str> {
-        ladder(lang, view, Axis::Size)
-            .1
-            .iter()
-            .map(|r| r.spec.id)
-            .collect()
-    }
-
-    #[test]
-    fn english_picks_and_gguf_frontiers_stay_distinct() {
+    fn english_top_picks_use_relative_roles_and_benchmark_wer() {
+        let (_, rows) = ladder("en", PICKS);
         assert_eq!(
-            ids("en", PICKS),
+            rows.iter().map(|r| r.spec.id).collect::<Vec<_>>(),
             [
                 "tinyasr-en",
                 "parakeet-tdt-ctc-110m-q4",
@@ -431,7 +430,46 @@ mod tests {
             ]
         );
         assert_eq!(
-            ids("en", BATCH),
+            rows.iter().map(|r| r.role).collect::<Vec<_>>(),
+            ["Fastest", "Balanced", "Best accuracy"]
+        );
+        assert!(rows[0].detail.contains("13.86% WER"));
+        assert!(rows[1].detail.contains("12.38% WER"));
+        assert!(rows[1].detail.contains("Slightly slower"));
+        assert!(rows[2].detail.contains("9.90% WER"));
+        for row in &rows {
+            assert_no_machine_speed(&row.detail);
+        }
+    }
+
+    #[test]
+    fn english_streaming_puts_tinyasr_first_and_steps_up_to_gguf() {
+        let (_, rows) = ladder("en", STREAM);
+        assert_eq!(
+            rows.iter().map(|r| r.spec.id).collect::<Vec<_>>(),
+            [
+                "tinyasr-en",
+                "moonshine-streaming-tiny-q8",
+                "moonshine-streaming-small-q8",
+                "moonshine-streaming-medium-q8",
+                "parakeet-unified-en-0.6b"
+            ]
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.role).collect::<Vec<_>>(),
+            ["Fastest", "Step up", "Step up", "Balanced", "Best accuracy"]
+        );
+        assert!(rows[0].detail.contains("No matching LibriSpeech score"));
+        for row in &rows {
+            assert_no_machine_speed(&row.detail);
+        }
+    }
+
+    #[test]
+    fn english_on_stop_frontier_is_ranked_by_size_with_relative_roles() {
+        let (_, rows) = ladder("en", BATCH);
+        assert_eq!(
+            rows.iter().map(|r| r.spec.id).collect::<Vec<_>>(),
             [
                 "whisper-tiny-q4",
                 "whisper-base-q4",
@@ -441,7 +479,13 @@ mod tests {
                 "cohere-transcribe-2.0-q4"
             ]
         );
-        assert!(ids("en", STREAM).contains(&"parakeet-unified-en-0.6b"));
+        assert_eq!(rows[0].role, "Smallest");
+        assert_eq!(rows.last().unwrap().role, "Best accuracy");
+        assert!(rows.iter().any(|r| r.role == "Balanced"));
+        for row in &rows {
+            assert!(row.detail.contains("% WER · "), "{}", row.detail);
+            assert_no_machine_speed(&row.detail);
+        }
     }
 
     #[test]
@@ -455,10 +499,15 @@ mod tests {
             ]
         );
         assert_eq!(ids("fa", PICKS), ["tinyasr-fa"]);
-        assert!(ladder("zh", PICKS, Axis::Size).1[0].detail.contains("CER"));
+        assert!(ladder("zh", PICKS).1[0].detail.contains("CER"));
         assert!(ids("af", BATCH).contains(&"whisper-small-q4"));
-        assert!(ladder("la", PICKS, Axis::Size).0.contains("No comparable"));
+        assert!(ladder("la", PICKS).0.contains("No comparable"));
         assert!(ids("la", STREAM).is_empty());
         assert_eq!(ids("yue", BATCH), ["whisper-large-v3-turbo-q4"]);
+        assert_eq!(ladder("yue", BATCH).1[0].role, "Recommended");
+        let (_, ar_rows) = ladder("ar", BATCH);
+        assert!(ar_rows.iter().all(|r| r.detail.contains("% WER · ")));
+        let (_, zh_rows) = ladder("zh", BATCH);
+        assert!(zh_rows.iter().all(|r| r.detail.contains("% CER · ")));
     }
 }

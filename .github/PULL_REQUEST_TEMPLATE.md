@@ -14,7 +14,8 @@
 ## Verification
 
 - [ ] `cargo test` passes with zero failures and zero warnings
-- [ ] `cargo clippy --all-targets` passes cleanly
+- [ ] `cargo clippy --all-targets -- -D warnings` passes cleanly
+- [ ] Added a concise bullet under `## [Unreleased]` in `CHANGELOG.md` for user-visible changes (see #13)
 - [ ] No personal data, recordings, or hardcoded paths included
 - [ ] *(If UI changed)* Attached clean `--capture-demo` screenshots below
 

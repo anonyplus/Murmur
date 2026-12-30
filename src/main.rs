@@ -11,8 +11,10 @@
 
 mod audio;
 mod catalog;
+mod commands;
 mod coordinator;
 mod engine;
+mod focus_lock;
 mod history;
 mod hotkey;
 mod live_typer;
@@ -108,7 +110,7 @@ fn main() {
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Murmur {} — Pure-Rust Local Dictation Studio for Windows\n\n\
+            "Murmur {} — Local-First Dictation Studio for Windows\n\n\
              USAGE:\n  murmur [FLAGS]\n\n\
              FLAGS:\n  --minimized, --tray      Start silently in the system tray\n  \
              --portable               Force portable Data/ directory beside the executable\n  \
@@ -189,8 +191,13 @@ fn main() {
             PassiveInputEvent::UserManualEdit {
                 ended_with_whitespace,
                 is_mouse_click,
+                is_caret_navigation,
             } => {
-                passive_core.notify_user_manual_edit(ended_with_whitespace, is_mouse_click);
+                passive_core.notify_user_manual_edit(
+                    ended_with_whitespace,
+                    is_mouse_click,
+                    is_caret_navigation,
+                );
             }
         }),
     ) {
@@ -510,6 +517,19 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
         write_rgba_as_bmp(&out_dir.join(name), pw, ph, &headless.pixels())?;
     }
 
+    // Spoken Commands Studio view inside Vocabulary (`DictationMode::Commands`)
+    {
+        app.core.settings.lock().vocab.dictation_mode = vocab::DictationMode::Commands;
+        app.page = Page::Vocabulary;
+        app.vocab_show_commands_help = true;
+        app.cmd_inspect_builtin = Some("editing");
+        headless.settle(&mut app, 0.7);
+        write_rgba_as_bmp(&out_dir.join("vocab_commands_dark.bmp"), pw, ph, &headless.pixels())?;
+        app.vocab_show_commands_help = false;
+        app.cmd_inspect_builtin = None;
+        app.core.settings.lock().vocab.dictation_mode = vocab::DictationMode::Natural;
+    }
+
     // Maximized / Widescreen verification captures (`1600×900` logical @ 1.25x = `2000×1125` px)
     {
         let (wpw, wph) = (2000u32, 1125u32);
@@ -621,7 +641,7 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
             auto_lid_enabled: lid_on,
             launch_at_startup: true,
             status: TrayStatus::Idle,
-            hotkey: "Ctrl+Space".into(),
+            hotkey: crate::hotkey::RECOMMENDED_DICTATION_HOTKEY.into(),
         };
         let fg = tray::render_tray_menu_preview_rgba(&st, hov);
         let (mw, mh) = (tray::MENU_WIN_W as usize, tray::MENU_WIN_H as usize);

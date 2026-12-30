@@ -11,9 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tinyasr::{Event, Models, Options, Session, Transcription, Word};
 
-#[allow(dead_code)]
 pub struct LoadedTinyAsr {
-    pub model_id: String,
     pub models: Models,
 }
 
@@ -31,7 +29,7 @@ impl LoadedTinyAsr {
 
     pub fn load_from_path(
         paths: &PortablePaths,
-        model_id: &str,
+        _model_id: &str,
         asr_path: &Path,
         display_name: &str,
     ) -> Result<Self> {
@@ -60,10 +58,7 @@ impl LoadedTinyAsr {
             "Loaded TinyASR '{display_name}' (langs={:?}, threads={threads})",
             models.langs()
         );
-        Ok(Self {
-            model_id: model_id.to_string(),
-            models,
-        })
+        Ok(Self { models })
     }
 
     /// Offline full-context transcription with native Aho-Corasick `ContextGraph` biasing.

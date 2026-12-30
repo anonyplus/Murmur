@@ -5,6 +5,27 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-30
+
+### Added
+- **Model recommendations.** Choose a language and compare Top picks, Streaming and On stop. The guide shows benchmark error rates and language coverage. Fixed keeps one language. Auto uses TinyLID to switch between supported languages. Full catalog keeps installed models visible and offers Show all for other variants.
+- **Portable imports.** Add a local GGUF or TinyASR file to copy it into `Data/models/custom/` in the background. You can also link an external file in place. Removing a link preserves the original file.
+- **Spoken commands.** Edit four built-in command packs or make your own. In English and Arabic, a command such as “delete the last two words” removes the words immediately before it, including across live transcription updates.
+- **Custom shortcuts.** Record or type a combination of up to five simultaneous keys. Murmur warns about common conflicts and shortcuts Windows reports as registered. Some app-specific bindings can still overlap.
+
+### Changed
+- New default shortcuts are `Ctrl+Shift+Space` for dictation and `Ctrl+Alt+Space` for Quick Note. Use **Default** in Settings to restore them.
+- Appearance now previews the actual recording indicator, including scale, position and status text. The app and tray use a new three-bar emblem with the indicator’s colored waves.
+- When no model is ready, Murmur opens Models with a quick download option. Vocabulary editors now paginate long custom packs.
+
+### Fixed
+- Dictation pauses if the target changes or a held modifier could turn text into a shortcut. This also applies to pasting a completed transcript.
+- Fixed repeated phrases after a pause, missing text after manual edits and a freeze when opening Models during GGUF streaming.
+- Floating messages adjust their text and glass background for readability on light and dark screens.
+- The updater checks every four hours, handles installations while hidden in the tray and uses asset timestamps for rolling nightly builds. It rejects downloads without a matching checksum.
+
+See [the model guide](https://github.com/anonyplus/Murmur/blob/v0.3.3/docs/model-guide.md) and the changes in [#14](https://github.com/anonyplus/Murmur/pull/14) and [#15](https://github.com/anonyplus/Murmur/pull/15).
+
 ## [0.3.2] - 2026-12-29
 
 ### Added

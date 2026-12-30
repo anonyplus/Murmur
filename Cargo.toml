@@ -1,6 +1,6 @@
 [package]
 name = "murmur"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/anonyplus/Murmur"
@@ -9,12 +9,12 @@ documentation = "https://github.com/anonyplus/Murmur#readme"
 readme = "README.md"
 keywords = ["speech-to-text", "dictation", "asr", "whisper", "tinyasr"]
 categories = ["multimedia::audio", "gui"]
-description = "Fast, local-first dictation studio for Windows in pure Rust — 7 offline speech engine families, BYOM, OpenAI-compatible API mode, domain vocabulary packs, and a floating dictation indicator."
+description = "Fast, local-first dictation studio for Windows in Rust (pure-Rust TinyASR + optional C++ GGUF backends, BYOM, API mode, editable vocabulary & command packs, and floating indicator)."
 
 [dependencies]
 # Native GPU UI framework (wgpu + winit) & reusable Studio Glass component library
 rust-glass = "0.5.1"
-studio-glass = { git = "https://github.com/anonyplus/studio-glass", tag = "v0.2.0" }
+studio-glass = { git = "https://github.com/anonyplus/studio-glass", tag = "v0.3.0" }
 
 # Pure-Rust zero-dependency AVX2 streaming ASR + Silero VAD + TinyLID + ContextGraph biasing
 tinyasr = { git = "https://github.com/dkaraush/tinyasr", features = ["std"] }
@@ -56,6 +56,10 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
 ] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

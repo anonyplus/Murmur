@@ -334,12 +334,14 @@ fn render_orb_icon_rgba(size: u32) -> Vec<u8> {
                     // Ribbon 3: Pearlescent white harmonic core thread
                     let core3 = (-(d3 * d3) / 0.0034).exp() * 0.74 * env;
 
-                    cr += r1 * (glow1 + core1) + r2 * (glow2 + core2) + core3 * 0.96;
-                    cg += g1 * (glow1 + core1) + g2 * (glow2 + core2) + core3 * 0.98;
-                    cb += b1 * (glow1 + core1) + b2 * (glow2 + core2) + core3 * 1.00;
+                    // Gently soften the center of the glowing ribbons so the foreground 3-bar mark pops
+                    let wave_calm = 1.0 - 0.30 * (-(dx * dx) / 0.18).exp();
+                    cr += (r1 * (glow1 + core1) + r2 * (glow2 + core2) + core3 * 0.96) * wave_calm;
+                    cg += (g1 * (glow1 + core1) + g2 * (glow2 + core2) + core3 * 0.98) * wave_calm;
+                    cb += (b1 * (glow1 + core1) + b2 * (glow2 + core2) + core3 * 1.00) * wave_calm;
 
                     // Luminous pearlescent center convergence boost where ribbons cross
-                    let cross = (core1 * core2 * 2.2).min(0.65);
+                    let cross = (core1 * core2 * 1.7).min(0.45) * wave_calm;
                     cr += cross;
                     cg += cross;
                     cb += cross;
@@ -369,6 +371,31 @@ fn render_orb_icon_rgba(size: u32) -> Vec<u8> {
                     cr += hl;
                     cg += hl;
                     cb += hl;
+
+                    // Foreground acoustic mark: 3 luminous pure-white asymmetric vertical bars (8 : 15 : 10.5)
+                    const BARS: [(f32, f32); 3] = [(-0.22, 0.175), (0.00, 0.330), (0.22, 0.232)];
+                    const BAR_R: f32 = 0.056;
+                    let mut bar_d = f32::MAX;
+                    let mut sh_d = f32::MAX;
+                    for &(bx, bh) in &BARS {
+                        let sy_bar = (bh - BAR_R).max(0.0);
+                        bar_d = bar_d.min((dx - bx).hypot((dy.abs() - sy_bar).max(0.0)) - BAR_R);
+                        sh_d = sh_d.min(
+                            (dx - bx).hypot(((dy - 0.028).abs() - sy_bar).max(0.0)) - BAR_R,
+                        );
+                    }
+                    if sh_d < 0.15 {
+                        let sh = (1.0 - (sh_d.max(0.0) / 0.15)).powi(2) * 0.64;
+                        cr *= 1.0 - sh;
+                        cg *= 1.0 - sh;
+                        cb *= 1.0 - sh;
+                    }
+                    if bar_d < 0.0 {
+                        let sheen = ((-dy / 0.36 + 1.0) * 0.5).clamp(0.0, 1.0);
+                        cr = 0.93 + 0.07 * sheen;
+                        cg = 0.945 + 0.055 * sheen;
+                        cb = 0.97 + 0.03 * sheen;
+                    }
 
                     acc_r += cr.clamp(0.0, 1.0);
                     acc_g += cg.clamp(0.0, 1.0);

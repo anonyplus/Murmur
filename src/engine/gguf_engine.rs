@@ -122,6 +122,7 @@ impl LoadedGguf {
         } else {
             language
         };
+
         let lang = pinned_lang.or_else(|| match language {
             Some("auto") | Some("") | None => None,
             Some(l) => Some(l.to_string()),
@@ -204,27 +205,24 @@ impl LoadedGguf {
         let token = CancelToken::new();
         self.session.set_cancel_token(&token);
 
-        // Forward external AtomicBool cancel into transcribe-cpp's CancelToken.
-        let done = std::sync::Arc::new(AtomicBool::new(false));
-        let done_clone = std::sync::Arc::clone(&done);
-        let token_clone = token.clone();
-        // SAFETY: polling thread only lives until `done` is set right after `run()` returns.
-        let ext_cancel_ptr = cancel_flag as *const AtomicBool as usize;
-        let watcher = std::thread::spawn(move || {
-            let flag = unsafe { &*(ext_cancel_ptr as *const AtomicBool) };
-            while !done_clone.load(Ordering::Relaxed) {
-                if flag.load(Ordering::Relaxed) {
-                    token_clone.cancel();
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-        });
-
+        let done = AtomicBool::new(false);
         let ro = self.build_run_options(language, vocab, gguf_opts);
-        let res = self.session.run(pcm, &ro);
-        done.store(true, Ordering::Relaxed);
-        let _ = watcher.join();
+        let res = std::thread::scope(|s| {
+            let done_ref = &done;
+            let token_clone = token.clone();
+            s.spawn(move || {
+                while !done_ref.load(Ordering::Relaxed) {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        token_clone.cancel();
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            });
+            let out = self.session.run(pcm, &ro);
+            done.store(true, Ordering::Relaxed);
+            out
+        });
         self.session.clear_cancel_token();
 
         match res {

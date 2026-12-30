@@ -34,15 +34,16 @@ pub fn copy_to_clipboard(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Deliver transcribed text to the currently focused application cleanly.
-pub fn deliver_text(
+/// Exact-whitespace delivery with an optional focus/tab re-check run AFTER waiting for physical
+/// modifiers to release and immediately BEFORE firing `Ctrl+V` or `SendInput`.
+pub fn deliver_text_exact_checked(
     text: &str,
     method: PasteMethod,
     restore_clipboard: bool,
     restore_delay_ms: u64,
+    focus_ok: Option<&dyn Fn() -> bool>,
 ) -> Result<()> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
+    if text.is_empty() {
         return Ok(());
     }
     let _guard = PASTE_LOCK.lock();
@@ -50,15 +51,32 @@ pub fn deliver_text(
     match method {
         PasteMethod::ClipboardOnly => {
             let mut cb = Clipboard::new().map_err(|e| anyhow!("Clipboard open failed: {e}"))?;
-            cb.set_text(trimmed.to_string())
+            cb.set_text(text.to_string())
                 .map_err(|e| anyhow!("Clipboard write failed: {e}"))?;
             Ok(())
         }
         PasteMethod::DirectType => {
-            wait_for_modifiers_release(Duration::from_millis(450));
-            send_unicode_text(trimmed)
+            if !wait_for_modifiers_release(Duration::from_millis(1800)) {
+                return Err(anyhow!("Modifier keys still held — aborted direct typing"));
+            }
+            if let Some(check) = focus_ok
+                && !check()
+            {
+                return Err(anyhow!("Target window/tab changed before typing — aborted safely"));
+            }
+            send_unicode_text(text)
         }
         PasteMethod::CtrlV | PasteMethod::CtrlShiftV => {
+            // Wait up to 1.8 s for held hotkey modifiers to clear BEFORE touching clipboard/paste!
+            if !wait_for_modifiers_release(Duration::from_millis(1800)) {
+                return Err(anyhow!("Modifier keys still held — aborted synthetic paste"));
+            }
+            if let Some(check) = focus_ok
+                && !check()
+            {
+                return Err(anyhow!("Target window/tab changed before paste — aborted safely"));
+            }
+
             let mut cb = Clipboard::new().map_err(|e| anyhow!("Clipboard open failed: {e}"))?;
 
             // 1. Save prior clipboard (text or screenshot image) if requested.
@@ -79,18 +97,23 @@ pub fn deliver_text(
             };
 
             // 2. Write transcript to clipboard.
-            cb.set_text(trimmed.to_string())
+            cb.set_text(text.to_string())
                 .map_err(|e| anyhow!("Clipboard write failed: {e}"))?;
             drop(cb);
 
-            // 3. Wait briefly so user's held hotkey modifiers don't clash with Ctrl+V.
-            wait_for_modifiers_release(Duration::from_millis(450));
-            std::thread::sleep(Duration::from_millis(25));
+            // 3. Re-verify modifiers are still clear right before firing Ctrl+V!
+            std::thread::sleep(Duration::from_millis(20));
+            let paste_res = if any_modifier_held() {
+                Err(anyhow!("Modifier pressed before paste — aborted safely"))
+            } else if let Some(check) = focus_ok
+                && !check()
+            {
+                Err(anyhow!("Target window/tab changed before paste — aborted safely"))
+            } else {
+                send_paste_chord(method == PasteMethod::CtrlShiftV)
+            };
 
-            // 4. Send synthetic paste keystroke via pure Win32 SendInput.
-            let paste_res = send_paste_chord(method == PasteMethod::CtrlShiftV);
-
-            // 5. Restore original clipboard (even if paste keystroke failed!).
+            // 4. Restore original clipboard (even if paste keystroke failed!).
             if restore_clipboard {
                 std::thread::sleep(Duration::from_millis(restore_delay_ms.clamp(60, 1000)));
                 if let Ok(mut cb2) = Clipboard::new() {
@@ -238,7 +261,10 @@ fn send_unicode_text(text: &str) -> Result<()> {
         });
     }
 
-    for chunk in inputs.chunks(64) {
+    for chunk in inputs.chunks(16) {
+        if any_command_modifier_held() {
+            return Err(anyhow!("Modifier pressed during direct typing — aborted safely"));
+        }
         let sent = unsafe {
             SendInput(
                 chunk.len() as u32,
@@ -249,9 +275,6 @@ fn send_unicode_text(text: &str) -> Result<()> {
         if sent as usize != chunk.len() {
             return Err(anyhow!("Direct Unicode typing blocked"));
         }
-        if inputs.len() > 64 {
-            std::thread::sleep(Duration::from_millis(2));
-        }
     }
     Ok(())
 }
@@ -261,25 +284,45 @@ fn send_unicode_text(_text: &str) -> Result<()> {
     Err(anyhow!("Direct Unicode typing not implemented on this platform"))
 }
 
-/// Wait up to `max_wait` for physical modifier keys (`Ctrl`, `Alt`, `Shift`, `Win`)
-/// to be released after a push-to-talk shortcut release.
 #[cfg(windows)]
-fn wait_for_modifiers_release(max_wait: Duration) {
+fn any_command_modifier_held() -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
     };
-    let start = Instant::now();
-    let keys = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN];
-    while start.elapsed() < max_wait {
-        let any_down = keys
-            .iter()
-            .any(|&vk| unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 });
-        if !any_down {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(12));
-    }
+    const KEYS: [u16; 4] = [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN];
+    KEYS.iter()
+        .any(|&vk| unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 })
 }
 
 #[cfg(not(windows))]
-fn wait_for_modifiers_release(_max_wait: Duration) {}
+fn any_command_modifier_held() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn any_modifier_held() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+    const KEYS: [u16; 5] = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN];
+    KEYS.iter()
+        .any(|&vk| unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 })
+}
+
+#[cfg(not(windows))]
+fn any_modifier_held() -> bool {
+    false
+}
+
+/// Wait up to `max_wait` for physical modifier keys (`Ctrl`, `Alt`, `Shift`, `Win`)
+/// to be released after a push-to-talk shortcut release. Returns `true` when all are up.
+fn wait_for_modifiers_release(max_wait: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < max_wait {
+        if !any_modifier_held() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    !any_modifier_held()
+}

@@ -25,17 +25,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
-// Re-export reusable desktop UI primitives from `studio-glass` cleanly across all Murmur views.
+// Re-export reusable desktop UI primitives from `studio-glass` v0.3 cleanly across all Murmur views.
 pub use studio_glass::{
     ConfirmOutcome, PaletteSpec, StudioBtn as MurmurBtn, StudioPalette, UndoBarAction,
     accent_secondary, active_palette, anim_tuning, centered_workspace, draw_studio_canvas,
     draw_undo_toast_bar, fixed_width_label, hairline, micro_section_label, pref_row, pref_row_h,
-    silent_scroll, split_rail_item, studio_badge, studio_button as murmur_button,
-    studio_button_min_w as murmur_button_min_w, studio_confirm_bar, studio_info_button,
-    studio_palette_swatches, studio_password_input, studio_picker as murmur_picker, studio_row,
-    studio_search_input, studio_segment as murmur_segment, studio_slider as murmur_slider,
-    studio_surface as subtle_surface, studio_surface_id as subtle_surface_id, studio_text_input,
-    studio_toggle as murmur_toggle, sync_studio_theme, top_glass_nav,
+    silent_scroll, split_rail_item, studio_anchor_grid, studio_badge,
+    studio_button as murmur_button, studio_button_id, studio_button_min_w as murmur_button_min_w,
+    studio_collapsible, studio_confirm_bar, studio_info_button, studio_palette_swatches,
+    studio_password_input, studio_picker_id, studio_row, studio_search_input, studio_segment_id,
+    studio_slider_id, studio_surface_id as subtle_surface_id,
+    studio_text_input, studio_toggle_id, sync_studio_theme, top_glass_nav,
 };
 
 /// Convert Murmur's persistent [`ColorTheme`] setting into [`studio_glass::StudioPalette`].
@@ -677,6 +677,7 @@ impl Page {
 
 pub enum HostRequest {
     ShowWindow,
+    OpenModelsPrompt,
     Toast(Option<Icon>, String),
     Quit,
 }
@@ -734,19 +735,41 @@ pub struct MurmurApp {
     // Vocabulary, Settings & Models UI state
     pub settings_tab: usize,
     pub capturing_note_hotkey: bool,
+    pub hotkey_editing_main: bool,
+    pub hotkey_editing_note: bool,
+    pub hotkey_text_buf: String,
+    pub note_hotkey_text_buf: String,
+    pub show_no_model_banner: bool,
+    pub indicator_preview_img: Option<ImageId>,
+    pub indicator_preview_last_t: f64,
+    pub indicator_preview_key: Option<(u8, u16, u8, bool, u32)>,
+    pub indicator_preview_backdrop: Option<((usize, usize, bool), crate::pill_capture::BackdropCrop)>,
+    pub last_tray_hotkey: String,
     pub vocab_tab: usize,
     pub vocab_search: String,
     pub vocab_show_help: bool,
     pub vocab_show_commands_help: bool,
+    pub vocab_show_all_terms: bool,
+    pub vocab_show_all_rules: bool,
     pub vocab_creating_pack: bool,
     pub vocab_inspect_builtin: Option<&'static str>,
+    pub vocab_last_builtin: Option<&'static str>,
     pub vocab_inspect_custom: Option<usize>,
+    pub vocab_last_custom: Option<usize>,
+    pub cmd_inspect_builtin: Option<&'static str>,
+    pub cmd_last_builtin: Option<&'static str>,
+    pub cmd_inspect_custom: Option<usize>,
+    pub cmd_last_custom: Option<usize>,
+    pub cmd_creating_pack: bool,
+    pub cmd_new_pack_name: String,
+    pub cmd_new_trigger: String,
+    pub cmd_new_output: String,
+    pub cmd_new_action_idx: usize,
     pub vocab_builtin_new_term: String,
     pub vocab_builtin_new_spoken: String,
     pub vocab_builtin_new_written: String,
     pub vocab_import_path: Arc<Mutex<Option<PathBuf>>>,
     pub vocab_export_req: Arc<Mutex<Option<VocabExportRequest>>>,
-    pub selected_pack_idx: usize,
     pub new_pack_name: String,
     pub pack_new_term: String,
     pub pack_new_spoken: String,
@@ -821,11 +844,68 @@ impl MurmurApp {
             )
         };
 
+        let win_vis = Arc::new(AtomicBool::new(initially_visible));
+        let allow_exit = Arc::new(AtomicBool::new(false));
         {
             let hq = Arc::clone(&host_queue);
             let wk = Arc::clone(&waker_slot);
+            let vis_exit = Arc::clone(&win_vis);
+            let core_exit = Arc::clone(&core);
+            let tray_exit = Arc::clone(&tray_slot);
+            let allow_exit_cb = Arc::clone(&allow_exit);
             core.set_exit_callback(Arc::new(move || {
-                hq.lock().push_back(HostRequest::Quit);
+                allow_exit_cb.store(true, Ordering::SeqCst);
+                let direct_clean_exit = || {
+                    log::info!("Executing clean exit for update/shutdown");
+                    core_exit.history.checkpoint();
+                    if let Some(hk) = core_exit.hotkeys() {
+                        hk.shutdown();
+                    }
+                    core_exit.quick_note.destroy();
+                    core_exit.overlay.hide();
+                    if let Some(ref t) = *tray_exit.lock() {
+                        t.destroy_now();
+                    }
+                    std::process::exit(0);
+                };
+                if !vis_exit.load(Ordering::Acquire) {
+                    // Hidden in tray: Windows doesn't pump WM_PAINT for hidden windows, so
+                    // exit cleanly right away instead of deadlocking the portable updater!
+                    direct_clean_exit();
+                } else {
+                    hq.lock().push_back(HostRequest::Quit);
+                    if let Some(ref w) = *wk.lock() {
+                        w.wake();
+                    }
+                    // Safety fallback: if UI loop hasn't exited within 1.5 s, exit directly.
+                    let c_fb = Arc::clone(&core_exit);
+                    let t_fb = Arc::clone(&tray_exit);
+                    std::thread::Builder::new()
+                        .name("murmur-exit-watchdog".into())
+                        .spawn(move || {
+                            std::thread::sleep(Duration::from_millis(1500));
+                            c_fb.history.checkpoint();
+                            if let Some(hk) = c_fb.hotkeys() {
+                                hk.shutdown();
+                            }
+                            c_fb.quick_note.destroy();
+                            c_fb.overlay.hide();
+                            if let Some(ref t) = *t_fb.lock() {
+                                t.destroy_now();
+                            }
+                            std::process::exit(0);
+                        })
+                        .ok();
+                }
+            }));
+        }
+        {
+            let hq = Arc::clone(&host_queue);
+            let wk = Arc::clone(&waker_slot);
+            let hwnd_open = Arc::clone(&core.main_hwnd);
+            core.set_open_models_callback(Arc::new(move || {
+                hq.lock().push_back(HostRequest::OpenModelsPrompt);
+                crate::tray::force_show_main_window(hwnd_open.load(Ordering::Acquire));
                 if let Some(ref w) = *wk.lock() {
                     w.wake();
                 }
@@ -841,7 +921,6 @@ impl MurmurApp {
         }
         {
             let wk = Arc::clone(&waker_slot);
-            let win_vis = Arc::new(AtomicBool::new(initially_visible));
             let win_vis_wake = Arc::clone(&win_vis);
             core.set_ui_waker(Arc::new(move || {
                 if win_vis_wake.load(Ordering::Relaxed)
@@ -850,6 +929,7 @@ impl MurmurApp {
                     w.wake();
                 }
             }));
+            let initial_hotkey = core.settings.lock().hotkey.clone();
             Self {
                 core,
                 page: Page::History,
@@ -858,7 +938,7 @@ impl MurmurApp {
                 enable_tray,
                 window_visible: initially_visible,
                 window_visible_atomic: win_vis,
-                allow_exit: Arc::new(AtomicBool::new(false)),
+                allow_exit,
                 main_hwnd: 0,
                 last_dwm_palette: None,
                 cached_system_dark: crate::settings::detect_system_dark_mode(),
@@ -887,19 +967,41 @@ impl MurmurApp {
                 mic_devices_loaded: false,
                 settings_tab: 0,
                 capturing_note_hotkey: false,
+                hotkey_editing_main: false,
+                hotkey_editing_note: false,
+                hotkey_text_buf: String::new(),
+                note_hotkey_text_buf: String::new(),
+                show_no_model_banner: false,
+                indicator_preview_img: None,
+                indicator_preview_last_t: -1.0,
+                indicator_preview_key: None,
+                indicator_preview_backdrop: None,
+                last_tray_hotkey: initial_hotkey,
                 vocab_tab: 0,
                 vocab_search: String::new(),
                 vocab_show_help: false,
                 vocab_show_commands_help: false,
+                vocab_show_all_terms: false,
+                vocab_show_all_rules: false,
                 vocab_creating_pack: false,
                 vocab_inspect_builtin: None,
+                vocab_last_builtin: None,
                 vocab_inspect_custom: None,
+                vocab_last_custom: None,
+                cmd_inspect_builtin: None,
+                cmd_last_builtin: None,
+                cmd_inspect_custom: None,
+                cmd_last_custom: None,
+                cmd_creating_pack: false,
+                cmd_new_pack_name: String::new(),
+                cmd_new_trigger: String::new(),
+                cmd_new_output: String::new(),
+                cmd_new_action_idx: 0,
                 vocab_builtin_new_term: String::new(),
                 vocab_builtin_new_spoken: String::new(),
                 vocab_builtin_new_written: String::new(),
                 vocab_import_path: Arc::new(Mutex::new(None)),
                 vocab_export_req: Arc::new(Mutex::new(None)),
-                selected_pack_idx: 0,
                 new_pack_name: String::new(),
                 pack_new_term: String::new(),
                 pack_new_spoken: String::new(),
@@ -1049,6 +1151,15 @@ impl MurmurApp {
 
     fn switch_page(&mut self, next: Page) {
         if self.page != next {
+            // Cancel any in-flight shortcut recording or Type-to-edit session when leaving Settings!
+            if self.page == Page::Settings {
+                if let Some(hk) = self.core.hotkeys() {
+                    hk.cancel_capture();
+                    hk.set_suspended(false);
+                }
+                self.hotkey_editing_main = false;
+                self.hotkey_editing_note = false;
+            }
             self.page = next;
             self.page_reveal = Spring::new(0.0);
             self.confirm_clear_all_history = false;
@@ -1131,6 +1242,14 @@ impl MurmurApp {
                     self.window_visible = true;
                     self.window_visible_atomic.store(true, Ordering::Release);
                     self.refresh_history();
+                    ctx.show_window();
+                    apply_native_taskbar_icon(self.main_hwnd);
+                }
+                HostRequest::OpenModelsPrompt => {
+                    self.window_visible = true;
+                    self.window_visible_atomic.store(true, Ordering::Release);
+                    self.show_no_model_banner = true;
+                    self.switch_page(Page::Models);
                     ctx.show_window();
                     apply_native_taskbar_icon(self.main_hwnd);
                 }
@@ -2019,12 +2138,24 @@ impl App for MurmurApp {
 
         let downloading_any = self.core.downloads.has_active_downloads();
         let live_appearance_preview = self.page == Page::Settings && self.settings_tab == 1;
-        if self.window_visible
-            && (snap.stage != CoordinatorStage::Idle
-                || downloading_any
-                || live_appearance_preview)
-        {
-            ctx.request_repaint_after(Duration::from_millis(16));
+        if !live_appearance_preview && let Some(old_img) = self.indicator_preview_img.take() {
+            ctx.remove_image(old_img);
+            self.indicator_preview_key = None;
+            self.indicator_preview_backdrop = None;
+        }
+        // Keep system tray menu hotkey label synced even after background Record capture!
+        let cur_hk = self.core.settings.lock().hotkey.clone();
+        if cur_hk != self.last_tray_hotkey {
+            self.last_tray_hotkey = cur_hk;
+            self.sync_tray_menu_state();
+        }
+        if self.window_visible {
+            if snap.stage != CoordinatorStage::Idle || downloading_any {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            } else if live_appearance_preview {
+                // Smooth 30 FPS for the live Appearance optical & indicator preview (half the GPU work of 60 FPS!)
+                ctx.request_repaint_after(Duration::from_millis(33));
+            }
         }
 
         let screen = ctx.screen;

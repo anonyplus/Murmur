@@ -7,11 +7,11 @@
 //! - **Aligned 30 px Controls:** Consistent chamfered inputs, pickers, segments, and zero-glitch rows.
 
 mod guide;
-use guide::{draw_guide, listing};
 pub use guide::ModelGuide;
+use guide::{draw_guide, listing};
 
 use crate::catalog::{
-    ModelFamily, ModelImport, copy_model_into_custom_dir, custom_models_dir,
+    COMPANIONS_ID, ModelFamily, ModelImport, copy_model_into_custom_dir, custom_models_dir,
     discover_dropped_custom_models, family_meta, find_model, installed_in_family,
     is_custom_model_installed, is_lid_installed, is_model_installed, is_murmur_copy,
     models_in_family, portable_model_path, resolve_custom_model_path, unique_custom_id,
@@ -19,10 +19,11 @@ use crate::catalog::{
 use crate::portable::format_bytes;
 use crate::settings::{ApiEndpointConfig, AppSettings, CustomModelEntry};
 use crate::ui::{
-    MurmurApp, MurmurBtn, accent_secondary, active_palette, anim_tuning, centered_workspace,
-    hairline, micro_section_label, murmur_button, murmur_button_min_w, murmur_picker,
-    murmur_segment, murmur_slider, murmur_toggle, pref_row, spawn_pick_local_model_dialog,
-    studio_password_input, studio_row, studio_text_input, subtle_surface_id,
+    ConfirmOutcome, MurmurApp, MurmurBtn, accent_secondary, active_palette, anim_tuning,
+    centered_workspace, hairline, micro_section_label, murmur_button, murmur_button_min_w,
+    pref_row, spawn_pick_local_model_dialog, studio_button_id, studio_collapsible,
+    studio_confirm_bar, studio_password_input, studio_picker_id, studio_row, studio_segment_id,
+    studio_slider_id, studio_text_input, studio_toggle_id, subtle_surface_id,
 };
 use rust_glass::context::{Cursor, Sense};
 use rust_glass::prelude::*;
@@ -40,6 +41,10 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
     let mut slider_changed = false;
     let progress_map = app.core.downloads.progress_snapshot();
     let loaded_summary = app.core.engines.loaded_summary();
+    let has_any_ready_model = app.core.engines.effective_model_id(&settings).is_some();
+    if has_any_ready_model {
+        app.show_no_model_banner = false;
+    }
     let dark = ui.ctx.theme.dark;
 
     // Consume any file chosen via the native Windows file picker (`Browse .gguf / .tzf`)!
@@ -57,7 +62,9 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
     };
     match finished {
         ModelImport::Done(file) => settings_dirty |= finish_import(app, ui, &mut settings, &file),
-        ModelImport::Failed(e) => ui.ctx.toast(Some(Icon::Warning), format!("Import failed: {e}")),
+        ModelImport::Failed(e) => ui
+            .ctx
+            .toast(Some(Icon::Warning), format!("Import failed: {e}")),
         _ => {}
     }
 
@@ -73,25 +80,81 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
         }
     }
 
+    // 0. Actionable No-Model Banner when no speech model is installed yet
+    let show_missing_banner = !has_any_ready_model || app.show_no_model_banner;
+    studio_collapsible(ui, "models-missing-banner", show_missing_banner, |ui| {
+        subtle_surface_id(ui, "models-missing-card", vec2(15.0, 11.0), |ui| {
+            ui.spacing = 6.0;
+            studio_row(ui, 30.0, |ui| {
+                ui.spacing = 10.0;
+                let dot = ui.allocate_fixed(vec2(8.0, 8.0));
+                ui.painter()
+                    .fill(dot, Corner::Capsule, Color::hex(0xF59E0B));
+                ui.styled_text(
+                    "Choose a model to start dictating.",
+                    TextStyle::new(12.4).weight(Weight::Semibold),
+                    ui.surface.text_color(),
+                );
+                ui.spacer();
+                let busy_en = progress_map.contains_key("tinyasr-en");
+                if !busy_en
+                    && studio_button_id(
+                        ui,
+                        "quick-dl-tiny-en",
+                        "Download TinyASR EN (31 MB)",
+                        MurmurBtn::Primary,
+                        192.0,
+                    )
+                    .clicked()
+                {
+                    let core = Arc::clone(&app.core);
+                    app.core.downloads.start_download(
+                        "tinyasr-en",
+                        Arc::new(move |msg| {
+                            if let Some(m) = msg {
+                                core.set_notice(m, false);
+                            } else {
+                                core.wake_ui();
+                            }
+                        }),
+                    );
+                }
+            });
+            ui.styled_text(
+                "Tip: TinyASR downloads small per-language packs (~31 MB each). Single-file multilingual families (Parakeet v3, Cohere, Canary, Nemotron, Whisper) include their listed languages natively without extra packs.",
+                TextStyle::new(11.0).wrap(ui.available_width().max(220.0)),
+                ui.surface.secondary_color().fade(0.68),
+            );
+        });
+    });
+
     studio_row(ui, 32.0, |ui| {
         let width = ui.available_width();
-        murmur_segment(
+        studio_segment_id(
             ui,
+            "models-view-mode",
             &mut app.model_guide.view,
             &["Recommended", "Full catalog"],
             264.0,
         );
         ui.spacer();
         if let Some(id) = app.core.engines.effective_model_id(&settings) {
-            let name = match find_model(&id) {
-                Some(spec) if spec.family == ModelFamily::TinyAsr => {
-                    format!("TinyASR · {}", settings.primary_language(spec).to_uppercase())
-                }
-                Some(spec) if !settings.guided_language.is_empty() => format!(
-                    "{} · {}", app.core.engines.display_name(&settings, &id),
-                    settings.primary_language(spec).to_uppercase()
-                ),
+            let spec = find_model(&id);
+            let display = match spec {
+                Some(m) if m.family == ModelFamily::TinyAsr => "TinyASR".to_string(),
                 _ => app.core.engines.display_name(&settings, &id),
+            };
+            let name = if settings.auto_bilingual_en_ar {
+                format!("{display} · Auto")
+            } else if let Some(m) = spec
+                && (m.family == ModelFamily::TinyAsr || !settings.guided_language.is_empty())
+            {
+                format!(
+                    "{display} · {}",
+                    settings.primary_language(m).to_uppercase()
+                )
+            } else {
+                display
             };
             ui.styled_text(
                 &format!("Using {name}"),
@@ -106,29 +169,40 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
     }
     let lid_candidates = app.core.engines.installed_lid_candidates(&settings);
     let auto_ready = app.core.engines.bilingual_auto_ready(&settings);
+    let lid_installed = is_lid_installed(&app.core.paths);
+    let primary_code = find_model(&settings.active_model_id)
+        .filter(|m| is_model_installed(&app.core.paths, m.id))
+        .map(|m| settings.primary_language(m))
+        .unwrap_or("en");
 
-    // 1. Compact Automatic Language Detection & RAM Status Bar
+    // 1. Read-only language switching status and RAM row
     subtle_surface_id(ui, "models-lid-bar", vec2(15.0, 11.0), |ui| {
         ui.spacing = 8.0;
-        studio_row(ui, 26.0, |ui| {
+        studio_row(ui, 28.0, |ui| {
             ui.spacing = 10.0;
             let dot_r = ui.allocate_fixed(vec2(7.0, 7.0));
-            let dot_col = if auto_ready {
+            let ready = !settings.auto_bilingual_en_ar || auto_ready;
+            let dot_col = if ready {
                 accent_secondary(ui.ctx)
             } else {
                 ui.surface.secondary_color().fade(0.45)
             };
             ui.painter().fill(dot_r, Corner::Capsule, dot_col);
             ui.styled_text(
-                "Automatic Language Detection",
+                "Language switching",
                 TextStyle::new(13.0).weight(Weight::Semibold),
                 ui.surface.text_color(),
             );
             let status_txt = if !settings.auto_bilingual_en_ar {
-                "Off · use the selected model".to_string()
-            } else if !settings.paired_language.is_empty() && !auto_ready {
-                "Needs both languages and TinyLID".to_string()
-            } else if auto_ready {
+                format!("Fixed · {}", primary_code.to_uppercase())
+            } else if !lid_installed {
+                "Auto · TinyLID not installed".to_string()
+            } else if lid_candidates.len() < 2 {
+                format!(
+                    "Auto · only {} installed so far",
+                    primary_code.to_uppercase()
+                )
+            } else {
                 let langs = lid_candidates
                     .iter()
                     .take(6)
@@ -140,84 +214,33 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
                 } else {
                     String::new()
                 };
-                format!("TinyLID (~25 ms) · {langs}{suffix}")
-            } else if is_lid_installed(&app.core.paths) {
-                "Install 2+ languages to enable auto-switching".to_string()
-            } else {
-                "Auto-fetches TinyLID (4 MB) with any TinyASR language pack".to_string()
+                format!(
+                    "Auto · {langs}{suffix} · fallback {}",
+                    primary_code.to_uppercase()
+                )
             };
+            let remaining = ui.available_width();
             ui.styled_text(
                 &status_txt,
-                TextStyle::new(11.3).truncate((ui.available_width() - 65.0).max(80.0)),
-                ui.surface.secondary_color().fade(0.72),
+                TextStyle::new(11.5).truncate((remaining - 360.0).max(120.0)),
+                ui.surface.secondary_color().fade(0.78),
             );
-            ui.spacer();
-            if murmur_toggle(ui, &mut settings.auto_bilingual_en_ar) {
-                settings_dirty = true;
-            }
-        });
-
-        studio_row(ui, 30.0, |ui| {
-            ui.spacing = 10.0;
-            if settings.auto_bilingual_en_ar {
-                if !settings.paired_language.is_empty()
-                    && murmur_button(ui, "Use all languages", MurmurBtn::Quiet).clicked()
-                {
-                    settings.paired_language.clear();
-                    settings_dirty = true;
-                }
-                let lbl_text = format!(
-                    "Switch confidence {:.0}%",
-                    settings.lid_arabic_threshold * 100.0
-                );
-                let style = TextStyle::new(11.5);
-                let layout = ui.layout_text(&lbl_text, &style);
-                let rect = ui.allocate_fixed(vec2(148.0, 22.0));
-                let tip_id = ui.make_id("lid-thresh-tip");
-                let r = ui.interact(tip_id, rect, Sense::Hover);
-                if r.hovered {
-                    tooltip(
-                        ui.ctx,
-                        tip_id,
-                        rect,
-                        "Detects which installed Language Pack you're speaking in ~25 ms. Higher confidence stays on your primary language unless speech clearly switches.",
-                    );
-                }
-                let tr = Rect::from_min_size(
-                    vec2(rect.min.x, rect.center().y - layout.size.y * 0.5),
-                    layout.size,
-                );
-                let col = ui.surface.secondary_color();
-                ui.painter().text_centered(tr, &layout, col, 1.0);
-
-                let accent = ui.ctx.theme.accent;
-                if murmur_slider(
-                    ui,
-                    &mut settings.lid_arabic_threshold,
-                    0.45..=0.85,
-                    156.0,
-                    accent,
-                ) {
-                    slider_changed = true;
-                }
-            }
-
-            let remaining = ui.available_width();
             ui.spacer();
 
             if let Some(ref loaded) = loaded_summary {
                 ui.styled_text(
                     &format!("In RAM: {loaded}"),
-                    TextStyle::new(11.4).truncate((remaining - 85.0).max(75.0)),
+                    TextStyle::new(11.4).truncate(170.0),
                     ui.surface.secondary_color().fade(0.75),
                 );
-                if murmur_button(ui, "Unload", MurmurBtn::Quiet).clicked() {
+                if studio_button_id(ui, "models-unload", "Unload", MurmurBtn::Quiet, 62.0).clicked()
+                {
                     app.core.engines.unload_all();
                     ui.ctx.toast(Some(Icon::Check), "Unloaded models from RAM");
                 }
             } else {
                 ui.styled_text(
-                    "0 MB in RAM (lazy)",
+                    "Loads on demand",
                     TextStyle::new(11.4),
                     ui.surface.secondary_color().fade(0.58),
                 );
@@ -226,6 +249,25 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
     });
 
     if app.model_guide.view == 1 {
+        studio_row(ui, 30.0, |ui| {
+            ui.caption("Automatic language switching");
+            settings_dirty |=
+                studio_toggle_id(ui, "models-auto-lid", &mut settings.auto_bilingual_en_ar);
+            if settings.auto_bilingual_en_ar {
+                ui.caption(&format!(
+                    "Confidence {:.0}%",
+                    settings.lid_arabic_threshold * 100.0
+                ));
+                slider_changed = studio_slider_id(
+                    ui,
+                    "lid-thresh-sl",
+                    &mut settings.lid_arabic_threshold,
+                    0.45..=0.85,
+                    156.0,
+                    ui.ctx.theme.accent,
+                );
+            }
+        });
         settings_dirty |= draw_catalog(app, ui, &mut settings, &progress_map, dark);
     }
 
@@ -251,14 +293,7 @@ fn draw_catalog(
     micro_section_label(ui, "TinyASR · Modular Streaming Engine & Language Packs");
 
     // 2. TinyASR Primary Family Card
-    if draw_family_card(
-        app,
-        ui,
-        ModelFamily::TinyAsr,
-        settings,
-        progress_map,
-        dark,
-    ) {
+    if draw_family_card(app, ui, ModelFamily::TinyAsr, settings, progress_map, dark) {
         settings_dirty = true;
     }
 
@@ -288,7 +323,10 @@ fn draw_catalog(
 
     // 4. All 6 GGUF Engine Families — balanced 2-column grid when wide/maximized!
     ui.space(2.0);
-    micro_section_label(ui, "GGUF Engine Families · Variants, Quantizations & Options");
+    micro_section_label(
+        ui,
+        "GGUF Engine Families · Variants, Quantizations & Options",
+    );
     let hidden = crate::catalog::all_models()
         .filter(|m| listing(m.id).is_none() && !is_model_installed(&app.core.paths, m.id))
         .count();
@@ -413,7 +451,10 @@ fn draw_family_card(
                 tooltip(ui.ctx, tip_id, name_rect, &tip);
             }
             let ntr = Rect::from_min_size(
-                vec2(name_rect.min.x, name_rect.center().y - name_layout.size.y * 0.5),
+                vec2(
+                    name_rect.min.x,
+                    name_rect.center().y - name_layout.size.y * 0.5,
+                ),
                 name_layout.size,
             );
             let text_col = ui.surface.text_color();
@@ -456,11 +497,21 @@ fn draw_family_card(
                 );
             }
 
-            let exp_lbl = if expanded { "Options ▴" } else { "Options ▾" };
+            let exp_lbl = if expanded {
+                "Options ▴"
+            } else {
+                "Options ▾"
+            };
             if murmur_button_min_w(ui, exp_lbl, MurmurBtn::Quiet, 88.0).clicked() {
                 toggle_expand = true;
             }
         });
+
+        if family == ModelFamily::TinyAsr
+            && let Some(prog) = progress_map.get(COMPANIONS_ID)
+        {
+            draw_download_progress(ui, app, COMPANIONS_ID, "TinyLID", prog);
+        }
 
         if expanded {
             if !compact_card {
@@ -477,17 +528,13 @@ fn draw_family_card(
                     ui.spacing = 8.0;
                     for spec in &installed {
                         let is_primary = settings.active_model_id == spec.id;
-                        match installed_variant_chip(
-                            ui,
-                            spec.id,
-                            spec.short_chip,
-                            is_primary,
-                            dark,
-                        ) {
+                        match installed_variant_chip(ui, spec.id, spec.short_chip, is_primary, dark)
+                        {
                             ChipAction::Select => {
                                 settings.select_model(spec.id);
                                 dirty = true;
-                                ui.ctx.toast(Some(Icon::Check), format!("Active: {}", spec.name));
+                                ui.ctx
+                                    .toast(Some(Icon::Check), format!("Active: {}", spec.name));
                             }
                             ChipAction::Delete => {
                                 app.core.engines.unload_all();
@@ -496,10 +543,8 @@ fn draw_family_card(
                                         .toast(Some(Icon::Warning), format!("Delete failed: {e}"));
                                 } else {
                                     app.refresh_history();
-                                    ui.ctx.toast(
-                                        Some(Icon::Trash),
-                                        format!("Removed {}", spec.name),
-                                    );
+                                    ui.ctx
+                                        .toast(Some(Icon::Trash), format!("Removed {}", spec.name));
                                 }
                             }
                             ChipAction::None => {}
@@ -528,7 +573,7 @@ fn draw_family_card(
                 studio_row(ui, 30.0, |ui| {
                     ui.spacing = 8.0;
                     let chosen = available[app.family_pickers[fam_idx]];
-                    let busy = progress_map.contains_key(chosen.id);
+
                     let btn_label = if compact_card {
                         format!("Download · {}", chosen.size_badge)
                     } else {
@@ -536,8 +581,24 @@ fn draw_family_card(
                     };
                     let btn_est = (btn_label.len() as f32 * 6.8 + 28.0).clamp(118.0, 220.0);
                     let picker_w = (card_w - btn_est - 12.0).clamp(180.0, 440.0);
-                    murmur_picker(ui, &mut app.family_pickers[fam_idx], &refs, picker_w);
-                    if !busy && murmur_button(ui, &btn_label, MurmurBtn::Quiet).clicked() {
+                    studio_picker_id(
+                        ui,
+                        ("fam-pick", fam_idx),
+                        &mut app.family_pickers[fam_idx],
+                        &refs,
+                        picker_w,
+                    );
+                    let chosen = available[app.family_pickers[fam_idx]];
+                    if !progress_map.contains_key(chosen.id)
+                        && studio_button_id(
+                            ui,
+                            ("download-family", fam_idx),
+                            &btn_label,
+                            MurmurBtn::Quiet,
+                            btn_est,
+                        )
+                        .clicked()
+                    {
                         start_download(app, chosen.id);
                     }
                     ui.spacer();
@@ -586,10 +647,14 @@ fn draw_family_card(
                         match opt {
                             "task" => {
                                 pref_row(ui, "Task", |ui| {
-                                    let mut task_idx =
-                                        if settings.gguf.translate_to_english { 1 } else { 0 };
-                                    if murmur_segment(
+                                    let mut task_idx = if settings.gguf.translate_to_english {
+                                        1
+                                    } else {
+                                        0
+                                    };
+                                    if studio_segment_id(
                                         ui,
+                                        ("fam-task", fam_idx),
                                         &mut task_idx,
                                         &["Transcribe", "Translate → EN"],
                                         196.0,
@@ -601,24 +666,26 @@ fn draw_family_card(
                             }
                             "lang" => {
                                 pref_row(ui, "Spoken language", |ui| {
-                                    let labels: Vec<&str> = meta
-                                        .language_choices
-                                        .iter()
-                                        .map(|(_, lbl)| *lbl)
-                                        .collect();
+                                    let labels: Vec<&str> =
+                                        meta.language_choices.iter().map(|(_, lbl)| *lbl).collect();
                                     let mut sel = meta
                                         .language_choices
                                         .iter()
                                         .position(|(code, _)| *code == settings.gguf.language)
                                         .unwrap_or(0);
-                                    if murmur_picker(ui, &mut sel, &labels, 172.0) {
+                                    if studio_picker_id(
+                                        ui,
+                                        ("fam-lang", fam_idx),
+                                        &mut sel,
+                                        &labels,
+                                        172.0,
+                                    ) {
                                         settings.gguf.language =
                                             meta.language_choices[sel].0.to_string();
                                         if find_model(&settings.active_model_id)
                                             .is_some_and(|m| m.family == family)
                                         {
                                             settings.guided_language.clear();
-                                            settings.paired_language.clear();
                                         }
                                         dirty = true;
                                     }
@@ -628,8 +695,9 @@ fn draw_family_card(
                                 pref_row(ui, "Transcript style", |ui| {
                                     let mut st_idx =
                                         (settings.gguf.transcript_style as usize).min(2);
-                                    if murmur_segment(
+                                    if studio_segment_id(
                                         ui,
+                                        ("fam-style", fam_idx),
                                         &mut st_idx,
                                         &["Auto", "Verbatim", "Clean"],
                                         184.0,
@@ -643,8 +711,9 @@ fn draw_family_card(
                                 pref_row(ui, "Punctuation", |ui| {
                                     let mut pnc_idx =
                                         (settings.gguf.punctuation_mode as usize).min(2);
-                                    if murmur_segment(
+                                    if studio_segment_id(
                                         ui,
+                                        ("fam-pnc", fam_idx),
                                         &mut pnc_idx,
                                         &["Auto", "On", "Off"],
                                         156.0,
@@ -657,8 +726,9 @@ fn draw_family_card(
                             "itn" => {
                                 pref_row(ui, "Numbers (ITN)", |ui| {
                                     let mut itn_idx = (settings.gguf.itn_mode as usize).min(2);
-                                    if murmur_segment(
+                                    if studio_segment_id(
                                         ui,
+                                        ("fam-itn", fam_idx),
                                         &mut itn_idx,
                                         &["Auto", "On", "Off"],
                                         156.0,
@@ -731,7 +801,11 @@ fn installed_variant_chip(
         .animate_bool(id.with("dh"), del_resp.hovered, anim_tuning(0.12));
 
     let pal = active_palette(ui.ctx);
-    let accent = if is_primary { pal.secondary } else { pal.accent };
+    let accent = if is_primary {
+        pal.secondary
+    } else {
+        pal.accent
+    };
     let txt_col = ui.surface.text_color();
     let del_col = ui
         .surface
@@ -766,13 +840,20 @@ fn installed_variant_chip(
     p.fill(dot, Corner::Capsule, accent);
 
     p.text_centered(
-        Rect::from_min_size(vec2(rect.min.x + 21.0, cy - layout.size.y * 0.5), layout.size),
+        Rect::from_min_size(
+            vec2(rect.min.x + 21.0, cy - layout.size.y * 0.5),
+            layout.size,
+        ),
         &layout,
         txt_col,
         1.0,
     );
     if dh > 0.01 {
-        p.fill(del_r, Corner::Capsule, Color::hex(0xEF4444).alpha(0.18 * dh));
+        p.fill(
+            del_r,
+            Corner::Capsule,
+            Color::hex(0xEF4444).alpha(0.18 * dh),
+        );
     }
     p.icon(del_r.center(), 10.0, Icon::Close, del_col);
 
@@ -787,16 +868,18 @@ fn installed_variant_chip(
 
 fn start_download(app: &MurmurApp, model_id: &str) {
     let core = Arc::clone(&app.core);
-    app.core.downloads.start_download(
-        model_id,
-        Arc::new(move |msg| {
-            if let Some(m) = msg {
-                core.set_notice(m, false);
-            } else {
-                core.wake_ui();
-            }
-        }),
-    );
+    let on_update = Arc::new(move |msg| {
+        if let Some(m) = msg {
+            core.set_notice(m, false);
+        } else {
+            core.wake_ui();
+        }
+    });
+    if model_id == COMPANIONS_ID {
+        app.core.downloads.start_companions(on_update);
+    } else {
+        app.core.downloads.start_download(model_id, on_update);
+    }
 }
 
 fn draw_download_progress(
@@ -997,7 +1080,12 @@ fn draw_custom_models_card(
             {
                 let mut p = ui.painter();
                 if custom_active {
-                    p.shadow(dot_r.expand(2.5), Corner::Capsule, 6.0, pal.secondary.alpha(0.6));
+                    p.shadow(
+                        dot_r.expand(2.5),
+                        Corner::Capsule,
+                        6.0,
+                        pal.secondary.alpha(0.6),
+                    );
                     p.fill(dot_r, Corner::Capsule, pal.secondary);
                 } else if !settings.custom_models.is_empty() {
                     p.fill(dot_r, Corner::Capsule, pal.accent.alpha(0.65));
@@ -1022,7 +1110,10 @@ fn draw_custom_models_card(
             }
             let text_col = ui.surface.text_color();
             ui.painter().text_centered(
-                Rect::from_min_size(vec2(tr.min.x, tr.center().y - t_layout.size.y * 0.5), t_layout.size),
+                Rect::from_min_size(
+                    vec2(tr.min.x, tr.center().y - t_layout.size.y * 0.5),
+                    t_layout.size,
+                ),
                 &t_layout,
                 text_col,
                 1.0,
@@ -1042,7 +1133,11 @@ fn draw_custom_models_card(
                     accent_secondary(ui.ctx),
                 );
             }
-            let exp_lbl = if expanded { "Add Local ▴" } else { "Add Local ▾" };
+            let exp_lbl = if expanded {
+                "Add Local ▴"
+            } else {
+                "Add Local ▾"
+            };
             if murmur_button_min_w(ui, exp_lbl, MurmurBtn::Quiet, 94.0).clicked() {
                 toggle_expand = true;
             }
@@ -1091,6 +1186,36 @@ fn draw_custom_models_card(
                     dirty = true;
                     ui.ctx.toast(Some(Icon::Check), format!("Active: {name}"));
                 }
+                if let Some(idx) = remove_idx.take() {
+                    let entry = &settings.custom_models[idx];
+                    if is_murmur_copy(&app.core.paths, entry) {
+                        app.model_guide.pending_removal = Some(entry.id.clone());
+                    } else {
+                        remove_idx = Some(idx);
+                    }
+                }
+                if let Some(id) = &app.model_guide.pending_removal
+                    && let Some(idx) = settings.custom_models.iter().position(|m| &m.id == id)
+                {
+                    let msg = format!(
+                        "Delete {} from Murmur’s model folder?",
+                        settings.custom_models[idx].name
+                    );
+                    match studio_confirm_bar(
+                        ui,
+                        "confirm-model-delete",
+                        &msg,
+                        "Delete file",
+                        "Cancel",
+                    ) {
+                        ConfirmOutcome::Confirm => {
+                            remove_idx = Some(idx);
+                            app.model_guide.pending_removal = None;
+                        }
+                        ConfirmOutcome::Cancel => app.model_guide.pending_removal = None,
+                        ConfirmOutcome::None => {}
+                    }
+                }
                 if let Some(rm) = remove_idx {
                     // Murmur owns copies in Data\models\custom\. Leaving one there
                     // would re-add it on the next folder scan, so delete the file.
@@ -1102,17 +1227,27 @@ fn draw_custom_models_card(
                     let deleted = !owned || !file.exists() || std::fs::remove_file(&file).is_ok();
                     if deleted {
                         let removed = settings.custom_models.remove(rm);
+                        if settings.active_model_id == removed.id {
+                            settings.select_model("tinyasr-en");
+                        }
                         dirty = true;
                         let msg = if owned {
                             format!("Deleted {} from {}", removed.name, file.display())
                         } else {
-                            format!("Removed {} · original file kept at {}", removed.name, file.display())
+                            format!(
+                                "Removed {} · original file kept at {}",
+                                removed.name,
+                                file.display()
+                            )
                         };
                         ui.ctx.toast(Some(Icon::Trash), msg);
                     } else {
                         ui.ctx.toast(
                             Some(Icon::Warning),
-                            format!("Could not delete {} · close apps using it and try again", file.display()),
+                            format!(
+                                "Could not delete {} · close apps using it and try again",
+                                file.display()
+                            ),
                         );
                     }
                 }
@@ -1155,7 +1290,7 @@ fn draw_custom_models_card(
 
             studio_row(ui, 30.0, |ui| {
                 ui.spacing = 8.0;
-                if murmur_toggle(ui, &mut settings.copy_imported_models) {
+                if studio_toggle_id(ui, "copy-import", &mut settings.copy_imported_models) {
                     dirty = true;
                 }
                 let copying = match &*app.model_import.lock() {
@@ -1165,10 +1300,7 @@ fn draw_custom_models_card(
                 let text = if let Some(name) = copying {
                     format!("Copying {name} into Murmur's folder…")
                 } else if settings.copy_imported_models {
-                    format!(
-                        "Copy into Murmur (portable) · saved in {} · removing it deletes the copy",
-                        custom_models_dir(&app.core.paths).display()
-                    )
+                    "Copy into Murmur (portable) · saved in Data/models/custom/ · confirm before deleting a copy".to_string()
                 } else {
                     "Link in place · the file stays where it is · removing it keeps the file"
                         .to_string()
@@ -1320,7 +1452,10 @@ fn draw_api_endpoints_card(
             }
             let text_col = ui.surface.text_color();
             ui.painter().text_centered(
-                Rect::from_min_size(vec2(tr.min.x, tr.center().y - t_layout.size.y * 0.5), t_layout.size),
+                Rect::from_min_size(
+                    vec2(tr.min.x, tr.center().y - t_layout.size.y * 0.5),
+                    t_layout.size,
+                ),
                 &t_layout,
                 text_col,
                 1.0,
@@ -1340,7 +1475,11 @@ fn draw_api_endpoints_card(
                     accent_secondary(ui.ctx),
                 );
             }
-            let exp_lbl = if expanded { "Configure ▴" } else { "Configure ▾" };
+            let exp_lbl = if expanded {
+                "Configure ▴"
+            } else {
+                "Configure ▾"
+            };
             if murmur_button_min_w(ui, exp_lbl, MurmurBtn::Quiet, 96.0).clicked() {
                 toggle_expand = true;
             }
@@ -1409,12 +1548,7 @@ fn draw_api_endpoints_card(
                 let name_w = ((card_w - lang_w - 16.0) * 0.44).max(100.0);
                 let key_w = (card_w - lang_w - name_w - 16.0).max(110.0);
                 studio_text_input(ui, &mut app.api_name_input, "Label (optional)", name_w);
-                studio_password_input(
-                    ui,
-                    &mut app.api_key_input,
-                    "API key (optional)",
-                    key_w,
-                );
+                studio_password_input(ui, &mut app.api_key_input, "API key (optional)", key_w);
                 studio_text_input(ui, &mut app.api_lang_input, "auto", lang_w);
             });
 
@@ -1474,8 +1608,10 @@ fn draw_api_endpoints_card(
                         app.api_key_input.clear();
                         *app.api_test_status.lock() = None;
                         dirty = true;
-                        ui.ctx
-                            .toast(Some(Icon::Check), format!("Added & activated {}", added.name));
+                        ui.ctx.toast(
+                            Some(Icon::Check),
+                            format!("Added & activated {}", added.name),
+                        );
                     } else {
                         ui.ctx.toast(
                             Some(Icon::Warning),

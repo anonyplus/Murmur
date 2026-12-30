@@ -1,31 +1,12 @@
-# Model guide and download frontier
+﻿# Model guide and download frontier
 
-Murmur's **Models → Recommended** page and the built-in download list both follow one rule:
-**only offer models on the Pareto frontier.** A model stays on the frontier only if it is the cheapest
-way to reach its accuracy: each step up in cost (a larger download, or a slower model) must cut the error
-rate by at least 3%. Everything below the curve, where you pay more and get the same or worse accuracy,
-is hidden from downloads.
-
-Benchmark snapshot: **30 December 2026**. This list is meant to be updated as new models ship (see
-[Updating the guide](#updating-the-guide)).
+The **Recommended** view uses a snapshot of 30 December 2026. The default catalog favors models that offer an accuracy improvement for their size or speed. **Show all** exposes the remaining variants.
 
 ## What you see in the app
 
-1. **Pick a language.** Every Whisper language is listed. English and Arabic use the same controls as all the others.
-2. **Pick how switching works.**
-   - **Fixed**: always transcribe in this language.
-   - **Pair**: detect one of two languages per recording, such as English + Arabic or French + German.
-     The second language uses its TinyASR pack.
-   - **Auto**: detect across every installed TinyASR language.
-3. **Pick a view.**
-   - **Top picks** shows up to three models from the frontier: the smallest, a balanced choice and the lowest-error model.
-   - **Streaming** shows models that type while you speak.
-   - **On stop** shows models that transcribe the whole recording after you release the key.
-4. **Speed / Size** (where scores exist) chooses the frontier's cost axis. One option is "how long will I wait";
-   the other is "how much do I download".
-
-Each row is labelled **Fastest / Smallest**, **Balanced**, **Step up** or **Best accuracy / Lowest error**, with the
-score and speed it was ranked by. Browsing never changes dictation. Only **Use** applies a setup.
+1. Choose a language. **Fixed** keeps that language. **Auto** uses TinyLID to select among the primary model’s languages and installed TinyASR packs, with the chosen language as a fallback when confidence is low.
+2. Choose **Top picks** for a shortlist, **Streaming** for live typing, or **On stop** for a single transcription after recording.
+3. Check the language badge, download size and error rate. The guide orders measured models by size and uses a compatibility list when no comparable scores exist. **Use** applies the setup. Browsing leaves it unchanged.
 
 ### English picks (measured on a ThinkPad T480, i5-8350U)
 
@@ -51,7 +32,7 @@ Code: [`src/ui/models_view/guide/ladder.rs`](../src/ui/models_view/guide/ladder.
    compared with the best cheaper model. This stops a Q8 that differs only by benchmark noise from earning a step.
 4. Streaming and on-stop models are ranked separately.
 
-A model is offered for download if it appears on **any** frontier: English streaming, English on stop, or any
+A model appears in the default download list if it appears on **any** frontier: English streaming, English on stop, or any
 language with FLEURS scores, on either axis. All TinyASR packs stay listed because each is the smallest live
 model for its languages.
 
@@ -101,11 +82,11 @@ CER is used for languages without word boundaries (Chinese, Japanese, Korean, Th
 
 - **Copy into Murmur (portable)**, which is on by default, copies the file into `Data\models\custom\`. The path is saved
   relative to `Data\models\`, so moving or zipping the Murmur folder keeps the model. The confirmation shows
-  where the copy was saved. Removing the model from the list **deletes that copy**.
+  where the copy was saved. Murmur asks for confirmation before deleting a file in this folder.
 - **Link in place** (toggle off) uses the file where it is. Removing the model only forgets it, so the original
   file is never touched.
 - Files you drop into `Data\models\custom\` yourself are picked up automatically when the page opens or when you
   press **Folder**.
 
 Copies are written under a temporary `.part` name and renamed when complete, so a half-copied file never appears.
-Importing the same file twice (same name and size) reuses the existing copy.
+Importing the same file twice (same name and contents) reuses the existing copy.

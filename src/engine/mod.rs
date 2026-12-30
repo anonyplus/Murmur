@@ -39,7 +39,7 @@ pub struct LivePreview {
 struct EngineCache {
     tiny_models: HashMap<String, Arc<LoadedTinyAsr>>,
     tiny_lid: Option<Arc<LoadedTinyLid>>,
-    gguf: Option<LoadedGguf>,
+    loaded_gguf_id: Option<String>,
     last_used: Instant,
 }
 
@@ -48,7 +48,7 @@ impl EngineCache {
         Self {
             tiny_models: HashMap::new(),
             tiny_lid: None,
-            gguf: None,
+            loaded_gguf_id: None,
             last_used: Instant::now(),
         }
     }
@@ -57,6 +57,9 @@ impl EngineCache {
 pub struct EngineManager {
     paths: PortablePaths,
     cache: Mutex<EngineCache>,
+    /// Separate lock for the active C++ GGUF session so UI calls like `loaded_summary()`
+    /// NEVER deadlock while a streaming GGUF recording is running!
+    gguf: Mutex<Option<LoadedGguf>>,
 }
 
 pub type LiveStreamHandle = (
@@ -69,6 +72,7 @@ impl EngineManager {
         Self {
             paths,
             cache: Mutex::new(EngineCache::new()),
+            gguf: Mutex::new(None),
         }
     }
 
@@ -78,8 +82,8 @@ impl EngineManager {
         for id in c.tiny_models.keys() {
             names.push(id.clone());
         }
-        if let Some(ref g) = c.gguf {
-            names.push(g.model_id.clone());
+        if let Some(ref gid) = c.loaded_gguf_id {
+            names.push(gid.clone());
         }
         if names.is_empty() {
             None
@@ -90,10 +94,16 @@ impl EngineManager {
 
     pub fn unload_all(&self) {
         let mut c = self.cache.lock();
-        if !c.tiny_models.is_empty() || c.gguf.is_some() || c.tiny_lid.is_some() {
+        let unloaded_gguf = if let Some(mut g) = self.gguf.try_lock() {
+            let had = g.take().is_some();
+            c.loaded_gguf_id = None;
+            had
+        } else {
+            false
+        };
+        if !c.tiny_models.is_empty() || unloaded_gguf || c.tiny_lid.is_some() {
             log::info!("Unloading idle speech models to reclaim RAM");
             c.tiny_models.clear();
-            c.gguf = None;
             c.tiny_lid = None;
         }
     }
@@ -104,7 +114,7 @@ impl EngineManager {
         }
         let should_unload = {
             let c = self.cache.lock();
-            (!c.tiny_models.is_empty() || c.gguf.is_some())
+            (!c.tiny_models.is_empty() || c.loaded_gguf_id.is_some())
                 && c.last_used.elapsed() >= Duration::from_secs(idle_minutes as u64 * 60)
         };
         if should_unload {
@@ -124,7 +134,8 @@ impl EngineManager {
         drop(c);
         let loaded = Arc::new(LoadedTinyAsr::load(&self.paths, model_id)?);
         let mut c = self.cache.lock();
-        c.tiny_models.insert(model_id.to_string(), Arc::clone(&loaded));
+        c.tiny_models
+            .insert(model_id.to_string(), Arc::clone(&loaded));
         c.last_used = Instant::now();
         Ok(loaded)
     }
@@ -161,45 +172,15 @@ impl EngineManager {
         Ok(loaded)
     }
 
-    /// Collect all distinct ISO language codes covered by the currently installed
-    /// models/packs so generic `TinyLID` can route automatically across ANY user's languages!
+    /// Collect all distinct ISO language codes covered by the installed primary
+    /// model and TinyASR language packs so `TinyLID` can route automatically.
     pub fn installed_lid_candidates(&self, settings: &AppSettings) -> Vec<&'static str> {
         let primary = find_model(&settings.active_model_id)
             .filter(|spec| is_model_installed(&self.paths, spec.id));
-        let packs = installed_tinyasr_packs(&self.paths);
-        if !settings.paired_language.is_empty() {
-            let mut pair = Vec::new();
-            if let Some(spec) = primary {
-                pair.push(settings.primary_language(spec));
-            }
-            if let Some(&other) = packs.iter().flat_map(|pack| pack.lang_codes)
-                .find(|&&code| code == settings.paired_language && !pair.contains(&code))
-            {
-                pair.push(other);
-            }
-            return pair;
-        }
-        let mut langs: Vec<&'static str> = Vec::new();
-        let mut push_lang = |code: &'static str| {
-            if code != "auto" && !langs.contains(&code) {
-                langs.push(code);
-            }
-        };
-        if let Some(spec) = primary {
-            push_lang(settings.primary_language(spec));
-            // Whisper's catalog entry only lists a placeholder English code.
-            if spec.family != crate::catalog::ModelFamily::Whisper || settings.guided_language.is_empty() {
-                for &c in spec.lang_codes {
-                    push_lang(c);
-                }
-            }
-        }
-        for pack in packs {
-            for &c in pack.lang_codes {
-                push_lang(c);
-            }
-        }
-        langs
+        let preferred = primary
+            .map(|spec| settings.primary_language(spec))
+            .unwrap_or("");
+        crate::catalog::auto_route_languages(&self.paths, primary, preferred)
     }
 
     /// True if Automatic Language Detection (`TinyLID`) can actively switch between
@@ -275,7 +256,10 @@ impl EngineManager {
             return Some(primary);
         }
         // Otherwise check all installed TinyASR packs!
-        installed_tinyasr_packs(&self.paths).into_iter().find(|&pack| pack.lang_codes.contains(&lang)).map(|v| v as _)
+        installed_tinyasr_packs(&self.paths)
+            .into_iter()
+            .find(|&pack| pack.lang_codes.contains(&lang))
+            .map(|v| v as _)
     }
 
     /// Transcribe a recorded 16 kHz mono buffer with optional Auto EN <-> AR TinyLID routing,
@@ -288,7 +272,9 @@ impl EngineManager {
     ) -> Result<TranscriptionResult> {
         let start = Instant::now();
         let Some(primary_id) = self.effective_model_id(settings) else {
-            bail!("No speech model installed yet — open Models tab to download, add a local model, or connect an API");
+            bail!(
+                "No speech model installed yet — open Models tab to download, add a local model, or connect an API"
+            );
         };
 
         // Handle OpenAI-compatible remote/LAN transcription API endpoints.
@@ -326,31 +312,27 @@ impl EngineManager {
                 (text, lang)
             } else {
                 let resolved = resolve_custom_model_path(&self.paths, &custom.path);
-                let mut c = self.cache.lock();
-                c.last_used = Instant::now();
-                let need_load = c
-                    .gguf
+                let mut gslot = self.gguf.lock();
+                self.cache.lock().last_used = Instant::now();
+                let need_load = gslot
                     .as_ref()
                     .map(|g| g.model_id != custom.id)
                     .unwrap_or(true);
                 if need_load {
-                    c.gguf = None;
+                    *gslot = None;
+                    self.cache.lock().loaded_gguf_id = None;
                     let loaded = LoadedGguf::load_from_path(&custom.id, &resolved, &custom.name)?;
-                    c.gguf = Some(loaded);
+                    self.cache.lock().loaded_gguf_id = Some(custom.id.clone());
+                    *gslot = Some(loaded);
                 }
-                let gguf = c.gguf.as_mut().unwrap();
+                let gguf = gslot.as_mut().unwrap();
                 let lang_hint = if custom.default_lang.is_empty() || custom.default_lang == "auto" {
                     None
                 } else {
                     Some(custom.default_lang.as_str())
                 };
-                let (text, det) = gguf.transcribe_batch(
-                    pcm,
-                    lang_hint,
-                    &settings.vocab,
-                    &settings.gguf,
-                    cancel,
-                )?;
+                let (text, det) =
+                    gguf.transcribe_batch(pcm, lang_hint, &settings.vocab, &settings.gguf, cancel)?;
                 let final_lang = det.unwrap_or_else(|| {
                     if custom.default_lang.is_empty() {
                         "auto".to_string()
@@ -394,31 +376,27 @@ impl EngineManager {
                 (text, lang.to_string())
             }
             EngineKind::TranscribeCpp => {
-                let mut c = self.cache.lock();
-                c.last_used = Instant::now();
-                let need_load = c
-                    .gguf
+                let mut gslot = self.gguf.lock();
+                self.cache.lock().last_used = Instant::now();
+                let need_load = gslot
                     .as_ref()
                     .map(|g| g.model_id != target_spec.id)
                     .unwrap_or(true);
                 if need_load {
-                    c.gguf = None;
+                    *gslot = None;
+                    self.cache.lock().loaded_gguf_id = None;
                     let loaded = LoadedGguf::load(&self.paths, target_spec.id)?;
-                    c.gguf = Some(loaded);
+                    self.cache.lock().loaded_gguf_id = Some(target_spec.id.to_string());
+                    *gslot = Some(loaded);
                 }
-                let gguf = c.gguf.as_mut().unwrap();
+                let gguf = gslot.as_mut().unwrap();
                 let lang_hint = if target_lang == "auto" {
                     None
                 } else {
                     Some(target_lang.as_str())
                 };
-                let (text, det) = gguf.transcribe_batch(
-                    pcm,
-                    lang_hint,
-                    &settings.vocab,
-                    &settings.gguf,
-                    cancel,
-                )?;
+                let (text, det) =
+                    gguf.transcribe_batch(pcm, lang_hint, &settings.vocab, &settings.gguf, cancel)?;
                 let final_lang = det.unwrap_or_else(|| {
                     if target_lang == "auto" {
                         "auto".to_string()
@@ -464,35 +442,19 @@ impl EngineManager {
             return (primary.id.to_string(), default_lang.to_string());
         };
 
-        // Keep primary default language unless detected language clears switch confidence!
-        let is_primary_default = lang == default_lang;
-        let should_switch = !is_primary_default && prob >= settings.lid_arabic_threshold;
-        let chosen_lang = if should_switch || default_lang == "auto" {
-            lang.as_str()
-        } else {
-            default_lang
-        };
-
         log::info!(
-            "TinyLID auto-route: detected='{lang}' (p={prob:.2}, threshold={:.2}, candidates={candidates:?}) -> '{chosen_lang}'",
+            "TinyLID auto-route: detected='{lang}' (p={prob:.2}, threshold={:.2}, candidates={candidates:?})",
             settings.lid_arabic_threshold
         );
 
-        if chosen_lang == settings.paired_language
-            && let Some(pack) = installed_tinyasr_packs(&self.paths)
-                .into_iter().find(|pack| pack.lang_codes.contains(&chosen_lang))
-        {
-            return (pack.id.into(), chosen_lang.into());
-        }
-        if primary.multilingual_hintable && crate::catalog::supports_language(primary, chosen_lang) {
-            return (primary.id.to_string(), chosen_lang.to_string());
-        }
-
-        if let Some(target) = self.find_installed_model_for_lang(primary, chosen_lang) {
-            return (target.id.to_string(), chosen_lang.to_string());
-        }
-
-        (primary.id.to_string(), default_lang.to_string())
+        let packs = installed_tinyasr_packs(&self.paths);
+        pick_route(
+            primary,
+            default_lang,
+            Some((lang.as_str(), prob)),
+            settings.lid_arabic_threshold,
+            &packs,
+        )
     }
 
     /// Spawn a live streaming worker for `TinyASR` (or streaming GGUF models) with
@@ -599,17 +561,22 @@ impl EngineManager {
                         if cancel.load(Ordering::Relaxed) {
                             return None;
                         }
-                        let chunk = match rx.recv_timeout(Duration::from_millis(25)) {
+                        let mut chunk = match rx.recv_timeout(Duration::from_millis(25)) {
                             Ok(c) => c,
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                                 on_tick();
                                 if stop.load(Ordering::Relaxed) {
-                                    // Drain any final audio tail queued before mic closed.
+                                    // Coalesce any remaining audio tail into ONE push instead of
+                                    // running N sequential neural passes!
+                                    let mut tail = Vec::new();
                                     while let Ok(rem) = rx.try_recv() {
+                                        tail.extend_from_slice(&rem);
+                                    }
+                                    if !tail.is_empty() {
                                         if !lid_done {
-                                            speech_buf.extend_from_slice(&rem);
+                                            speech_buf.extend_from_slice(&tail);
                                         }
-                                        let _ = session.push(&rem);
+                                        let _ = session.push(&tail);
                                     }
                                     break;
                                 }
@@ -617,6 +584,11 @@ impl EngineManager {
                             }
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         };
+                        // Coalesce any immediately queued audio chunks so CPU hiccups NEVER build
+                        // up a multi-second backlog before stop!
+                        while let Ok(more) = rx.try_recv() {
+                            chunk.extend_from_slice(&more);
+                        }
                         on_tick();
 
                         if !lid_done {
@@ -646,11 +618,18 @@ impl EngineManager {
                         }
 
                         if let Some((committed, tentative)) = session.push(&chunk) {
-                            updates_emitted += 1;
-                            on_preview(LivePreview {
-                                committed: vocab.post_process(&committed),
-                                tentative: vocab.post_process(&tentative),
-                            });
+                            // Hold live preview while initial TinyLID is still classifying the
+                            // first ~0.85 s of speech so Arabic speech doesn't flash English text!
+                            if !auto_lid || lid_done {
+                                updates_emitted += 1;
+                                let combined = crate::live_typer::combine_live_text(
+                                    &committed, &tentative,
+                                );
+                                on_preview(LivePreview {
+                                    committed: vocab.post_process(&combined),
+                                    tentative: String::new(),
+                                });
+                            }
                         }
                     }
 
@@ -690,22 +669,27 @@ impl EngineManager {
                             && let Some((c, t)) = swap_sess.push(&speech_buf)
                         {
                             updates_emitted += 1;
+                            let combined = crate::live_typer::combine_live_text(&c, &t);
                             on_preview(LivePreview {
-                                committed: vocab.post_process(&c),
-                                tentative: vocab.post_process(&t),
+                                committed: vocab.post_process(&combined),
+                                tentative: String::new(),
                             });
                         }
                         loop {
                             if cancel.load(Ordering::Relaxed) {
                                 return None;
                             }
-                            let chunk = match rx.recv_timeout(Duration::from_millis(25)) {
+                            let mut chunk = match rx.recv_timeout(Duration::from_millis(25)) {
                                 Ok(c) => c,
                                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                                     on_tick();
                                     if stop.load(Ordering::Relaxed) {
+                                        let mut tail = Vec::new();
                                         while let Ok(rem) = rx.try_recv() {
-                                            let _ = swap_sess.push(&rem);
+                                            tail.extend_from_slice(&rem);
+                                        }
+                                        if !tail.is_empty() {
+                                            let _ = swap_sess.push(&tail);
                                         }
                                         break;
                                     }
@@ -713,12 +697,18 @@ impl EngineManager {
                                 }
                                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                             };
+                            while let Ok(more) = rx.try_recv() {
+                                chunk.extend_from_slice(&more);
+                            }
                             on_tick();
                             if let Some((committed, tentative)) = swap_sess.push(&chunk) {
                                 updates_emitted += 1;
+                                let combined = crate::live_typer::combine_live_text(
+                                    &committed, &tentative,
+                                );
                                 on_preview(LivePreview {
-                                    committed: vocab.post_process(&committed),
-                                    tentative: vocab.post_process(&tentative),
+                                    committed: vocab.post_process(&combined),
+                                    tentative: String::new(),
                                 });
                             }
                         }
@@ -774,24 +764,27 @@ impl EngineManager {
         let handle = std::thread::Builder::new()
             .name("gguf-live".into())
             .spawn(move || -> Option<TranscriptionResult> {
-                let mut c = mgr.cache.lock();
-                c.last_used = Instant::now();
-                let need_load = c
-                    .gguf
+                let mut gslot = mgr.gguf.lock();
+                mgr.cache.lock().last_used = Instant::now();
+                let need_load = gslot
                     .as_ref()
                     .map(|g| g.model_id != model_id)
                     .unwrap_or(true);
                 if need_load {
-                    c.gguf = None;
+                    *gslot = None;
+                    mgr.cache.lock().loaded_gguf_id = None;
                     match LoadedGguf::load(&mgr.paths, model_id) {
-                        Ok(loaded) => c.gguf = Some(loaded),
+                        Ok(loaded) => {
+                            mgr.cache.lock().loaded_gguf_id = Some(model_id.to_string());
+                            *gslot = Some(loaded);
+                        }
                         Err(e) => {
                             log::warn!("GGUF live preview load skipped: {e}");
                             return None;
                         }
                     }
                 }
-                let gguf = c.gguf.as_mut()?;
+                let gguf = gslot.as_mut()?;
                 let Ok(mut stream) = gguf.begin_stream(hint, &vocab, &gguf_opts) else {
                     return None;
                 };
@@ -800,13 +793,17 @@ impl EngineManager {
                         stream.reset();
                         return None;
                     }
-                    let chunk = match rx.recv_timeout(Duration::from_millis(25)) {
+                    let mut chunk = match rx.recv_timeout(Duration::from_millis(25)) {
                         Ok(c) => c,
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             on_tick();
                             if stop.load(Ordering::Relaxed) {
+                                let mut tail = Vec::new();
                                 while let Ok(rem) = rx.try_recv() {
-                                    let _ = stream.feed(&rem);
+                                    tail.extend_from_slice(&rem);
+                                }
+                                if !tail.is_empty() {
+                                    let _ = stream.feed(&tail);
                                 }
                                 break;
                             }
@@ -814,14 +811,21 @@ impl EngineManager {
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     };
+                    while let Ok(more) = rx.try_recv() {
+                        chunk.extend_from_slice(&more);
+                    }
                     on_tick();
                     if let Ok(upd) = stream.feed(&chunk)
                         && upd.result_changed
                     {
                         let txt = stream.text();
+                        let combined = crate::live_typer::combine_live_text(
+                            &txt.committed,
+                            &txt.tentative,
+                        );
                         on_preview(LivePreview {
-                            committed: vocab.post_process(&txt.committed),
-                            tentative: vocab.post_process(&txt.tentative),
+                            committed: vocab.post_process(&combined),
+                            tentative: String::new(),
                         });
                     }
                 }
@@ -891,13 +895,17 @@ impl EngineManager {
                     if cancel.load(Ordering::Relaxed) {
                         return None;
                     }
-                    let chunk = match rx.recv_timeout(Duration::from_millis(25)) {
+                    let mut chunk = match rx.recv_timeout(Duration::from_millis(25)) {
                         Ok(c) => c,
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             on_tick();
                             if stop.load(Ordering::Relaxed) {
+                                let mut tail = Vec::new();
                                 while let Ok(rem) = rx.try_recv() {
-                                    let _ = session.push(&rem);
+                                    tail.extend_from_slice(&rem);
+                                }
+                                if !tail.is_empty() {
+                                    let _ = session.push(&tail);
                                 }
                                 break;
                             }
@@ -905,11 +913,15 @@ impl EngineManager {
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     };
+                    while let Ok(more) = rx.try_recv() {
+                        chunk.extend_from_slice(&more);
+                    }
                     on_tick();
                     if let Some((committed, tentative)) = session.push(&chunk) {
+                        let combined = crate::live_typer::combine_live_text(&committed, &tentative);
                         on_preview(LivePreview {
-                            committed: vocab.post_process(&committed),
-                            tentative: vocab.post_process(&tentative),
+                            committed: vocab.post_process(&combined),
+                            tentative: String::new(),
                         });
                     }
                 }
@@ -952,24 +964,27 @@ impl EngineManager {
             .name("custom-gguf-live".into())
             .spawn(move || -> Option<TranscriptionResult> {
                 let resolved = resolve_custom_model_path(&mgr.paths, &entry.path);
-                let mut c = mgr.cache.lock();
-                c.last_used = Instant::now();
-                let need_load = c
-                    .gguf
+                let mut gslot = mgr.gguf.lock();
+                mgr.cache.lock().last_used = Instant::now();
+                let need_load = gslot
                     .as_ref()
                     .map(|g| g.model_id != entry.id)
                     .unwrap_or(true);
                 if need_load {
-                    c.gguf = None;
+                    *gslot = None;
+                    mgr.cache.lock().loaded_gguf_id = None;
                     match LoadedGguf::load_from_path(&entry.id, &resolved, &entry.name) {
-                        Ok(loaded) => c.gguf = Some(loaded),
+                        Ok(loaded) => {
+                            mgr.cache.lock().loaded_gguf_id = Some(entry.id.clone());
+                            *gslot = Some(loaded);
+                        }
                         Err(e) => {
                             log::warn!("Custom GGUF live preview load skipped: {e}");
                             return None;
                         }
                     }
                 }
-                let gguf = c.gguf.as_mut()?;
+                let gguf = gslot.as_mut()?;
                 if !gguf.supports_streaming() {
                     return None;
                 }
@@ -986,13 +1001,17 @@ impl EngineManager {
                         stream.reset();
                         return None;
                     }
-                    let chunk = match rx.recv_timeout(Duration::from_millis(25)) {
+                    let mut chunk = match rx.recv_timeout(Duration::from_millis(25)) {
                         Ok(c) => c,
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             on_tick();
                             if stop.load(Ordering::Relaxed) {
+                                let mut tail = Vec::new();
                                 while let Ok(rem) = rx.try_recv() {
-                                    let _ = stream.feed(&rem);
+                                    tail.extend_from_slice(&rem);
+                                }
+                                if !tail.is_empty() {
+                                    let _ = stream.feed(&tail);
                                 }
                                 break;
                             }
@@ -1000,14 +1019,19 @@ impl EngineManager {
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     };
+                    while let Ok(more) = rx.try_recv() {
+                        chunk.extend_from_slice(&more);
+                    }
                     on_tick();
                     if let Ok(upd) = stream.feed(&chunk)
                         && upd.result_changed
                     {
                         let txt = stream.text();
+                        let combined =
+                            crate::live_typer::combine_live_text(&txt.committed, &txt.tentative);
                         on_preview(LivePreview {
-                            committed: vocab.post_process(&txt.committed),
-                            tentative: vocab.post_process(&txt.tentative),
+                            committed: vocab.post_process(&combined),
+                            tentative: String::new(),
                         });
                     }
                 }
@@ -1037,6 +1061,44 @@ impl EngineManager {
     }
 }
 
+/// Decide which model and language handle a recording in Auto mode.
+///
+/// The preferred language is the fallback. A detected language only replaces it
+/// when TinyLID confidence clears the threshold (unless there is no preferred
+/// language, i.e. the primary model defaults to `auto`). The primary model stays
+/// in charge whenever it can handle the language; otherwise an installed TinyASR
+/// pack for that language takes over; otherwise the fallback runs.
+fn pick_route(
+    primary: &'static crate::catalog::ModelSpec,
+    default_lang: &str,
+    detected: Option<(&str, f32)>,
+    threshold: f32,
+    installed_packs: &[&'static crate::catalog::ModelSpec],
+) -> (String, String) {
+    let Some((lang, prob)) = detected else {
+        return (primary.id.to_string(), default_lang.to_string());
+    };
+    let is_primary_default = lang == default_lang;
+    let should_switch = !is_primary_default && prob >= threshold;
+    let chosen = if should_switch || default_lang == "auto" {
+        lang
+    } else {
+        default_lang
+    };
+    if (primary.multilingual_hintable && crate::catalog::supports_language(primary, chosen))
+        || primary.lang_codes.contains(&chosen)
+    {
+        return (primary.id.to_string(), chosen.to_string());
+    }
+    if let Some(pack) = installed_packs
+        .iter()
+        .find(|pack| pack.lang_codes.contains(&chosen))
+    {
+        return (pack.id.to_string(), chosen.to_string());
+    }
+    (primary.id.to_string(), default_lang.to_string())
+}
+
 fn chunk_rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -1052,9 +1114,9 @@ mod routing_tests {
     use std::fs;
 
     #[test]
-    fn english_arabic_scope_excludes_other_languages_and_needs_both_packs() {
+    fn auto_candidates_cover_primary_model_and_installed_packs() {
         let dir = std::env::temp_dir().join(format!(
-            "murmur-pair-{}-{}",
+            "murmur-route-{}-{}",
             std::process::id(),
             chrono::Utc::now().timestamp_micros()
         ));
@@ -1068,18 +1130,26 @@ mod routing_tests {
         }
         let en = find_model("tinyasr-en").unwrap();
         fs::write(model_path(&paths, en), &stub).unwrap();
-        assert!(manager.installed_lid_candidates(&settings).contains(&"es"));
-        settings.paired_language = "ar".into();
-        assert!(!manager.bilingual_auto_ready(&settings));
-        assert_eq!(manager.installed_lid_candidates(&settings), ["en"]);
+        assert!(manager.bilingual_auto_ready(&settings));
+        assert_eq!(
+            manager.installed_lid_candidates(&settings),
+            ["en", "es", "it", "pt"]
+        );
+
         let ar = find_model("tinyasr-ar").unwrap();
         fs::write(model_path(&paths, ar), &stub).unwrap();
-        assert!(manager.bilingual_auto_ready(&settings));
-        assert_eq!(manager.installed_lid_candidates(&settings), ["en", "ar"]);
+        assert_eq!(
+            manager.installed_lid_candidates(&settings),
+            ["en", "es", "it", "pt", "ar"]
+        );
+
         let batch = find_model("canary-180m-flash").unwrap();
         fs::write(model_path(&paths, batch), &stub).unwrap();
         settings.active_model_id = batch.id.into();
-        assert_eq!(manager.installed_lid_candidates(&settings), ["en", "ar"]);
+        assert_eq!(
+            manager.installed_lid_candidates(&settings),
+            ["en", "de", "es", "fr", "it", "pt", "ar"]
+        );
         assert_eq!(
             manager
                 .find_installed_model_for_lang(batch, "ar")
@@ -1094,27 +1164,104 @@ mod routing_tests {
                 .id,
             batch.id
         );
+
         settings.auto_bilingual_en_ar = false;
         assert_eq!(
             manager.route_language(&[], batch, &settings),
             (batch.id.into(), "en".into())
         );
+
+        settings.auto_bilingual_en_ar = true;
         settings.active_model_id = "tinyasr-en".into();
         settings.guided_language = "pt".into();
+        assert_eq!(settings.primary_language(en), "pt");
+        assert_eq!(
+            manager.installed_lid_candidates(&settings),
+            ["pt", "en", "es", "it", "ar"]
+        );
         assert_eq!(
             manager.route_language(&[], en, &settings),
-            (en.id.into(), "pt".into())
+            (en.id.into(), "pt".into()),
+            "without a usable TinyLID the preferred language is the fallback"
         );
-        settings.auto_bilingual_en_ar = true;
-        settings.paired_language = "it".into();
-        assert_eq!(manager.installed_lid_candidates(&settings), ["pt", "it"]);
+
         let whisper = find_model("whisper-small-q4").unwrap();
         fs::write(model_path(&paths, whisper), &stub).unwrap();
         settings.active_model_id = whisper.id.into();
         settings.guided_language = "es".into();
-        assert_eq!(manager.installed_lid_candidates(&settings), ["es", "it"]);
+        let whisper_langs = manager.installed_lid_candidates(&settings);
+        assert_eq!(whisper_langs[0], "es");
+        assert!(whisper_langs.contains(&"en"));
+        assert!(whisper_langs.contains(&"ja"));
+        assert!(whisper_langs.contains(&"ar"));
         settings.auto_bilingual_en_ar = false;
-        assert_eq!(manager.route_language(&[], whisper, &settings), (whisper.id.into(), "es".into()));
+        assert_eq!(
+            manager.route_language(&[], whisper, &settings),
+            (whisper.id.into(), "es".into())
+        );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn auto_routes_to_primary_then_installed_pack_then_fallback() {
+        let en = find_model("tinyasr-en").unwrap();
+        let batch = find_model("canary-180m-flash").unwrap();
+        let ar = find_model("tinyasr-ar").unwrap();
+
+        // Primary handles the detected language through its own hints.
+        assert_eq!(
+            pick_route(en, "en", Some(("es", 0.9)), 0.58, &[]),
+            (en.id.into(), "es".into())
+        );
+        assert_eq!(
+            pick_route(batch, "en", Some(("de", 0.9)), 0.58, &[]),
+            (batch.id.into(), "de".into())
+        );
+
+        // Outside the primary model, an installed TinyASR pack takes over.
+        assert_eq!(
+            pick_route(en, "en", Some(("ar", 0.9)), 0.58, &[en, ar]),
+            (ar.id.into(), "ar".into())
+        );
+        assert_eq!(
+            pick_route(batch, "en", Some(("ar", 0.9)), 0.58, &[ar]),
+            (ar.id.into(), "ar".into())
+        );
+
+        // Without a pack for the detected language, fall back to the primary language.
+        assert_eq!(
+            pick_route(en, "en", Some(("ar", 0.9)), 0.58, &[en]),
+            (en.id.into(), "en".into())
+        );
+
+        // Low confidence keeps the preferred language and its model.
+        assert_eq!(
+            pick_route(en, "en", Some(("ar", 0.4)), 0.58, &[en, ar]),
+            (en.id.into(), "en".into())
+        );
+        assert_eq!(
+            pick_route(en, "es", Some(("ar", 0.4)), 0.58, &[en, ar]),
+            (en.id.into(), "es".into())
+        );
+    }
+
+    #[test]
+    fn auto_switches_models_that_default_to_automatic_detection() {
+        let whisper = find_model("whisper-small-q4").unwrap();
+        let ar = find_model("tinyasr-ar").unwrap();
+        assert_eq!(
+            pick_route(whisper, "auto", Some(("ja", 0.2)), 0.58, &[]),
+            (whisper.id.into(), "ja".into())
+        );
+        assert_eq!(
+            pick_route(whisper, "auto", Some(("sw", 0.9)), 0.58, &[ar]),
+            (whisper.id.into(), "sw".into())
+        );
+
+        let nemotron = find_model("nemotron-3.5-asr-streaming-0.6b").unwrap();
+        assert_eq!(
+            pick_route(nemotron, "auto", Some(("de", 0.9)), 0.58, &[]),
+            (nemotron.id.into(), "de".into())
+        );
     }
 }
