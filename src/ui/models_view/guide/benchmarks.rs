@@ -1,4 +1,4 @@
-﻿//! Snapshot from 2026-12-30. See docs/model-guide.md for sources and scope.
+//! Snapshot from 2026-12-30. See docs/model-guide.md for sources and scope.
 //! Integer hundredths of one percent. Omitted measurements never enter a frontier.
 
 // LibriSpeech test-clean, exact GGUF quantization, transcribe.cpp model cards.

@@ -151,21 +151,24 @@ jobs:
             $changelogSection = ($buf -join "`n").Trim()
           }
 
+          if ($changelogSection -notmatch '(?m)^- .+') {
+            throw "Missing release notes for $tag. Add a versioned CHANGELOG.md section before publishing."
+          }
+
           $header = @(
             "## Murmur $tag",
             "",
             "Local-first Windows dictation studio in Rust with focus-locked live textbox streaming, 4 resizable floating indicator styles, floating Quick Note scratchpad, 7 offline speech engine families + BYOM + OpenAI-compatible API mode, and editable vocabulary & spoken command packs."
           )
-          if ($changelogSection) {
-            $header += @("", "### What's Changed", "", $changelogSection)
-          }
+          $header += @("", $changelogSection)
+          $download = "https://github.com/${{ github.repository }}/releases/download/$tag"
           $footer = @(
             "",
             "### Downloads",
-            "- **Windows Installer (``Murmur-$tag-windows-x64-setup.exe``)** — Standard installer (user or machine scope). Stores your settings, models, and history safely in ``%LOCALAPPDATA%\Murmur\Data`` across upgrades.",
-            "- **Portable Bundle (``Murmur-$tag-windows-x64-portable.zip``)** — Zero-install archive with ``portable.mode``. Extract anywhere (including USB drives); all state stays inside ``.\Data\``.",
-            "- **WinGet Manifests (``Murmur-$tag-winget-manifests.zip``)** — Validated Microsoft WinGet 1.9.0 package manifests (``anonyplus.Murmur``).",
-            "- **Checksums (``SHA256SUMS.txt``)** — SHA-256 hashes verified automatically by Murmur's built-in updater.",
+            "- **[Windows Installer]($download/Murmur-$tag-windows-x64-setup.exe)** — Standard installer (user or machine scope). Stores your settings, models, and history safely in ``%LOCALAPPDATA%\Murmur\Data`` across upgrades.",
+            "- **[Portable Bundle]($download/Murmur-$tag-windows-x64-portable.zip)** — Zero-install archive with ``portable.mode``. Extract anywhere (including USB drives); all state stays inside ``.\Data\``.",
+            "- **[WinGet Manifests]($download/Murmur-$tag-winget-manifests.zip)** — Validated Microsoft WinGet 1.9.0 package manifests (``anonyplus.Murmur``).",
+            "- **[Checksums]($download/SHA256SUMS.txt)** — SHA-256 hashes verified automatically by Murmur's built-in updater.",
             "",
             "### Verify Integrity",
             '```powershell',

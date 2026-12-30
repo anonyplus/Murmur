@@ -619,6 +619,8 @@ pub struct AppSettings {
     pub gguf: GgufEngineOptions,
     /// User-registered local `.gguf` / `.tzf` models ("Bring Your Own Model").
     pub custom_models: Vec<CustomModelEntry>,
+    /// Copy imported models into `Data/models/custom/` so a portable copy carries them.
+    pub copy_imported_models: bool,
     /// User-configured OpenAI-compatible transcription API endpoints (local LAN or cloud).
     pub api_endpoints: Vec<ApiEndpointConfig>,
 }
@@ -675,6 +677,7 @@ impl Default for AppSettings {
             vocab: VocabConfig::default(),
             gguf: GgufEngineOptions::default(),
             custom_models: Vec::new(),
+            copy_imported_models: true,
             api_endpoints: Vec::new(),
         }
     }

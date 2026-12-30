@@ -124,7 +124,7 @@ const COHERE_LANGS: &[(&str, &str)] = &[
     ("vi", "Vietnamese"),
 ];
 
-/// Complete Whisper ISO-639 language list (Cantonese requires the v3 tokenizer).
+// Whisper language tokens. Cantonese requires the v3 tokenizer.
 pub const WHISPER_LANGS: &[(&str, &str)] = &[
     ("auto", "Auto-detect"),
     ("af", "Afrikaans"),
@@ -229,7 +229,7 @@ pub const WHISPER_LANGS: &[(&str, &str)] = &[
     ("yo", "Yoruba"),
 ];
 
-/// Nemotron 3.5 multilingual decoder expects a region-qualified locale code.
+// The multilingual Nemotron decoder expects a locale, including the region.
 pub fn nemotron_locale(code: &str) -> Option<&'static str> {
     match code {
         "ar" => Some("ar-AR"),
@@ -277,19 +277,71 @@ pub fn supports_language(model: &ModelSpec, code: &str) -> bool {
     model.lang_codes.contains(&code)
 }
 
-/// Concise language-coverage badge for a model (e.g. `"Multilingual · 14 langs"`,
-/// `"Multilingual · 99 langs"`, `"Multilingual · 4 langs"`, or `"Single-lang pack"`).
-pub fn multilingual_badge_label(model: &ModelSpec) -> Option<String> {
-    if model.family == ModelFamily::Whisper {
-        return Some("Multilingual · 99 langs".into());
+/// Language codes the model itself can transcribe when given a TinyLID hint.
+pub fn supported_languages(model: &ModelSpec) -> Vec<&'static str> {
+    if matches!(model.family, ModelFamily::Whisper) || model.id.starts_with("nemotron-3.5-") {
+        return WHISPER_LANGS[1..]
+            .iter()
+            .map(|&(code, _)| code)
+            .filter(|&code| supports_language(model, code))
+            .collect();
     }
-    if model.id.starts_with("nemotron-3.5-") {
-        return Some("Multilingual · 28 langs".into());
+    model.lang_codes.to_vec()
+}
+
+/// Every language reachable through the installed TinyASR packs, without duplicates.
+pub fn tinyasr_language_codes() -> Vec<&'static str> {
+    let mut codes = Vec::new();
+    for pack in TINYASR_PACKS {
+        for &code in pack.lang_codes {
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
     }
-    if model.lang_codes.len() > 1 {
-        return Some(format!("Multilingual · {} langs", model.lang_codes.len()));
+    codes
+}
+
+/// Number of languages advertised for the model family, including languages the
+/// quantized runtime detects or selects internally.
+pub fn language_count(model: &ModelSpec) -> usize {
+    match model.family {
+        ModelFamily::TinyAsr => tinyasr_language_codes().len(),
+        ModelFamily::Whisper => supported_languages(model).len(),
+        _ if model.id.starts_with("nemotron-3.5-") => 32,
+        _ if model.id.starts_with("parakeet-tdt-0.6b-v3")
+            || model.id.starts_with("canary-1b-v2") =>
+        {
+            25
+        }
+        _ => supported_languages(model).len(),
     }
-    None
+}
+
+/// Short badge shown beside a model in the guide.
+pub fn language_coverage(model: &ModelSpec) -> String {
+    if model.family == ModelFamily::TinyAsr {
+        return "Multilingual · add packs".into();
+    }
+    let count = language_count(model);
+    if count > 1 {
+        return format!("Multilingual · {count} languages");
+    }
+    let code = model
+        .lang_codes
+        .first()
+        .copied()
+        .unwrap_or(model.default_lang);
+    let name = WHISPER_LANGS
+        .iter()
+        .find(|&&(c, _)| c == code)
+        .map(|&(_, name)| name)
+        .unwrap_or("One language");
+    if name == "English" {
+        "English only".into()
+    } else {
+        format!("{name} only")
+    }
 }
 
 pub fn family_meta(family: ModelFamily) -> &'static FamilyMeta {
@@ -453,6 +505,9 @@ pub const TINYASR_PAR: CompanionAsset = CompanionAsset {
 };
 
 pub const TINYASR_COMPANIONS: &[CompanionAsset] = &[TINYASR_VAD, TINYASR_LID, TINYASR_PAR];
+
+/// Synthetic download id for installing TinyLID and its shared companion files directly.
+pub const COMPANIONS_ID: &str = "companions";
 
 /// Official modular TinyASR language packs (~30–37 MB each) hosted by `TelegramMessenger/TinyASR`.
 /// Backwards-compatible IDs (`tinyasr-en`, `tinyasr-ar`) map seamlessly to existing local files!
@@ -990,14 +1045,13 @@ pub const GGUF_MODELS: &[ModelSpec] = &[
         default_lang: "en",
         multilingual_hintable: false,
     },
-
     // --- Cohere Transcribe ---
     ModelSpec {
         id: "cohere-transcribe-2.0-nano",
         family: ModelFamily::Cohere,
         name: "Cohere Transcribe 2 Nano (14 Langs) · Q4_K_M",
         short_chip: "2 Nano · Q4",
-        subtitle: "4.05% EN / 10.4% AR · Best Accuracy/MB",
+        subtitle: "Compact 14-language transcription",
         engine: EngineKind::TranscribeCpp,
         filename: "cohere-transcribe-2.0-nano-Q4_K_M.gguf",
         download_url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/main/cohere-transcribe-2.0-nano-Q4_K_M.gguf",
@@ -1005,7 +1059,7 @@ pub const GGUF_MODELS: &[ModelSpec] = &[
         is_gzip: false,
         sha256: Some("96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81"),
         size_badge: "319 MB",
-        accuracy_badge: "4.05% EN",
+        accuracy_badge: "14-Lang Q4",
         speed_badge: "18.9× RT",
         streaming: false,
         native_hotwords: false,
@@ -1110,7 +1164,6 @@ pub const GGUF_MODELS: &[ModelSpec] = &[
         default_lang: "ar",
         multilingual_hintable: false,
     },
-
     // --- NVIDIA Canary ---
     ModelSpec {
         id: "canary-180m-flash",
@@ -1222,7 +1275,6 @@ pub const GGUF_MODELS: &[ModelSpec] = &[
         default_lang: "en",
         multilingual_hintable: true,
     },
-
     // --- NVIDIA Nemotron ---
     ModelSpec {
         id: "nemotron-3.5-asr-streaming-0.6b",
@@ -1244,7 +1296,7 @@ pub const GGUF_MODELS: &[ModelSpec] = &[
         languages_summary: "32 languages (Auto LID)",
         lang_codes: &["en"],
         default_lang: "auto",
-        multilingual_hintable: false,
+        multilingual_hintable: true,
     },
     ModelSpec {
         id: "nemotron-3.5-asr-streaming-0.6b-q8",
@@ -1266,7 +1318,7 @@ pub const GGUF_MODELS: &[ModelSpec] = &[
         languages_summary: "32 languages (Auto LID)",
         lang_codes: &["en"],
         default_lang: "auto",
-        multilingual_hintable: false,
+        multilingual_hintable: true,
     },
     ModelSpec {
         id: "nemotron-speech-en-0.6b-q4",
@@ -1312,7 +1364,6 @@ pub const GGUF_MODELS: &[ModelSpec] = &[
         default_lang: "en",
         multilingual_hintable: false,
     },
-
     // --- Moonshine Streaming ---
     ModelSpec {
         id: "moonshine-streaming-tiny-q8",
@@ -1380,7 +1431,6 @@ pub const GGUF_MODELS: &[ModelSpec] = &[
         default_lang: "en",
         multilingual_hintable: false,
     },
-
     // --- OpenAI Whisper ---
     ModelSpec {
         id: "whisper-tiny-q4",
@@ -1587,13 +1637,101 @@ pub fn is_custom_model_installed(
     }
 }
 
+/// Murmur-owned copies of imported models. Deleting one removes the file.
+pub fn custom_models_dir(paths: &PortablePaths) -> PathBuf {
+    paths.models_dir.join("custom")
+}
+
+/// Files inside `Data/models/` are saved relative to it, so a portable copy of
+/// Murmur keeps its imported models when the folder moves.
+pub fn portable_model_path(paths: &PortablePaths, file: &Path) -> String {
+    file.strip_prefix(&paths.models_dir)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// True when the entry points at a copy inside `Data/models/custom/`, rather
+/// than a file the user keeps somewhere else.
+pub fn is_murmur_copy(paths: &PortablePaths, entry: &crate::settings::CustomModelEntry) -> bool {
+    let file = resolve_custom_model_path(paths, &entry.path);
+    file.parent() == Some(custom_models_dir(paths).as_path())
+        && (entry.is_gguf() || entry.is_tinyasr())
+}
+
+pub fn unique_custom_id(existing: &[crate::settings::CustomModelEntry], name: &str) -> String {
+    let slug: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slug = match slug.trim_matches('-') {
+        "" => "local-model",
+        s => s,
+    };
+    let mut id = format!("custom:{slug}");
+    let mut suffix = 2usize;
+    while existing.iter().any(|m| m.id == id) {
+        id = format!("custom:{slug}-{suffix}");
+        suffix += 1;
+    }
+    id
+}
+
+/// Progress of copying a picked model into `Data/models/custom/`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ModelImport {
+    #[default]
+    Idle,
+    Copying(String),
+    Done(PathBuf),
+    Failed(String),
+}
+
+/// Copy a model into `Data/models/custom/`. A file with the same name and contents
+/// is treated as the same import. Copies land under a `.part` name first, so
+/// the folder scan never registers a half-written model.
+pub fn copy_model_into_custom_dir(paths: &PortablePaths, src: &Path) -> Result<PathBuf> {
+    let dir = custom_models_dir(paths);
+    if src.starts_with(&dir) {
+        return Ok(src.to_path_buf());
+    }
+    fs::create_dir_all(&dir)?;
+    let len = src.metadata().context("model file not found")?.len();
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("custom-model");
+    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("gguf");
+    let mut dest = dir.join(format!("{stem}.{ext}"));
+    let mut suffix = 2usize;
+    while let Ok(meta) = dest.metadata() {
+        if meta.len() == len && sha256_file(src)? == sha256_file(&dest)? {
+            return Ok(dest);
+        }
+        dest = dir.join(format!("{stem}-{suffix}.{ext}"));
+        suffix += 1;
+    }
+    let part = part_path(&dest);
+    if let Err(e) = fs::copy(src, &part).and_then(|_| fs::rename(&part, &dest)) {
+        let _ = fs::remove_file(&part);
+        return Err(e).context("could not copy the model into Murmur's folder");
+    }
+    Ok(dest)
+}
+
 /// Scan `Data/models/custom/` for any `.gguf` or `.tzf` files dropped directly by the user
 /// and return synthetic `CustomModelEntry` candidates for any not yet registered.
 pub fn discover_dropped_custom_models(
     paths: &PortablePaths,
     existing: &[crate::settings::CustomModelEntry],
 ) -> Vec<crate::settings::CustomModelEntry> {
-    let custom_dir = paths.models_dir.join("custom");
+    let custom_dir = custom_models_dir(paths);
     let Ok(rd) = fs::read_dir(&custom_dir) else {
         return Vec::new();
     };
@@ -1611,9 +1749,10 @@ pub fn discover_dropped_custom_models(
         if ext != "gguf" && ext != "tzf" {
             continue;
         }
-        let p_str = p.to_string_lossy().to_string();
+        let p_str = portable_model_path(paths, &p);
         if existing
             .iter()
+            .chain(&found)
             .any(|e| resolve_custom_model_path(paths, &e.path) == p)
         {
             continue;
@@ -1623,8 +1762,9 @@ pub fn discover_dropped_custom_models(
             .and_then(|s| s.to_str())
             .unwrap_or("custom-model")
             .to_string();
+        let taken: Vec<_> = existing.iter().chain(&found).cloned().collect();
         found.push(crate::settings::CustomModelEntry {
-            id: format!("custom:{stem}"),
+            id: unique_custom_id(&taken, &stem),
             name: stem,
             path: p_str,
             default_lang: "auto".into(),
@@ -1635,6 +1775,40 @@ pub fn discover_dropped_custom_models(
 
 pub fn installed_tinyasr_packs(paths: &PortablePaths) -> Vec<&'static ModelSpec> {
     installed_in_family(paths, ModelFamily::TinyAsr)
+}
+
+/// Every language TinyLID should consider for Auto switching: the preferred
+/// language, what the installed primary model can handle, and every installed
+/// TinyASR language pack. The preferred language stays first as the fallback.
+pub fn auto_route_languages(
+    paths: &PortablePaths,
+    primary: Option<&ModelSpec>,
+    preferred: &'static str,
+) -> Vec<&'static str> {
+    let mut langs: Vec<&'static str> = Vec::new();
+    let mut push = |code: &'static str| {
+        if !matches!(code, "" | "auto") && !langs.contains(&code) {
+            langs.push(code);
+        }
+    };
+    push(preferred);
+    if let Some(spec) = primary {
+        if spec.multilingual_hintable {
+            for code in supported_languages(spec) {
+                push(code);
+            }
+        } else {
+            for &code in spec.lang_codes {
+                push(code);
+            }
+        }
+    }
+    for pack in installed_tinyasr_packs(paths) {
+        for &code in pack.lang_codes {
+            push(code);
+        }
+    }
+    langs
 }
 
 pub fn model_path(paths: &PortablePaths, spec: &ModelSpec) -> PathBuf {
@@ -1738,9 +1912,10 @@ impl DownloadManager {
     pub fn clear_error(&self, model_id: &str) {
         let mut map = self.active.lock();
         if let Some(a) = map.get(model_id)
-            && a.progress.finished {
-                map.remove(model_id);
-            }
+            && a.progress.finished
+        {
+            map.remove(model_id);
+        }
     }
 
     pub fn delete_model(&self, model_id: &str) -> Result<()> {
@@ -1759,6 +1934,120 @@ impl DownloadManager {
         Ok(())
     }
 
+    /// Download TinyLID and the other shared TinyASR companions without
+    /// installing a language pack first. Only missing files are fetched.
+    pub fn start_companions(&self, on_update: Arc<dyn Fn(Option<String>) + Send + Sync>) {
+        let missing: Vec<CompanionAsset> = TINYASR_COMPANIONS
+            .iter()
+            .copied()
+            .filter(|asset| !companion_installed(&self.paths, *asset))
+            .collect();
+        let total: u64 = missing.iter().map(|asset| asset.download_bytes).sum();
+        {
+            let mut map = self.active.lock();
+            if let Some(existing) = map.get(COMPANIONS_ID)
+                && !existing.progress.finished
+            {
+                return;
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            map.insert(
+                COMPANIONS_ID.to_string(),
+                ActiveDownload {
+                    progress: DownloadProgress {
+                        model_id: COMPANIONS_ID.to_string(),
+                        stage: "Connecting...".into(),
+                        downloaded: 0,
+                        total,
+                        bytes_per_sec: 0.0,
+                        finished: false,
+                        error: None,
+                    },
+                    cancel,
+                },
+            );
+        }
+
+        let paths = self.paths.clone();
+        let active = Arc::clone(&self.active);
+        let id = COMPANIONS_ID.to_string();
+
+        std::thread::Builder::new()
+            .name("dl-companions".into())
+            .spawn(move || {
+                let cancel = active
+                    .lock()
+                    .get(&id)
+                    .map(|a| Arc::clone(&a.cancel))
+                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+
+                let result = (|| -> Result<()> {
+                    if missing.is_empty() {
+                        return Ok(());
+                    }
+                    let client = download_client()?;
+                    let mut done = 0u64;
+                    let _guard = COMPANION_DOWNLOAD.lock();
+                    for asset in &missing {
+                        if companion_installed(&paths, *asset) {
+                            done += asset.download_bytes;
+                            continue;
+                        }
+                        if cancel.load(Ordering::SeqCst) {
+                            bail!("cancelled");
+                        }
+                        let dest = companion_path(&paths, *asset);
+                        let stage = format!("Fetching {}...", asset.filename);
+                        let base = done;
+                        let stage_cb = stage.clone();
+                        download_and_finalize(
+                            &client,
+                            asset.url,
+                            &dest,
+                            true,
+                            None,
+                            asset.download_bytes,
+                            &cancel,
+                            |dl, _tot, bps| {
+                                let downloaded = (base + dl.min(asset.download_bytes)).min(total);
+                                if let Some(entry) = active.lock().get_mut(&id) {
+                                    entry.progress.stage = stage_cb.clone();
+                                    entry.progress.downloaded = downloaded;
+                                    entry.progress.total = total;
+                                    entry.progress.bytes_per_sec = bps;
+                                }
+                                on_update(None);
+                            },
+                        )?;
+                        done += asset.download_bytes;
+                    }
+                    Ok(())
+                })();
+
+                match result {
+                    Ok(()) => {
+                        active.lock().remove(&id);
+                        on_update(Some("TinyLID ready!".into()));
+                    }
+                    Err(e) => {
+                        let msg = if cancel.load(Ordering::SeqCst) {
+                            active.lock().remove(&id);
+                            Some("Cancelled TinyLID download".into())
+                        } else {
+                            if let Some(entry) = active.lock().get_mut(&id) {
+                                entry.progress.finished = true;
+                                entry.progress.error = Some(e.to_string());
+                                entry.progress.stage = "Failed".into();
+                            }
+                            Some(format!("Download failed for TinyLID: {e}"))
+                        };
+                        on_update(msg);
+                    }
+                }
+            })
+            .ok();
+    }
+
     pub fn start_download(
         &self,
         model_id: &str,
@@ -1770,9 +2059,10 @@ impl DownloadManager {
         {
             let mut map = self.active.lock();
             if let Some(existing) = map.get(model_id)
-                && !existing.progress.finished {
-                    return;
-                }
+                && !existing.progress.finished
+            {
+                return;
+            }
             let cancel = Arc::new(AtomicBool::new(false));
             map.insert(
                 model_id.to_string(),
@@ -1847,27 +2137,44 @@ fn part_path(target: &Path) -> PathBuf {
     target.with_file_name(name)
 }
 
+// Language packs and standalone TinyLID installs share the same temporary files.
+// Only their worker threads wait here. Model weights still download independently.
+static COMPANION_DOWNLOAD: Mutex<()> = Mutex::new(());
+
+fn companion_installed(paths: &PortablePaths, asset: CompanionAsset) -> bool {
+    companion_path(paths, asset)
+        .metadata()
+        .map(|m| m.len() > 16 * 1024)
+        .unwrap_or(false)
+}
+
+fn download_client() -> Result<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(60 * 30))
+        .user_agent(concat!(
+            "Murmur/",
+            env!("CARGO_PKG_VERSION"),
+            " (Local Rust ASR)"
+        ))
+        .build()?)
+}
+
 fn run_model_download(
     paths: &PortablePaths,
     spec: &ModelSpec,
     cancel: &AtomicBool,
     mut report: impl FnMut(&str, u64, u64, f64),
 ) -> Result<()> {
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(60 * 30))
-        .user_agent(format!(
-            "Murmur/{} (Local Rust ASR)",
-            env!("CARGO_PKG_VERSION")
-        ))
-        .build()?;
+    let client = download_client()?;
 
     if spec.engine == EngineKind::TinyAsr
         || matches!(spec.family, ModelFamily::Cohere | ModelFamily::Canary)
     {
+        let _guard = COMPANION_DOWNLOAD.lock();
         for asset in TINYASR_COMPANIONS {
             let dest = companion_path(paths, *asset);
-            if dest.metadata().map(|m| m.len() > 16 * 1024).unwrap_or(false) {
+            if companion_installed(paths, *asset) {
                 continue;
             }
             if cancel.load(Ordering::SeqCst) {
@@ -1929,7 +2236,10 @@ fn download_and_finalize(
     if status.as_u16() == 416 {
         let _ = fs::remove_file(&part);
         existing_len = 0;
-        resp = client.get(url).send().with_context(|| format!("GET {url}"))?;
+        resp = client
+            .get(url)
+            .send()
+            .with_context(|| format!("GET {url}"))?;
     } else if existing_len > 0 && status.as_u16() == 200 {
         existing_len = 0;
     }
@@ -2041,4 +2351,154 @@ fn sha256_file(path: &Path) -> Result<String> {
         let _ = write!(&mut hex, "{b:02x}");
     }
     Ok(hex)
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::*;
+
+    #[test]
+    fn coverage_badges_describe_multilingual_and_single_language_models() {
+        let cases = [
+            ("tinyasr-en", "Multilingual · add packs"),
+            ("tinyasr-ar", "Multilingual · add packs"),
+            ("whisper-tiny-q4", "Multilingual · 99 languages"),
+            ("cohere-transcribe-2.0-nano", "Multilingual · 14 languages"),
+            ("canary-180m-flash", "Multilingual · 4 languages"),
+            ("parakeet-tdt-0.6b-v3-q4", "Multilingual · 25 languages"),
+            ("canary-1b-v2-q4", "Multilingual · 25 languages"),
+            (
+                "nemotron-3.5-asr-streaming-0.6b",
+                "Multilingual · 32 languages",
+            ),
+            ("moonshine-streaming-tiny-q8", "English only"),
+            ("parakeet-tdt-ctc-110m-q4", "English only"),
+            ("cohere-transcribe-arabic-q4", "Arabic only"),
+        ];
+        for (id, expected) in cases {
+            assert_eq!(language_coverage(find_model(id).unwrap()), expected, "{id}");
+        }
+        assert!(tinyasr_language_codes().len() >= 35);
+        assert!(language_count(find_model("tinyasr-en").unwrap()) > 30);
+    }
+
+    #[test]
+    fn supported_languages_follow_family_capabilities() {
+        let whisper = find_model("whisper-tiny-q4").unwrap();
+        let turbo = find_model("whisper-large-v3-turbo-q4").unwrap();
+        assert_eq!(supported_languages(whisper).len(), 99);
+        assert!(supported_languages(whisper).contains(&"sw"));
+        assert!(!supported_languages(whisper).contains(&"yue"));
+        assert!(supported_languages(turbo).contains(&"yue"));
+        assert_eq!(supported_languages(turbo).len(), 100);
+        let nemotron = find_model("nemotron-3.5-asr-streaming-0.6b").unwrap();
+        let nemotron_langs = supported_languages(nemotron);
+        assert!(nemotron_langs.contains(&"de"));
+        assert!(!nemotron_langs.contains(&"sw"));
+        let cohere = find_model("cohere-transcribe-2.0-nano").unwrap();
+        assert_eq!(supported_languages(cohere).len(), 14);
+    }
+
+    #[test]
+    fn auto_candidates_cover_primary_and_installed_packs_with_preferred_first() {
+        let root = std::env::temp_dir().join(format!(
+            "murmur-langs-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        let data = root.join("Data");
+        fs::create_dir_all(&data).unwrap();
+        let paths = PortablePaths::from_data_dir(root.clone(), data).unwrap();
+        let cohere = find_model("cohere-transcribe-2.0-nano").unwrap();
+        let empty = auto_route_languages(&paths, Some(cohere), "ar");
+        assert_eq!(empty[0], "ar");
+        assert!(empty.contains(&"de"));
+        assert!(!empty.contains(&"sw"));
+
+        let stub = vec![0u8; 70_000];
+        fs::write(companion_path(&paths, TINYASR_VAD), vec![0u8; 20_000]).unwrap();
+        let ar_pack = find_model("tinyasr-ar").unwrap();
+        fs::write(model_path(&paths, ar_pack), &stub).unwrap();
+        let with_pack = auto_route_languages(&paths, Some(cohere), "en");
+        assert_eq!(with_pack[0], "en");
+        assert!(with_pack.contains(&"ar"));
+        let no_primary = auto_route_languages(&paths, None, "");
+        assert_eq!(no_primary, ["ar"]);
+
+        let tiny = find_model("tinyasr-en").unwrap();
+        let tiny_langs = auto_route_languages(&paths, Some(tiny), "en");
+        assert_eq!(&tiny_langs[..4], ["en", "es", "it", "pt"]);
+        assert!(tiny_langs.contains(&"ar"));
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    use crate::settings::CustomModelEntry;
+
+    #[test]
+    fn imported_copies_are_portable_and_deduplicated() {
+        let root = std::env::temp_dir().join(format!(
+            "murmur-import-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        let data = root.join("Data");
+        fs::create_dir_all(&data).unwrap();
+        let paths = PortablePaths::from_data_dir(root.clone(), data).unwrap();
+        let outside = root.join("Downloads");
+        fs::create_dir_all(&outside).unwrap();
+        let src = outside.join("my model.gguf");
+        fs::write(&src, vec![7u8; 70_000]).unwrap();
+
+        let copy = copy_model_into_custom_dir(&paths, &src).unwrap();
+        assert!(copy.starts_with(custom_models_dir(&paths)));
+        assert_eq!(fs::read(&copy).unwrap().len(), 70_000);
+        assert!(!part_path(&copy).exists());
+        assert!(src.exists(), "the original file is never moved");
+        assert_eq!(copy_model_into_custom_dir(&paths, &src).unwrap(), copy);
+        assert_eq!(copy_model_into_custom_dir(&paths, &copy).unwrap(), copy);
+
+        // A different file with the same name gets its own copy.
+        let other = root.join("my model.gguf");
+        fs::write(&other, vec![1u8; 70_000]).unwrap();
+        let second = copy_model_into_custom_dir(&paths, &other).unwrap();
+        assert_ne!(second, copy);
+
+        let stored = portable_model_path(&paths, &copy);
+        assert!(PathBuf::from(&stored).is_relative());
+        assert_eq!(resolve_custom_model_path(&paths, &stored), copy);
+        assert_eq!(portable_model_path(&paths, &src), src.to_string_lossy());
+
+        let owned = CustomModelEntry {
+            id: "custom:a".into(),
+            name: "a".into(),
+            path: stored,
+            default_lang: "auto".into(),
+        };
+        let linked = CustomModelEntry {
+            path: src.to_string_lossy().into_owned(),
+            ..owned.clone()
+        };
+        assert!(is_murmur_copy(&paths, &owned));
+        assert!(!is_murmur_copy(&paths, &linked));
+        let outside = CustomModelEntry {
+            path: "custom/../external.gguf".into(),
+            ..owned.clone()
+        };
+        assert!(!is_murmur_copy(&paths, &outside));
+        assert!(is_custom_model_installed(&paths, &owned));
+        assert_eq!(
+            unique_custom_id(std::slice::from_ref(&owned), "a"),
+            "custom:a-2"
+        );
+        assert_eq!(unique_custom_id(&[], "!!!"), "custom:local-model");
+
+        let found = discover_dropped_custom_models(&paths, &[owned]);
+        assert_eq!(found.len(), 1, "only the second copy is new");
+        assert!(PathBuf::from(&found[0].path).is_relative());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -157,6 +157,18 @@ winget install --manifest .\winget
 
 ---
 
+## Choosing a model
+
+Open **Models → Recommended** and choose a language. **Top picks** gives a short list, **Streaming** shows models that type while you speak, and **On stop** shows models that wait until you finish. Lower word or character error rates are better. Compare scores within the same benchmark.
+
+Choose **Fixed** to keep one language or **Auto** to let TinyLID select among the primary model’s languages and installed TinyASR packs. Choose **Use** to apply the setup. Browsing leaves your current setup unchanged.
+
+**Full catalog** includes installed models and prioritizes variants that improve accuracy for their size or speed. Choose **Show all** for every variant. See [how recommendations are calculated](docs/model-guide.md).
+
+To bring your own `.gguf` or `.tzf`, choose **Full catalog → Custom Local Models → Add Local**. Murmur copies the file into `Data/models/custom/` by default. Turn off **Copy into Murmur** to link an external file in place. Removing a link leaves the original file untouched.
+
+---
+
 ## Supported Speech Engines
 
 7 built-in families (**47 model variants**) plus unlimited BYOM local files and OpenAI-compatible APIs:
@@ -170,7 +182,7 @@ winget install --manifest .\winget
 | **NVIDIA Nemotron** (4 variants) | GGUF AVX2 (`transcribe-cpp`) | Yes | Streaming 32-language & English cache-aware models (`Q4/Q8`) |
 | **Moonshine Streaming** (3 variants) | GGUF AVX2 (`transcribe-cpp`) | Yes | Compact edge streaming (`Tiny`, `Small`, `Medium` Q8) |
 | **OpenAI Whisper** (6 variants) | GGUF AVX2 (`transcribe-cpp`) | Batch | Classic multilingual fallback (`Tiny` through `Large v3 Turbo` + Translate-to-English) |
-| **Custom Local Models (BYOM)** | Any `.gguf` or TinyASR `.tzf` | Auto-detected | Pick any local weight file or drop into `Data/models/custom/` without copying |
+| **Custom Local Models (BYOM)** | Any `.gguf` or TinyASR `.tzf` | Auto-detected | Import any local weight file (optionally copied into `Data/models/custom/` for portability) or drop files there directly |
 | **OpenAI-Compatible API** | Any `/v1/audio/transcriptions` API | Batch | Connect local/LAN servers (`whisper.cpp`, `speaches`, LocalAI) or cloud APIs with built-in test button |
 
 ---
