@@ -567,9 +567,7 @@ impl Indicator {
             p.h as f32,
             (p.style == OverlayStyle::CompactOrb) as u8 as f32,
         ];
-        for (dest, source) in u[3..].iter_mut().zip(p.levels.chunks_exact(4)) {
-            dest.copy_from_slice(source);
-        }
+        u[3..].as_flattened_mut().copy_from_slice(p.levels);
         self.submitted |= self.pipeline.as_mut().ok_or(E_FAIL)?.draw(rect, u)?;
         Ok(())
     }
