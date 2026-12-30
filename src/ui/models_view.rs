@@ -7,13 +7,14 @@
 //! - **Aligned 30 px Controls:** Consistent chamfered inputs, pickers, segments, and zero-glitch rows.
 
 mod guide;
-use guide::draw_guide;
+use guide::{draw_guide, listing};
 pub use guide::ModelGuide;
 
 use crate::catalog::{
-    ModelFamily, discover_dropped_custom_models, family_meta, find_model, installed_in_family,
-    is_custom_model_installed, is_lid_installed, is_model_installed, models_in_family,
-    resolve_custom_model_path,
+    ModelFamily, ModelImport, copy_model_into_custom_dir, custom_models_dir,
+    discover_dropped_custom_models, family_meta, find_model, installed_in_family,
+    is_custom_model_installed, is_lid_installed, is_model_installed, is_murmur_copy,
+    models_in_family, portable_model_path, resolve_custom_model_path, unique_custom_id,
 };
 use crate::portable::format_bytes;
 use crate::settings::{ApiEndpointConfig, AppSettings, CustomModelEntry};
@@ -42,22 +43,22 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
     let dark = ui.ctx.theme.dark;
 
     // Consume any file chosen via the native Windows file picker (`Browse .gguf / .tzf`)!
-    if let Some(picked) = app.picked_model_path.lock().take() {
-        let p_str = picked.to_string_lossy().to_string();
-        if let Some(added) = register_custom_model(&app.core.paths, &mut settings, &p_str, "") {
-            settings.select_model(added.id.clone());
-            app.model_guide.view = 1;
-            app.custom_models_expanded = Some(true);
-            app.custom_models_scanned = true;
-            settings_dirty = true;
-            ui.ctx
-                .toast(Some(Icon::Check), format!("Added & activated {}", added.name));
-        } else {
-            ui.ctx.toast(
-                Some(Icon::Warning),
-                "Unsupported file — pick a local .gguf or .tzf speech model",
-            );
+    let picked = app.picked_model_path.lock().take();
+    if let Some(picked) = picked {
+        settings_dirty |=
+            import_model(app, ui, &mut settings, &picked.to_string_lossy()).unwrap_or(false);
+    }
+    let finished = {
+        let mut state = app.model_import.lock();
+        match *state {
+            ModelImport::Done(_) | ModelImport::Failed(_) => std::mem::take(&mut *state),
+            _ => ModelImport::Idle,
         }
+    };
+    match finished {
+        ModelImport::Done(file) => settings_dirty |= finish_import(app, ui, &mut settings, &file),
+        ModelImport::Failed(e) => ui.ctx.toast(Some(Icon::Warning), format!("Import failed: {e}")),
+        _ => {}
     }
 
     // Scan `Data/models/custom/` only on page entry or explicit refresh (ZERO per-frame disk I/O!).
@@ -86,6 +87,10 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
                 Some(spec) if spec.family == ModelFamily::TinyAsr => {
                     format!("TinyASR · {}", settings.primary_language(spec).to_uppercase())
                 }
+                Some(spec) if !settings.guided_language.is_empty() => format!(
+                    "{} · {}", app.core.engines.display_name(&settings, &id),
+                    settings.primary_language(spec).to_uppercase()
+                ),
                 _ => app.core.engines.display_name(&settings, &id),
             };
             ui.styled_text(
@@ -121,8 +126,8 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
             );
             let status_txt = if !settings.auto_bilingual_en_ar {
                 "Off · use the selected model".to_string()
-            } else if settings.auto_en_ar_only && !auto_ready {
-                "Needs English, Arabic and TinyLID".to_string()
+            } else if !settings.paired_language.is_empty() && !auto_ready {
+                "Needs both languages and TinyLID".to_string()
             } else if auto_ready {
                 let langs = lid_candidates
                     .iter()
@@ -155,10 +160,10 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
         studio_row(ui, 30.0, |ui| {
             ui.spacing = 10.0;
             if settings.auto_bilingual_en_ar {
-                if settings.auto_en_ar_only
+                if !settings.paired_language.is_empty()
                     && murmur_button(ui, "Use all languages", MurmurBtn::Quiet).clicked()
                 {
-                    settings.auto_en_ar_only = false;
+                    settings.paired_language.clear();
                     settings_dirty = true;
                 }
                 let lbl_text = format!(
@@ -284,6 +289,37 @@ fn draw_catalog(
     // 4. All 6 GGUF Engine Families — balanced 2-column grid when wide/maximized!
     ui.space(2.0);
     micro_section_label(ui, "GGUF Engine Families · Variants, Quantizations & Options");
+    let hidden = crate::catalog::all_models()
+        .filter(|m| listing(m.id).is_none() && !is_model_installed(&app.core.paths, m.id))
+        .count();
+    if hidden > 0 || app.model_guide.show_all {
+        studio_row(ui, 28.0, |ui| {
+            let text = if app.model_guide.show_all {
+                "Showing every variant, including ones a smaller or faster listed model beats."
+                    .to_string()
+            } else {
+                format!(
+                    "Frontier only · {hidden} variants hidden because a smaller or faster model \
+                     scores better. Installed models always stay listed."
+                )
+            };
+            ui.styled_text(
+                &text,
+                TextStyle::new(11.3).truncate((ui.available_width() - 110.0).max(120.0)),
+                ui.surface.secondary_color().fade(0.8),
+            );
+            ui.spacer();
+            let label = if app.model_guide.show_all {
+                "Frontier only"
+            } else {
+                "Show all"
+            };
+            if murmur_button_min_w(ui, label, MurmurBtn::Quiet, 96.0).clicked() {
+                app.model_guide.show_all = !app.model_guide.show_all;
+                app.family_pickers = Default::default();
+            }
+        });
+    }
 
     if two_col {
         ui.grid(2, 12.0, |ui, col| {
@@ -330,7 +366,10 @@ fn draw_family_card(
     let available: Vec<&'static crate::catalog::ModelSpec> = all_in_family
         .iter()
         .copied()
-        .filter(|m| !is_model_installed(&app.core.paths, m.id))
+        .filter(|m| {
+            !is_model_installed(&app.core.paths, m.id)
+                && (app.model_guide.show_all || listing(m.id).is_some())
+        })
         .collect();
 
     let expanded = app.family_expanded[fam_idx]
@@ -380,7 +419,7 @@ fn draw_family_card(
             let text_col = ui.surface.text_color();
             ui.painter().text_centered(ntr, &name_layout, text_col, 1.0);
 
-            let count = all_in_family.len();
+            let count = installed.len() + available.len();
             let noun = if family == ModelFamily::TinyAsr {
                 "langs"
             } else {
@@ -504,9 +543,14 @@ fn draw_family_card(
                     ui.spacer();
                 });
 
-                let chosen_sub = available[app.family_pickers[fam_idx]].subtitle;
+                let chosen = available[app.family_pickers[fam_idx]];
+                let chosen_sub = format!(
+                    "{} · {}",
+                    listing(chosen.id).unwrap_or("Off frontier · kept for compatibility"),
+                    chosen.subtitle
+                );
                 ui.styled_text(
-                    chosen_sub,
+                    &chosen_sub,
                     TextStyle::new(10.6).truncate(card_w.max(160.0)),
                     ui.surface.secondary_color().fade(0.58),
                 );
@@ -570,6 +614,12 @@ fn draw_family_card(
                                     if murmur_picker(ui, &mut sel, &labels, 172.0) {
                                         settings.gguf.language =
                                             meta.language_choices[sel].0.to_string();
+                                        if find_model(&settings.active_model_id)
+                                            .is_some_and(|m| m.family == family)
+                                        {
+                                            settings.guided_language.clear();
+                                            settings.paired_language.clear();
+                                        }
                                         dirty = true;
                                     }
                                 });
@@ -798,72 +848,125 @@ fn draw_download_progress(
     }
 }
 
+/// Registers a model file. Files inside `Data/models/` are stored relative to it.
 fn register_custom_model(
     paths: &crate::portable::PortablePaths,
     settings: &mut AppSettings,
-    raw_path: &str,
-    custom_name: &str,
+    file: &std::path::Path,
 ) -> Option<CustomModelEntry> {
-    let trimmed = raw_path.trim().trim_matches('"');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let resolved = resolve_custom_model_path(paths, trimmed);
-    let ext = resolved
+    let ext = file
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    if (ext != "gguf" && ext != "tzf") || !resolved.is_file() {
+    if (ext != "gguf" && ext != "tzf") || !file.is_file() {
         return None;
     }
-
-    let name = if !custom_name.trim().is_empty() {
-        custom_name.trim().to_string()
-    } else {
-        resolved
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Local Model")
-            .to_string()
-    };
-
     if let Some(existing) = settings
         .custom_models
         .iter()
-        .find(|m| resolve_custom_model_path(paths, &m.path) == resolved)
+        .find(|m| resolve_custom_model_path(paths, &m.path) == file)
     {
         return Some(existing.clone());
     }
-
-    let base_slug: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let mut id = format!("custom:{}", base_slug.trim_matches('-'));
-    if id == "custom:" {
-        id = "custom:local-model".into();
-    }
-    let mut suffix = 2usize;
-    while settings.custom_models.iter().any(|m| m.id == id) {
-        id = format!("custom:{}-{suffix}", base_slug.trim_matches('-'));
-        suffix += 1;
-    }
-
+    let name = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Local Model")
+        .to_string();
     let entry = CustomModelEntry {
-        id,
+        id: unique_custom_id(&settings.custom_models, &name),
         name,
-        path: resolved.to_string_lossy().to_string(),
+        path: portable_model_path(paths, file),
         default_lang: "auto".into(),
     };
     settings.custom_models.push(entry.clone());
     Some(entry)
+}
+
+/// Imports a typed or picked path. With copying on, files outside Murmur's
+/// folder are copied in the background and finished by `finish_import`.
+/// Returns `None` for an unusable path, else whether settings changed now.
+fn import_model(
+    app: &mut MurmurApp,
+    ui: &mut Ui,
+    settings: &mut AppSettings,
+    raw: &str,
+) -> Option<bool> {
+    let trimmed = raw.trim().trim_matches('"');
+    let file = resolve_custom_model_path(&app.core.paths, trimmed);
+    let ext = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if trimmed.is_empty() || !matches!(ext.as_str(), "gguf" | "tzf") || !file.is_file() {
+        ui.ctx.toast(
+            Some(Icon::Warning),
+            "File not found or not a .gguf / .tzf speech model",
+        );
+        return None;
+    }
+    if !settings.copy_imported_models || file.starts_with(&app.core.paths.models_dir) {
+        return Some(finish_import(app, ui, settings, &file));
+    }
+    if matches!(*app.model_import.lock(), ModelImport::Copying(_)) {
+        ui.ctx
+            .toast(Some(Icon::Warning), "Wait for the current import to finish");
+        return None;
+    }
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    *app.model_import.lock() = ModelImport::Copying(name);
+    app.custom_models_expanded = Some(true);
+    let paths = app.core.paths.clone();
+    let state = Arc::clone(&app.model_import);
+    let waker = Arc::clone(&app.waker_slot);
+    let spawned = std::thread::Builder::new()
+        .name("murmur-model-import".into())
+        .spawn(move || {
+            *state.lock() = match copy_model_into_custom_dir(&paths, &file) {
+                Ok(copy) => ModelImport::Done(copy),
+                Err(e) => ModelImport::Failed(format!("{e:#}")),
+            };
+            if let Some(w) = &*waker.lock() {
+                w.wake();
+            }
+        });
+    if let Err(e) = spawned {
+        *app.model_import.lock() = ModelImport::Failed(e.to_string());
+    }
+    Some(false)
+}
+
+fn finish_import(
+    app: &mut MurmurApp,
+    ui: &mut Ui,
+    settings: &mut AppSettings,
+    file: &std::path::Path,
+) -> bool {
+    let Some(added) = register_custom_model(&app.core.paths, settings, file) else {
+        ui.ctx.toast(
+            Some(Icon::Warning),
+            "File not found or not a .gguf / .tzf speech model",
+        );
+        return false;
+    };
+    settings.select_model(added.id.clone());
+    app.model_guide.view = 1;
+    app.custom_models_expanded = Some(true);
+    let place = if is_murmur_copy(&app.core.paths, &added) {
+        "saved in"
+    } else {
+        "linked from"
+    };
+    ui.ctx.toast(
+        Some(Icon::Check),
+        format!("Using {} · {place} {}", added.name, file.display()),
+    );
+    true
 }
 
 fn draw_custom_models_card(
@@ -914,7 +1017,7 @@ fn draw_custom_models_card(
                     ui.ctx,
                     tip_id,
                     tr,
-                    "Load any local .gguf or TinyASR .tzf file from disk (or drop into Data\\models\\custom\\) without copying weights.",
+                    "Import any local .gguf or TinyASR .tzf file. With Copy on, Murmur saves its own copy in Data\\models\\custom\\, so moving the Murmur folder keeps the model. Files dropped there are added automatically.",
                 );
             }
             let text_col = ui.surface.text_color();
@@ -958,7 +1061,12 @@ fn draw_custom_models_card(
                             .map(|m| format_bytes(m.len()))
                             .unwrap_or_else(|_| "missing".into());
                         let kind = if entry.is_tinyasr() { "TZF" } else { "GGUF" };
-                        let chip_lbl = format!("{} · {} ({})", entry.name, kind, sz);
+                        let place = if is_murmur_copy(&app.core.paths, entry) {
+                            "saved in Murmur"
+                        } else {
+                            "linked"
+                        };
+                        let chip_lbl = format!("{} · {} ({}) · {place}", entry.name, kind, sz);
                         let is_primary = settings.active_model_id == entry.id;
                         match installed_variant_chip(ui, &entry.id, &chip_lbl, is_primary, dark) {
                             ChipAction::Select => {
@@ -984,13 +1092,29 @@ fn draw_custom_models_card(
                     ui.ctx.toast(Some(Icon::Check), format!("Active: {name}"));
                 }
                 if let Some(rm) = remove_idx {
-                    let removed = settings.custom_models.remove(rm);
+                    // Murmur owns copies in Data\models\custom\. Leaving one there
+                    // would re-add it on the next folder scan, so delete the file.
+                    // Linked files elsewhere are only forgotten.
                     app.core.engines.unload_all();
-                    dirty = true;
-                    ui.ctx.toast(
-                        Some(Icon::Trash),
-                        format!("Unregistered {} (file kept on disk)", removed.name),
-                    );
+                    let entry = &settings.custom_models[rm];
+                    let file = resolve_custom_model_path(&app.core.paths, &entry.path);
+                    let owned = is_murmur_copy(&app.core.paths, entry);
+                    let deleted = !owned || !file.exists() || std::fs::remove_file(&file).is_ok();
+                    if deleted {
+                        let removed = settings.custom_models.remove(rm);
+                        dirty = true;
+                        let msg = if owned {
+                            format!("Deleted {} from {}", removed.name, file.display())
+                        } else {
+                            format!("Removed {} · original file kept at {}", removed.name, file.display())
+                        };
+                        ui.ctx.toast(Some(Icon::Trash), msg);
+                    } else {
+                        ui.ctx.toast(
+                            Some(Icon::Warning),
+                            format!("Could not delete {} · close apps using it and try again", file.display()),
+                        );
+                    }
                 }
             }
 
@@ -1005,19 +1129,9 @@ fn draw_custom_models_card(
                 );
                 if murmur_button_min_w(ui, "Add", MurmurBtn::Primary, 58.0).clicked() {
                     let raw = app.custom_model_path_input.clone();
-                    if let Some(added) = register_custom_model(&app.core.paths, settings, &raw, "") {
-                        settings.select_model(added.id.clone());
+                    if let Some(changed) = import_model(app, ui, settings, &raw) {
                         app.custom_model_path_input.clear();
-                        dirty = true;
-                        ui.ctx.toast(
-                            Some(Icon::Check),
-                            format!("Added & activated {}", added.name),
-                        );
-                    } else {
-                        ui.ctx.toast(
-                            Some(Icon::Warning),
-                            "File not found or not a .gguf / .tzf model",
-                        );
+                        dirty |= changed;
                     }
                 }
                 if murmur_button_min_w(ui, "Browse...", MurmurBtn::Quiet, 80.0).clicked() {
@@ -1031,12 +1145,39 @@ fn draw_custom_models_card(
                 }
                 if murmur_button_min_w(ui, "Folder", MurmurBtn::Quiet, 66.0).clicked() {
                     app.custom_models_scanned = false;
-                    let custom_dir = app.core.paths.models_dir.join("custom");
+                    let custom_dir = custom_models_dir(&app.core.paths);
                     let _ = std::fs::create_dir_all(&custom_dir);
                     let _ = std::process::Command::new("explorer.exe")
                         .arg(&custom_dir)
                         .spawn();
                 }
+            });
+
+            studio_row(ui, 30.0, |ui| {
+                ui.spacing = 8.0;
+                if murmur_toggle(ui, &mut settings.copy_imported_models) {
+                    dirty = true;
+                }
+                let copying = match &*app.model_import.lock() {
+                    ModelImport::Copying(name) => Some(name.clone()),
+                    _ => None,
+                };
+                let text = if let Some(name) = copying {
+                    format!("Copying {name} into Murmur's folder…")
+                } else if settings.copy_imported_models {
+                    format!(
+                        "Copy into Murmur (portable) · saved in {} · removing it deletes the copy",
+                        custom_models_dir(&app.core.paths).display()
+                    )
+                } else {
+                    "Link in place · the file stays where it is · removing it keeps the file"
+                        .to_string()
+                };
+                ui.styled_text(
+                    &text,
+                    TextStyle::new(11.0).truncate(ui.available_width().max(120.0)),
+                    ui.surface.secondary_color().fade(0.75),
+                );
             });
         }
     });

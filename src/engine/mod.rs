@@ -164,25 +164,40 @@ impl EngineManager {
     /// Collect all distinct ISO language codes covered by the currently installed
     /// models/packs so generic `TinyLID` can route automatically across ANY user's languages!
     pub fn installed_lid_candidates(&self, settings: &AppSettings) -> Vec<&'static str> {
+        let primary = find_model(&settings.active_model_id)
+            .filter(|spec| is_model_installed(&self.paths, spec.id));
+        let packs = installed_tinyasr_packs(&self.paths);
+        if !settings.paired_language.is_empty() {
+            let mut pair = Vec::new();
+            if let Some(spec) = primary {
+                pair.push(settings.primary_language(spec));
+            }
+            if let Some(&other) = packs.iter().flat_map(|pack| pack.lang_codes)
+                .find(|&&code| code == settings.paired_language && !pair.contains(&code))
+            {
+                pair.push(other);
+            }
+            return pair;
+        }
         let mut langs: Vec<&'static str> = Vec::new();
         let mut push_lang = |code: &'static str| {
             if code != "auto" && !langs.contains(&code) {
                 langs.push(code);
             }
         };
-        if let Some(spec) = find_model(&settings.active_model_id)
-            && is_model_installed(&self.paths, spec.id) {
+        if let Some(spec) = primary {
+            push_lang(settings.primary_language(spec));
+            // Whisper's catalog entry only lists a placeholder English code.
+            if spec.family != crate::catalog::ModelFamily::Whisper || settings.guided_language.is_empty() {
                 for &c in spec.lang_codes {
                     push_lang(c);
                 }
             }
-        for pack in installed_tinyasr_packs(&self.paths) {
+        }
+        for pack in packs {
             for &c in pack.lang_codes {
                 push_lang(c);
             }
-        }
-        if settings.auto_en_ar_only {
-            langs.retain(|code| matches!(*code, "en" | "ar"));
         }
         langs
     }
@@ -463,7 +478,13 @@ impl EngineManager {
             settings.lid_arabic_threshold
         );
 
-        if primary.multilingual_hintable && primary.lang_codes.contains(&chosen_lang) {
+        if chosen_lang == settings.paired_language
+            && let Some(pack) = installed_tinyasr_packs(&self.paths)
+                .into_iter().find(|pack| pack.lang_codes.contains(&chosen_lang))
+        {
+            return (pack.id.into(), chosen_lang.into());
+        }
+        if primary.multilingual_hintable && crate::catalog::supports_language(primary, chosen_lang) {
             return (primary.id.to_string(), chosen_lang.to_string());
         }
 
@@ -529,6 +550,7 @@ impl EngineManager {
         if spec.engine == EngineKind::TranscribeCpp {
             return self.start_gguf_preview_worker(
                 spec.id,
+                settings.primary_language(spec),
                 settings.vocab.clone(),
                 settings.gguf.clone(),
                 stop,
@@ -736,6 +758,7 @@ impl EngineManager {
     fn start_gguf_preview_worker(
         self: &Arc<Self>,
         model_id: &'static str,
+        language: &'static str,
         vocab: VocabConfig,
         gguf_opts: crate::settings::GgufEngineOptions,
         stop: Arc<AtomicBool>,
@@ -745,9 +768,8 @@ impl EngineManager {
     ) -> Option<LiveStreamHandle> {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
         let mgr = Arc::clone(self);
-        let default_lang = find_model(model_id)
-            .map(|s| s.default_lang.to_string())
-            .unwrap_or_else(|| "auto".into());
+        let default_lang = language.to_string();
+        let hint = (language != "auto").then_some(language);
 
         let handle = std::thread::Builder::new()
             .name("gguf-live".into())
@@ -770,7 +792,7 @@ impl EngineManager {
                     }
                 }
                 let gguf = c.gguf.as_mut()?;
-                let Ok(mut stream) = gguf.begin_stream(None, &vocab, &gguf_opts) else {
+                let Ok(mut stream) = gguf.begin_stream(hint, &vocab, &gguf_opts) else {
                     return None;
                 };
                 loop {
@@ -1047,7 +1069,7 @@ mod routing_tests {
         let en = find_model("tinyasr-en").unwrap();
         fs::write(model_path(&paths, en), &stub).unwrap();
         assert!(manager.installed_lid_candidates(&settings).contains(&"es"));
-        settings.auto_en_ar_only = true;
+        settings.paired_language = "ar".into();
         assert!(!manager.bilingual_auto_ready(&settings));
         assert_eq!(manager.installed_lid_candidates(&settings), ["en"]);
         let ar = find_model("tinyasr-ar").unwrap();
@@ -1078,11 +1100,21 @@ mod routing_tests {
             (batch.id.into(), "en".into())
         );
         settings.active_model_id = "tinyasr-en".into();
-        settings.tiny_language = "pt".into();
+        settings.guided_language = "pt".into();
         assert_eq!(
             manager.route_language(&[], en, &settings),
             (en.id.into(), "pt".into())
         );
+        settings.auto_bilingual_en_ar = true;
+        settings.paired_language = "it".into();
+        assert_eq!(manager.installed_lid_candidates(&settings), ["pt", "it"]);
+        let whisper = find_model("whisper-small-q4").unwrap();
+        fs::write(model_path(&paths, whisper), &stub).unwrap();
+        settings.active_model_id = whisper.id.into();
+        settings.guided_language = "es".into();
+        assert_eq!(manager.installed_lid_candidates(&settings), ["es", "it"]);
+        settings.auto_bilingual_en_ar = false;
+        assert_eq!(manager.route_language(&[], whisper, &settings), (whisper.id.into(), "es".into()));
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -159,20 +159,25 @@ winget install --manifest .\winget
 
 ## Choosing a model
 
-Open **Models → Recommended**. Pick a language, download any missing packs, then choose **Use**. You can browse suggestions without changing your selection.
+Open **Models → Recommended**, pick any language, then choose **Use** on a row. Browsing never changes your current setup.
 
-| What you want | Where to start |
-| --- | --- |
-| Live English dictation on a laptop | **English → TinyASR** types while you speak and supports vocabulary hints. |
-| Fast English transcription after release | **English → Parakeet 110M Q4** processes the whole recording when you stop. |
-| An English option to try for accuracy | **English → Canary 180M Flash Q4** takes longer. Compare it on your own phrases. |
-| Fixed Arabic dictation | **Arabic → TinyASR Arabic** keeps short phrases in Arabic even when other packs are installed. |
-| English and Arabic | **EN + AR** pairs any English choice above with TinyASR Arabic. Install both models, then choose **Use** on the English row. |
-| Another language | **More languages** lets you pick a language within a TinyASR pack. Choose **Fixed** to stay there or **Auto** to detect across installed packs. |
+- **Fixed / Pair / Auto:** keep one language, detect between two (for example English + Arabic or French + German), or detect across every installed TinyASR language.
+- **Top picks / Streaming / On stop:** see a short speed-to-accuracy ladder, only models that type while you speak, or only models that transcribe after you release the key.
+- **Speed / Size:** rank the ladder by CPU speed or by download size when benchmark scores exist.
 
-Automatic detection selects one language per recording. If confidence is low, Murmur keeps your primary language (English for **EN + AR**). With Parakeet or Canary as the primary model, both languages are processed after release. Turn off **Automatic Language Detection** to pause switching.
+Each row is labelled **Fastest**, **Balanced** or **Best accuracy**. For English, the top picks were measured on a ThinkPad T480:
 
-**Full catalog** keeps all model families, custom files and API endpoints available. Choosing a different model there clears the guided language preference and the English/Arabic restriction.
+| Role | Model | Type | Wait after release | WER |
+| --- | --- | --- | ---: | ---: |
+| Fastest | TinyASR | Streaming | 439 ms | 13.86% |
+| Balanced | Parakeet 110M Q4 | On stop | 490 ms | 12.38% |
+| Best accuracy | Canary 180M Flash Q4 | On stop | 785 ms | 9.90% |
+
+**Only frontier models are offered for download.** If another model is smaller or faster *and* more accurate, the slower or larger model is hidden from the catalog. A few specialists with a clear use stay listed, and models you already installed always remain available. **Full catalog → Show all** reveals every variant. The rules, sources and update steps are documented in [docs/model-guide.md](docs/model-guide.md).
+
+**Full catalog** keeps every model family, custom file and API endpoint available. Choosing a model there clears the guided language settings.
+
+**Import your own model:** **Full catalog → Custom Local Models → Add Local** accepts any `.gguf` or `.tzf` file. With **Copy into Murmur (portable)** on, Murmur copies it into `Data\models\custom\` so it travels with a portable folder, and shows where it was saved. Removing the model deletes that copy. With copying off, Murmur links the file in place and never deletes it.
 
 ---
 
@@ -189,7 +194,7 @@ Automatic detection selects one language per recording. If confidence is low, Mu
 | **NVIDIA Nemotron** (4 variants) | GGUF AVX2 (`transcribe-cpp`) | Yes | Streaming 32-language & English cache-aware models (`Q4/Q8`) |
 | **Moonshine Streaming** (3 variants) | GGUF AVX2 (`transcribe-cpp`) | Yes | Compact edge streaming (`Tiny`, `Small`, `Medium` Q8) |
 | **OpenAI Whisper** (6 variants) | GGUF AVX2 (`transcribe-cpp`) | Batch | Classic multilingual fallback (`Tiny` through `Large v3 Turbo` + Translate-to-English) |
-| **Custom Local Models (BYOM)** | Any `.gguf` or TinyASR `.tzf` | Auto-detected | Pick any local weight file or drop into `Data/models/custom/` without copying |
+| **Custom Local Models (BYOM)** | Any `.gguf` or TinyASR `.tzf` | Auto-detected | Import any local weight file (optionally copied into `Data/models/custom/` for portability) or drop files there directly |
 | **OpenAI-Compatible API** | Any `/v1/audio/transcriptions` API | Batch | Connect local/LAN servers (`whisper.cpp`, `speaches`, LocalAI) or cloud APIs with built-in test button |
 
 ---

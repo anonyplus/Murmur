@@ -124,26 +124,156 @@ const COHERE_LANGS: &[(&str, &str)] = &[
     ("vi", "Vietnamese"),
 ];
 
-const WHISPER_LANGS: &[(&str, &str)] = &[
-    ("auto", "Auto-detect (99 langs)"),
-    ("en", "English"),
+// Whisper language tokens. Cantonese requires the v3 tokenizer.
+pub const WHISPER_LANGS: &[(&str, &str)] = &[
+    ("auto", "Auto-detect"),
+    ("af", "Afrikaans"),
+    ("sq", "Albanian"),
+    ("am", "Amharic"),
     ("ar", "Arabic"),
-    ("es", "Spanish"),
-    ("fr", "French"),
-    ("de", "German"),
-    ("it", "Italian"),
-    ("pt", "Portuguese"),
-    ("ru", "Russian"),
+    ("hy", "Armenian"),
+    ("as", "Assamese"),
+    ("az", "Azerbaijani"),
+    ("ba", "Bashkir"),
+    ("eu", "Basque"),
+    ("be", "Belarusian"),
+    ("bn", "Bengali"),
+    ("bs", "Bosnian"),
+    ("br", "Breton"),
+    ("bg", "Bulgarian"),
+    ("my", "Burmese"),
+    ("yue", "Cantonese"),
+    ("ca", "Catalan"),
     ("zh", "Chinese"),
-    ("ja", "Japanese"),
-    ("ko", "Korean"),
-    ("hi", "Hindi"),
-    ("tr", "Turkish"),
-    ("ur", "Urdu"),
-    ("fa", "Persian"),
+    ("hr", "Croatian"),
+    ("cs", "Czech"),
+    ("da", "Danish"),
     ("nl", "Dutch"),
+    ("en", "English"),
+    ("et", "Estonian"),
+    ("fo", "Faroese"),
+    ("fi", "Finnish"),
+    ("fr", "French"),
+    ("gl", "Galician"),
+    ("ka", "Georgian"),
+    ("de", "German"),
+    ("el", "Greek"),
+    ("gu", "Gujarati"),
+    ("ht", "Haitian Creole"),
+    ("ha", "Hausa"),
+    ("haw", "Hawaiian"),
+    ("he", "Hebrew"),
+    ("hi", "Hindi"),
+    ("hu", "Hungarian"),
+    ("is", "Icelandic"),
+    ("id", "Indonesian"),
+    ("it", "Italian"),
+    ("ja", "Japanese"),
+    ("jw", "Javanese"),
+    ("kn", "Kannada"),
+    ("kk", "Kazakh"),
+    ("km", "Khmer"),
+    ("ko", "Korean"),
+    ("lo", "Lao"),
+    ("la", "Latin"),
+    ("lv", "Latvian"),
+    ("ln", "Lingala"),
+    ("lt", "Lithuanian"),
+    ("lb", "Luxembourgish"),
+    ("mk", "Macedonian"),
+    ("mg", "Malagasy"),
+    ("ms", "Malay"),
+    ("ml", "Malayalam"),
+    ("mt", "Maltese"),
+    ("mi", "Maori"),
+    ("mr", "Marathi"),
+    ("mn", "Mongolian"),
+    ("ne", "Nepali"),
+    ("no", "Norwegian"),
+    ("nn", "Norwegian Nynorsk"),
+    ("oc", "Occitan"),
+    ("ps", "Pashto"),
+    ("fa", "Persian"),
     ("pl", "Polish"),
+    ("pt", "Portuguese"),
+    ("pa", "Punjabi"),
+    ("ro", "Romanian"),
+    ("ru", "Russian"),
+    ("sa", "Sanskrit"),
+    ("sr", "Serbian"),
+    ("sn", "Shona"),
+    ("sd", "Sindhi"),
+    ("si", "Sinhala"),
+    ("sk", "Slovak"),
+    ("sl", "Slovenian"),
+    ("so", "Somali"),
+    ("es", "Spanish"),
+    ("su", "Sundanese"),
+    ("sw", "Swahili"),
+    ("sv", "Swedish"),
+    ("tl", "Tagalog"),
+    ("tg", "Tajik"),
+    ("ta", "Tamil"),
+    ("tt", "Tatar"),
+    ("te", "Telugu"),
+    ("th", "Thai"),
+    ("bo", "Tibetan"),
+    ("tr", "Turkish"),
+    ("tk", "Turkmen"),
+    ("uk", "Ukrainian"),
+    ("ur", "Urdu"),
+    ("uz", "Uzbek"),
+    ("vi", "Vietnamese"),
+    ("cy", "Welsh"),
+    ("yi", "Yiddish"),
+    ("yo", "Yoruba"),
 ];
+
+// The multilingual Nemotron decoder expects a locale, including the region.
+pub fn nemotron_locale(code: &str) -> Option<&'static str> {
+    match code {
+        "ar" => Some("ar-AR"),
+        "bg" => Some("bg-BG"),
+        "cs" => Some("cs-CZ"),
+        "da" => Some("da-DK"),
+        "de" => Some("de-DE"),
+        "en" => Some("en-US"),
+        "es" => Some("es-US"),
+        "et" => Some("et-EE"),
+        "fi" => Some("fi-FI"),
+        "fr" => Some("fr-FR"),
+        "hi" => Some("hi-IN"),
+        "hr" => Some("hr-HR"),
+        "hu" => Some("hu-HU"),
+        "it" => Some("it-IT"),
+        "ja" => Some("ja-JP"),
+        "ko" => Some("ko-KR"),
+        "nl" => Some("nl-NL"),
+        "no" => Some("nb-NO"),
+        "pl" => Some("pl-PL"),
+        "pt" => Some("pt-BR"),
+        "ro" => Some("ro-RO"),
+        "ru" => Some("ru-RU"),
+        "sk" => Some("sk-SK"),
+        "sv" => Some("sv-SE"),
+        "tr" => Some("tr-TR"),
+        "uk" => Some("uk-UA"),
+        "vi" => Some("vi-VN"),
+        "zh" => Some("zh-CN"),
+        _ => None,
+    }
+}
+
+pub fn supports_language(model: &ModelSpec, code: &str) -> bool {
+    if model.family == ModelFamily::Whisper {
+        return code != "auto" && WHISPER_LANGS.iter().any(|&(c, _)| c == code)
+            && (code != "yue" || model.id.starts_with("whisper-large-v3"));
+    }
+    if model.id.starts_with("nemotron-3.5-") {
+        return nemotron_locale(code).is_some();
+    }
+    model.lang_codes.contains(&code)
+}
 
 pub fn family_meta(family: ModelFamily) -> &'static FamilyMeta {
     match family {
@@ -850,7 +980,7 @@ pub const GGUF_MODELS: &[ModelSpec] = &[
         family: ModelFamily::Cohere,
         name: "Cohere Transcribe 2 Nano (14 Langs) · Q4_K_M",
         short_chip: "2 Nano · Q4",
-        subtitle: "4.05% EN / 10.4% AR · Best Accuracy/MB",
+        subtitle: "Compact 14-language transcription",
         engine: EngineKind::TranscribeCpp,
         filename: "cohere-transcribe-2.0-nano-Q4_K_M.gguf",
         download_url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/main/cohere-transcribe-2.0-nano-Q4_K_M.gguf",
@@ -858,7 +988,7 @@ pub const GGUF_MODELS: &[ModelSpec] = &[
         is_gzip: false,
         sha256: Some("96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81"),
         size_badge: "319 MB",
-        accuracy_badge: "4.05% EN",
+        accuracy_badge: "14-Lang Q4",
         speed_badge: "18.9× RT",
         streaming: false,
         native_hotwords: false,
@@ -1440,13 +1570,93 @@ pub fn is_custom_model_installed(
     }
 }
 
+/// Murmur-owned copies of imported models. Deleting one removes the file.
+pub fn custom_models_dir(paths: &PortablePaths) -> PathBuf {
+    paths.models_dir.join("custom")
+}
+
+/// Files inside `Data/models/` are saved relative to it, so a portable copy of
+/// Murmur keeps its imported models when the folder moves.
+pub fn portable_model_path(paths: &PortablePaths, file: &Path) -> String {
+    file.strip_prefix(&paths.models_dir)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// True when the entry points at a copy inside `Data/models/custom/`, rather
+/// than a file the user keeps somewhere else.
+pub fn is_murmur_copy(paths: &PortablePaths, entry: &crate::settings::CustomModelEntry) -> bool {
+    resolve_custom_model_path(paths, &entry.path).starts_with(custom_models_dir(paths))
+}
+
+pub fn unique_custom_id(existing: &[crate::settings::CustomModelEntry], name: &str) -> String {
+    let slug: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let slug = match slug.trim_matches('-') {
+        "" => "local-model",
+        s => s,
+    };
+    let mut id = format!("custom:{slug}");
+    let mut suffix = 2usize;
+    while existing.iter().any(|m| m.id == id) {
+        id = format!("custom:{slug}-{suffix}");
+        suffix += 1;
+    }
+    id
+}
+
+/// Progress of copying a picked model into `Data/models/custom/`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ModelImport {
+    #[default]
+    Idle,
+    Copying(String),
+    Done(PathBuf),
+    Failed(String),
+}
+
+/// Copy a model into `Data/models/custom/`. A file with the same name and size
+/// is treated as the same import. Copies land under a `.part` name first, so
+/// the folder scan never registers a half-written model.
+pub fn copy_model_into_custom_dir(paths: &PortablePaths, src: &Path) -> Result<PathBuf> {
+    let dir = custom_models_dir(paths);
+    if src.starts_with(&dir) {
+        return Ok(src.to_path_buf());
+    }
+    fs::create_dir_all(&dir)?;
+    let len = src.metadata().context("model file not found")?.len();
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("custom-model");
+    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("gguf");
+    let mut dest = dir.join(format!("{stem}.{ext}"));
+    let mut suffix = 2usize;
+    while let Ok(meta) = dest.metadata() {
+        if meta.len() == len {
+            return Ok(dest);
+        }
+        dest = dir.join(format!("{stem}-{suffix}.{ext}"));
+        suffix += 1;
+    }
+    let part = part_path(&dest);
+    if let Err(e) = fs::copy(src, &part).and_then(|_| fs::rename(&part, &dest)) {
+        let _ = fs::remove_file(&part);
+        return Err(e).context("could not copy the model into Murmur's folder");
+    }
+    Ok(dest)
+}
+
 /// Scan `Data/models/custom/` for any `.gguf` or `.tzf` files dropped directly by the user
 /// and return synthetic `CustomModelEntry` candidates for any not yet registered.
 pub fn discover_dropped_custom_models(
     paths: &PortablePaths,
     existing: &[crate::settings::CustomModelEntry],
 ) -> Vec<crate::settings::CustomModelEntry> {
-    let custom_dir = paths.models_dir.join("custom");
+    let custom_dir = custom_models_dir(paths);
     let Ok(rd) = fs::read_dir(&custom_dir) else {
         return Vec::new();
     };
@@ -1464,9 +1674,10 @@ pub fn discover_dropped_custom_models(
         if ext != "gguf" && ext != "tzf" {
             continue;
         }
-        let p_str = p.to_string_lossy().to_string();
+        let p_str = portable_model_path(paths, &p);
         if existing
             .iter()
+            .chain(&found)
             .any(|e| resolve_custom_model_path(paths, &e.path) == p)
         {
             continue;
@@ -1476,8 +1687,9 @@ pub fn discover_dropped_custom_models(
             .and_then(|s| s.to_str())
             .unwrap_or("custom-model")
             .to_string();
+        let taken: Vec<_> = existing.iter().chain(&found).cloned().collect();
         found.push(crate::settings::CustomModelEntry {
-            id: format!("custom:{stem}"),
+            id: unique_custom_id(&taken, &stem),
             name: stem,
             path: p_str,
             default_lang: "auto".into(),
@@ -1891,4 +2103,69 @@ fn sha256_file(path: &Path) -> Result<String> {
         let _ = write!(&mut hex, "{b:02x}");
     }
     Ok(hex)
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    use crate::settings::CustomModelEntry;
+
+    #[test]
+    fn imported_copies_are_portable_and_deduplicated() {
+        let root = std::env::temp_dir().join(format!(
+            "murmur-import-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        let data = root.join("Data");
+        fs::create_dir_all(&data).unwrap();
+        let paths = PortablePaths::from_data_dir(root.clone(), data).unwrap();
+        let outside = root.join("Downloads");
+        fs::create_dir_all(&outside).unwrap();
+        let src = outside.join("my model.gguf");
+        fs::write(&src, vec![7u8; 70_000]).unwrap();
+
+        let copy = copy_model_into_custom_dir(&paths, &src).unwrap();
+        assert!(copy.starts_with(custom_models_dir(&paths)));
+        assert_eq!(fs::read(&copy).unwrap().len(), 70_000);
+        assert!(!part_path(&copy).exists());
+        assert!(src.exists(), "the original file is never moved");
+        assert_eq!(copy_model_into_custom_dir(&paths, &src).unwrap(), copy);
+        assert_eq!(copy_model_into_custom_dir(&paths, &copy).unwrap(), copy);
+
+        // A different file with the same name gets its own copy.
+        let other = root.join("my model.gguf");
+        fs::write(&other, vec![1u8; 80_000]).unwrap();
+        let second = copy_model_into_custom_dir(&paths, &other).unwrap();
+        assert_ne!(second, copy);
+
+        let stored = portable_model_path(&paths, &copy);
+        assert!(PathBuf::from(&stored).is_relative());
+        assert_eq!(resolve_custom_model_path(&paths, &stored), copy);
+        assert_eq!(portable_model_path(&paths, &src), src.to_string_lossy());
+
+        let owned = CustomModelEntry {
+            id: "custom:a".into(),
+            name: "a".into(),
+            path: stored,
+            default_lang: "auto".into(),
+        };
+        let linked = CustomModelEntry {
+            path: src.to_string_lossy().into_owned(),
+            ..owned.clone()
+        };
+        assert!(is_murmur_copy(&paths, &owned));
+        assert!(!is_murmur_copy(&paths, &linked));
+        assert!(is_custom_model_installed(&paths, &owned));
+        assert_eq!(
+            unique_custom_id(std::slice::from_ref(&owned), "a"),
+            "custom:a-2"
+        );
+        assert_eq!(unique_custom_id(&[], "!!!"), "custom:local-model");
+
+        let found = discover_dropped_custom_models(&paths, &[owned]);
+        assert_eq!(found.len(), 1, "only the second copy is new");
+        assert!(PathBuf::from(&found[0].path).is_relative());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

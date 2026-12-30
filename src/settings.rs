@@ -503,10 +503,10 @@ pub struct AppSettings {
     pub active_model_id: String,
     /// Enable TinyLID routing. Kept under its original key for existing installs.
     pub auto_bilingual_en_ar: bool,
-    /// Limit detection to the English/Arabic pair instead of every installed language.
-    pub auto_en_ar_only: bool,
-    /// Preferred language within the active TinyASR pack. Empty uses the pack default.
-    pub tiny_language: String,
+    /// Optional second TinyASR language. Empty allows all installed languages.
+    pub paired_language: String,
+    /// Preferred language for the active model. Empty uses the model default.
+    pub guided_language: String,
     /// Minimum TinyLID confidence to switch away from the preferred language.
     pub lid_arabic_threshold: f32,
     /// Stream recognized words live directly into the focused textbox while speaking!
@@ -596,6 +596,8 @@ pub struct AppSettings {
     pub gguf: GgufEngineOptions,
     /// User-registered local `.gguf` / `.tzf` models ("Bring Your Own Model").
     pub custom_models: Vec<CustomModelEntry>,
+    /// Copy imported models into `Data/models/custom/` so a portable copy carries them.
+    pub copy_imported_models: bool,
     /// User-configured OpenAI-compatible transcription API endpoints (local LAN or cloud).
     pub api_endpoints: Vec<ApiEndpointConfig>,
 }
@@ -606,8 +608,8 @@ impl Default for AppSettings {
             config_version: 5,
             active_model_id: "tinyasr-en".into(),
             auto_bilingual_en_ar: true,
-            auto_en_ar_only: false,
-            tiny_language: String::new(),
+            paired_language: String::new(),
+            guided_language: String::new(),
             lid_arabic_threshold: 0.58,
             live_stream_to_textbox: true,
             live_streaming_preview: true,
@@ -655,6 +657,7 @@ impl Default for AppSettings {
             vocab: VocabConfig::default(),
             gguf: GgufEngineOptions::default(),
             custom_models: Vec::new(),
+            copy_imported_models: true,
             api_endpoints: Vec::new(),
         }
     }
@@ -664,14 +667,17 @@ impl AppSettings {
     /// Leaving a guided setup restores the selected model's own language defaults.
     pub fn select_model(&mut self, id: impl Into<String>) {
         self.active_model_id = id.into();
-        self.auto_en_ar_only = false;
-        self.tiny_language.clear();
+        self.paired_language.clear();
+        self.guided_language.clear();
     }
 
     pub fn primary_language(&self, spec: &crate::catalog::ModelSpec) -> &'static str {
         if spec.id == self.active_model_id
-            && spec.engine == crate::catalog::EngineKind::TinyAsr
-            && let Some(&lang) = spec.lang_codes.iter().find(|&&code| code == self.tiny_language)
+            && !self.guided_language.is_empty()
+            && crate::catalog::supports_language(spec, &self.guided_language)
+            && let Some(&(lang, _)) = crate::catalog::WHISPER_LANGS
+                .iter()
+                .find(|&&(code, _)| code == self.guided_language)
         {
             return lang;
         }
