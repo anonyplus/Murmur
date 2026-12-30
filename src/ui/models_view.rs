@@ -21,7 +21,7 @@ use crate::settings::{ApiEndpointConfig, AppSettings, CustomModelEntry};
 use crate::ui::{
     ConfirmOutcome, MurmurApp, MurmurBtn, accent_secondary, active_palette, anim_tuning,
     centered_workspace, hairline, micro_section_label, murmur_button, murmur_button_min_w,
-    pref_row, spawn_pick_local_model_dialog, studio_button_id, studio_collapsible,
+    pref_row, spawn_pick_local_model_dialog, studio_badge, studio_button_id, studio_collapsible,
     studio_confirm_bar, studio_password_input, studio_picker_id, studio_row, studio_segment_id,
     studio_slider_id, studio_text_input, studio_toggle_id, subtle_surface_id,
 };
@@ -352,7 +352,7 @@ fn draw_catalog(
             } else {
                 "Show all"
             };
-            if murmur_button_min_w(ui, label, MurmurBtn::Quiet, 96.0).clicked() {
+            if studio_button_id(ui, "catalog-show-all", label, MurmurBtn::Quiet, 96.0).clicked() {
                 app.model_guide.show_all = !app.model_guide.show_all;
                 app.family_pickers = Default::default();
             }
@@ -460,9 +460,20 @@ fn draw_family_card(
             let text_col = ui.surface.text_color();
             ui.painter().text_centered(ntr, &name_layout, text_col, 1.0);
 
+            // The active variant can differ from the first model in this family.
+            let badge = (!compact_card)
+                .then(|| {
+                    active_spec
+                        .filter(|_| family_is_active)
+                        .or_else(|| installed.first().copied())
+                        .or_else(|| available.get(app.family_pickers[fam_idx]).copied())
+                        .or_else(|| available.first().copied())
+                        .map(crate::catalog::language_coverage)
+                })
+                .flatten();
             let count = installed.len() + available.len();
             let noun = if family == ModelFamily::TinyAsr {
-                "langs"
+                "packs"
             } else {
                 "variants"
             };
@@ -471,7 +482,8 @@ fn draw_family_card(
             } else {
                 format!("{} · {count} {noun} ({})", meta.tagline, meta.size_range)
             };
-            let sub_max_w = (card_w - name_layout.size.x - 196.0).max(60.0);
+            let badge_w = if badge.is_some() { 184.0 } else { 0.0 };
+            let sub_max_w = (card_w - name_layout.size.x - 196.0 - badge_w).max(60.0);
             ui.styled_text(
                 &header_sub,
                 TextStyle::new(11.0).truncate(sub_max_w),
@@ -487,7 +499,8 @@ fn draw_family_card(
                     accent_secondary(ui.ctx),
                 );
             } else if let Some(first) = installed.first()
-                && murmur_button(ui, "Use", MurmurBtn::Primary).clicked()
+                && studio_button_id(ui, ("family-use", fam_idx), "Use", MurmurBtn::Primary, 58.0)
+                    .clicked()
             {
                 settings.select_model(first.id);
                 dirty = true;
@@ -497,12 +510,23 @@ fn draw_family_card(
                 );
             }
 
+            if let Some(label) = &badge {
+                studio_badge(ui, label, accent_secondary(ui.ctx));
+            }
             let exp_lbl = if expanded {
                 "Options ▴"
             } else {
                 "Options ▾"
             };
-            if murmur_button_min_w(ui, exp_lbl, MurmurBtn::Quiet, 88.0).clicked() {
+            if studio_button_id(
+                ui,
+                ("family-options", fam_idx),
+                exp_lbl,
+                MurmurBtn::Quiet,
+                88.0,
+            )
+            .clicked()
+            {
                 toggle_expand = true;
             }
         });
@@ -513,7 +537,7 @@ fn draw_family_card(
             draw_download_progress(ui, app, COMPANIONS_ID, "TinyLID", prog);
         }
 
-        if expanded {
+        studio_collapsible(ui, ("models-fam-col", fam_idx), expanded, |ui| {
             if !compact_card {
                 ui.styled_text(
                     meta.description,
@@ -749,7 +773,7 @@ fn draw_family_card(
                     draw_download_progress(ui, app, spec.id, spec.name, prog);
                 }
             }
-        }
+        });
     });
 
     if toggle_expand {
@@ -1138,12 +1162,12 @@ fn draw_custom_models_card(
             } else {
                 "Add Local ▾"
             };
-            if murmur_button_min_w(ui, exp_lbl, MurmurBtn::Quiet, 94.0).clicked() {
+            if studio_button_id(ui, "custom-options", exp_lbl, MurmurBtn::Quiet, 94.0).clicked() {
                 toggle_expand = true;
             }
         });
 
-        if expanded {
+        studio_collapsible(ui, "models-custom-col", expanded, |ui| {
             if !settings.custom_models.is_empty() {
                 let mut remove_idx: Option<usize> = None;
                 let mut activate_id: Option<(String, String)> = None;
@@ -1311,7 +1335,7 @@ fn draw_custom_models_card(
                     ui.surface.secondary_color().fade(0.75),
                 );
             });
-        }
+        });
     });
 
     if toggle_expand {
@@ -1480,12 +1504,12 @@ fn draw_api_endpoints_card(
             } else {
                 "Configure ▾"
             };
-            if murmur_button_min_w(ui, exp_lbl, MurmurBtn::Quiet, 96.0).clicked() {
+            if studio_button_id(ui, "api-options", exp_lbl, MurmurBtn::Quiet, 96.0).clicked() {
                 toggle_expand = true;
             }
         });
 
-        if expanded {
+        studio_collapsible(ui, "models-api-col", expanded, |ui| {
             if !settings.api_endpoints.is_empty() {
                 let mut remove_idx: Option<usize> = None;
                 let mut activate_id: Option<(String, String)> = None;
@@ -1633,7 +1657,7 @@ fn draw_api_endpoints_card(
                 }
                 ui.spacer();
             });
-        }
+        });
     });
 
     if toggle_expand {

@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Fixed
+
+- Restored animated sections and language badges in the full model catalog.
+- Auto now checks the language before live transcription starts with a built-in GGUF model. An uncertain switch can take up to two seconds of audio to confirm. If confidence stays low, Murmur keeps the selected fallback language. Fixed mode starts immediately.
+
 ## [0.3.3] - 2026-12-30
 
 ### Added

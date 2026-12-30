@@ -434,26 +434,18 @@ impl EngineManager {
             return (primary.id.to_string(), default_lang.to_string());
         }
 
-        let Ok(lid) = self.ensure_lid() else {
-            return (primary.id.to_string(), default_lang.to_string());
-        };
-
-        let Some((lang, prob)) = lid.detect(pcm, &candidates) else {
-            return (primary.id.to_string(), default_lang.to_string());
-        };
-
-        log::info!(
-            "TinyLID auto-route: detected='{lang}' (p={prob:.2}, threshold={:.2}, candidates={candidates:?})",
-            settings.lid_arabic_threshold
-        );
-
-        let packs = installed_tinyasr_packs(&self.paths);
+        let detection = self
+            .ensure_lid()
+            .ok()
+            .and_then(|lid| lid.detect(pcm, &candidates));
         pick_route(
             primary,
             default_lang,
-            Some((lang.as_str(), prob)),
+            detection
+                .as_ref()
+                .map(|(code, prob)| (code.as_str(), *prob)),
             settings.lid_arabic_threshold,
-            &packs,
+            &installed_tinyasr_packs(&self.paths),
         )
     }
 
@@ -510,16 +502,8 @@ impl EngineManager {
         }
 
         if spec.engine == EngineKind::TranscribeCpp {
-            return self.start_gguf_preview_worker(
-                spec.id,
-                settings.primary_language(spec),
-                settings.vocab.clone(),
-                settings.gguf.clone(),
-                stop,
-                cancel,
-                on_preview,
-                on_tick,
-            );
+            return self
+                .start_gguf_preview_worker(spec, settings, stop, cancel, on_preview, on_tick);
         }
 
         let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
@@ -744,13 +728,10 @@ impl EngineManager {
         Some((tx, handle))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn start_gguf_preview_worker(
         self: &Arc<Self>,
-        model_id: &'static str,
-        language: &'static str,
-        vocab: VocabConfig,
-        gguf_opts: crate::settings::GgufEngineOptions,
+        spec: &'static crate::catalog::ModelSpec,
+        settings: &AppSettings,
         stop: Arc<AtomicBool>,
         cancel: Arc<AtomicBool>,
         on_preview: Arc<dyn Fn(LivePreview) + Send + Sync>,
@@ -758,12 +739,86 @@ impl EngineManager {
     ) -> Option<LiveStreamHandle> {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
         let mgr = Arc::clone(self);
-        let default_lang = language.to_string();
-        let hint = (language != "auto").then_some(language);
+        let model_id = spec.id;
+        let language = settings.primary_language(spec);
+        let vocab = settings.vocab.clone();
+        let gguf_opts = settings.gguf.clone();
+        let candidates = if settings.auto_bilingual_en_ar && is_lid_installed(&self.paths) {
+            self.installed_lid_candidates(settings)
+        } else {
+            Vec::new()
+        };
+        let threshold = settings.lid_arabic_threshold;
+        let silence_floor = settings.silence_rms_threshold;
 
         let handle = std::thread::Builder::new()
             .name("gguf-live".into())
             .spawn(move || -> Option<TranscriptionResult> {
+                let mut chunks = std::iter::from_fn(|| {
+                    while !cancel.load(Ordering::Relaxed) {
+                        match rx.recv_timeout(Duration::from_millis(25)) {
+                            Ok(mut chunk) => {
+                                for more in rx.try_iter() {
+                                    chunk.extend(more);
+                                }
+                                on_tick();
+                                return Some(chunk);
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                on_tick();
+                                if stop.load(Ordering::Relaxed) {
+                                    return rx.try_recv().ok();
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    None
+                }).fuse();
+
+                // Choose a decoder before holding the GGUF lock or emitting any text.
+                // Fixed mode starts immediately. Auto replays the prefix exactly once.
+                let mut prefix = None;
+                let mut detection = None;
+                if candidates.len() >= 2 && let Ok(lid) = mgr.ensure_lid() {
+                    let (audio, detected) = classify_live_prefix(&mut chunks, silence_floor,
+                        language, threshold, |pcm| lid.detect(pcm, &candidates));
+                    prefix = Some(audio);
+                    detection = detected;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let (target_id, default_lang) = if let Some((code, prob)) = detection {
+                    pick_route(spec, language, Some((&code, prob)), threshold,
+                        &installed_tinyasr_packs(&mgr.paths))
+                } else {
+                    (model_id.to_owned(), language.to_owned())
+                };
+                let chunks = prefix.into_iter().chain(chunks);
+                if target_id != model_id {
+                    // A language outside the GGUF model can use an installed TinyASR pack.
+                    let model = mgr.ensure_tiny(&target_id).ok()?;
+                    let mut session = model.start_stream(&default_lang, &vocab).ok()?;
+                    for chunk in chunks {
+                        if cancel.load(Ordering::Relaxed) { return None; }
+                        if let Some((committed, tentative)) = session.push(&chunk) {
+                            let combined = crate::live_typer::combine_live_text(&committed, &tentative);
+                            on_preview(LivePreview {
+                                committed: vocab.post_process(&combined),
+                                tentative: String::new(),
+                            });
+                        }
+                    }
+                    if cancel.load(Ordering::Relaxed) { return None; }
+                    let start = Instant::now();
+                    let text = vocab.post_process(&session.finish());
+                    return (!text.is_empty()).then(|| TranscriptionResult {
+                        text, model_id: target_id, language: default_lang,
+                        latency_ms: start.elapsed().as_millis() as u32,
+                    });
+                }
+                let hint = (default_lang != "auto").then_some(default_lang.as_str());
                 let mut gslot = mgr.gguf.lock();
                 mgr.cache.lock().last_used = Instant::now();
                 let need_load = gslot
@@ -788,33 +843,11 @@ impl EngineManager {
                 let Ok(mut stream) = gguf.begin_stream(hint, &vocab, &gguf_opts) else {
                     return None;
                 };
-                loop {
+                for chunk in chunks {
                     if cancel.load(Ordering::Relaxed) {
                         stream.reset();
                         return None;
                     }
-                    let mut chunk = match rx.recv_timeout(Duration::from_millis(25)) {
-                        Ok(c) => c,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            on_tick();
-                            if stop.load(Ordering::Relaxed) {
-                                let mut tail = Vec::new();
-                                while let Ok(rem) = rx.try_recv() {
-                                    tail.extend_from_slice(&rem);
-                                }
-                                if !tail.is_empty() {
-                                    let _ = stream.feed(&tail);
-                                }
-                                break;
-                            }
-                            continue;
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    };
-                    while let Ok(more) = rx.try_recv() {
-                        chunk.extend_from_slice(&more);
-                    }
-                    on_tick();
                     if let Ok(upd) = stream.feed(&chunk)
                         && upd.result_changed
                     {
@@ -1099,6 +1132,53 @@ fn pick_route(
     (primary.id.to_string(), default_lang.to_string())
 }
 
+/// If a short sample suggests a switch but confidence is too low, collect
+/// one more window. Do not delay fixed mode or lower the user's threshold.
+fn classify_live_prefix(
+    chunks: &mut impl Iterator<Item = Vec<f32>>,
+    silence_floor: f32,
+    primary: &str,
+    threshold: f32,
+    mut detect: impl FnMut(&[f32]) -> Option<(String, f32)>,
+) -> (Vec<f32>, Option<(String, f32)>) {
+    let mut prefix = live_lid_prefix(chunks, silence_floor);
+    let mut detected = (prefix.len() >= 4800).then(|| detect(&prefix)).flatten();
+    if prefix.len() < 32_000
+        && detected
+            .as_ref()
+            .is_some_and(|(code, p)| code != primary && *p < threshold)
+    {
+        let previous_len = prefix.len();
+        for chunk in chunks {
+            prefix.extend(chunk);
+            if prefix.len() >= 32_000 {
+                break;
+            }
+        }
+        if prefix.len() > previous_len {
+            detected = detect(&prefix);
+        }
+    }
+    (prefix, detected)
+}
+
+/// Match the TinyASR worker's 850 ms voiced window. Cap silence so a quiet
+/// microphone cannot buffer an unbounded recording before the first preview.
+fn live_lid_prefix(chunks: &mut impl Iterator<Item = Vec<f32>>, silence_floor: f32) -> Vec<f32> {
+    let mut prefix = Vec::new();
+    let mut voiced = 0;
+    for chunk in chunks {
+        if chunk_rms(&chunk) >= (silence_floor * 1.6).max(0.006) {
+            voiced += chunk.len();
+        }
+        prefix.extend(chunk);
+        if voiced >= 13_600 || prefix.len() >= 16_000 * 5 {
+            break;
+        }
+    }
+    prefix
+}
+
 fn chunk_rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -1112,6 +1192,68 @@ mod routing_tests {
     use super::*;
     use crate::catalog::{TINYASR_LID, TINYASR_VAD, companion_path, model_path};
     use std::fs;
+
+    #[test]
+    fn gguf_auto_rechecks_uncertain_foreign_speech_only_once() {
+        for (code, prob, expected) in [
+            ("ar", 0.4, 32_000),
+            ("ar", 0.9, 14_400),
+            ("en", 0.4, 14_400),
+        ] {
+            let mut chunks = vec![vec![0.1; 1600]; 30].into_iter();
+            let (audio, result) = classify_live_prefix(&mut chunks, 0.01, "en", 0.58, |pcm| {
+                Some((code.into(), if pcm.len() > 16_000 { 0.8 } else { prob }))
+            });
+            assert_eq!(audio.len(), expected);
+            assert_eq!(
+                result.unwrap().1,
+                if expected == 32_000 { 0.8 } else { prob }
+            );
+            assert_eq!(audio.len() + chunks.flatten().count(), 48_000);
+        }
+    }
+
+    #[test]
+    fn gguf_auto_buffers_speech_then_replays_every_sample_once() {
+        let audio = vec![
+            vec![0.0; 1600],
+            vec![0.1; 8000],
+            vec![0.2; 6400],
+            vec![0.3; 1600],
+        ];
+        let mut chunks = audio.clone().into_iter();
+        let prefix = live_lid_prefix(&mut chunks, 0.01);
+        assert_eq!(prefix.len(), 16_000);
+        let replay: Vec<_> = prefix.into_iter().chain(chunks.flatten()).collect();
+        assert_eq!(replay, audio.concat());
+        let mut short = std::iter::once(vec![0.2; 4800]);
+        assert_eq!(live_lid_prefix(&mut short, 0.01).len(), 4800);
+        let mut silence = std::iter::repeat_with(|| vec![0.0; 1600]);
+        assert_eq!(live_lid_prefix(&mut silence, 0.01).len(), 80_000);
+    }
+
+    #[test]
+    fn gguf_auto_respects_guided_fallback_and_cross_engine_switches() {
+        let nemo = find_model("nemotron-3.5-asr-streaming-0.6b").unwrap();
+        let mono = find_model("moonshine-streaming-tiny-q8").unwrap();
+        let ar = find_model("tinyasr-ar").unwrap();
+        assert_eq!(
+            pick_route(nemo, "fr", Some(("de", 0.9)), 0.58, &[ar]),
+            (nemo.id.into(), "de".into())
+        );
+        assert_eq!(
+            pick_route(nemo, "fr", Some(("de", 0.4)), 0.58, &[ar]),
+            (nemo.id.into(), "fr".into())
+        );
+        assert_eq!(
+            pick_route(mono, "en", Some(("ar", 0.9)), 0.58, &[ar]),
+            (ar.id.into(), "ar".into())
+        );
+        assert_eq!(
+            pick_route(mono, "en", Some(("ar", 0.9)), 0.58, &[]),
+            (mono.id.into(), "en".into())
+        );
+    }
 
     #[test]
     fn auto_candidates_cover_primary_model_and_installed_packs() {
