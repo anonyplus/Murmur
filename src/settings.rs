@@ -501,10 +501,13 @@ pub struct AppSettings {
     pub config_version: u32,
     /// Active primary model ID (`tinyasr-en`, `parakeet-unified-en-0.6b`, etc.).
     pub active_model_id: String,
-    /// When true and both an English model & `tinyasr-ar` are installed, TinyLID
-    /// automatically detects EN vs AR and routes each utterance without switching!
+    /// Enable TinyLID routing. Kept under its original key for existing installs.
     pub auto_bilingual_en_ar: bool,
-    /// Minimum TinyLID confidence (0.45..=0.90) to route to Arabic.
+    /// Limit detection to the English/Arabic pair instead of every installed language.
+    pub auto_en_ar_only: bool,
+    /// Preferred language within the active TinyASR pack. Empty uses the pack default.
+    pub tiny_language: String,
+    /// Minimum TinyLID confidence to switch away from the preferred language.
     pub lid_arabic_threshold: f32,
     /// Stream recognized words live directly into the focused textbox while speaking!
     pub live_stream_to_textbox: bool,
@@ -603,6 +606,8 @@ impl Default for AppSettings {
             config_version: 5,
             active_model_id: "tinyasr-en".into(),
             auto_bilingual_en_ar: true,
+            auto_en_ar_only: false,
+            tiny_language: String::new(),
             lid_arabic_threshold: 0.58,
             live_stream_to_textbox: true,
             live_streaming_preview: true,
@@ -656,6 +661,23 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Leaving a guided setup restores the selected model's own language defaults.
+    pub fn select_model(&mut self, id: impl Into<String>) {
+        self.active_model_id = id.into();
+        self.auto_en_ar_only = false;
+        self.tiny_language.clear();
+    }
+
+    pub fn primary_language(&self, spec: &crate::catalog::ModelSpec) -> &'static str {
+        if spec.id == self.active_model_id
+            && spec.engine == crate::catalog::EngineKind::TinyAsr
+            && let Some(&lang) = spec.lang_codes.iter().find(|&&code| code == self.tiny_language)
+        {
+            return lang;
+        }
+        spec.default_lang
+    }
+
     /// Resolve whether Dark Mode is currently active (honoring `ThemeMode::System`).
     pub fn effective_dark_mode(&self) -> bool {
         match self.theme_mode {

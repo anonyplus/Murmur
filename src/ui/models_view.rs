@@ -6,6 +6,10 @@
 //! - **Zero Per-Frame Disk I/O:** Scans `Data/models/custom/` only on page entry or explicit actions.
 //! - **Aligned 30 px Controls:** Consistent chamfered inputs, pickers, segments, and zero-glitch rows.
 
+mod guide;
+use guide::draw_guide;
+pub use guide::ModelGuide;
+
 use crate::catalog::{
     ModelFamily, discover_dropped_custom_models, family_meta, find_model, installed_in_family,
     is_custom_model_installed, is_lid_installed, is_model_installed, models_in_family,
@@ -34,8 +38,6 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
     let mut settings_dirty = false;
     let mut slider_changed = false;
     let progress_map = app.core.downloads.progress_snapshot();
-    let lid_candidates = app.core.engines.installed_lid_candidates(&settings);
-    let auto_ready = app.core.engines.bilingual_auto_ready(&settings);
     let loaded_summary = app.core.engines.loaded_summary();
     let dark = ui.ctx.theme.dark;
 
@@ -43,7 +45,8 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
     if let Some(picked) = app.picked_model_path.lock().take() {
         let p_str = picked.to_string_lossy().to_string();
         if let Some(added) = register_custom_model(&app.core.paths, &mut settings, &p_str, "") {
-            settings.active_model_id = added.id.clone();
+            settings.select_model(added.id.clone());
+            app.model_guide.view = 1;
             app.custom_models_expanded = Some(true);
             app.custom_models_scanned = true;
             settings_dirty = true;
@@ -69,6 +72,36 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
         }
     }
 
+    studio_row(ui, 32.0, |ui| {
+        let width = ui.available_width();
+        murmur_segment(
+            ui,
+            &mut app.model_guide.view,
+            &["Recommended", "Full catalog"],
+            264.0,
+        );
+        ui.spacer();
+        if let Some(id) = app.core.engines.effective_model_id(&settings) {
+            let name = match find_model(&id) {
+                Some(spec) if spec.family == ModelFamily::TinyAsr => {
+                    format!("TinyASR · {}", settings.primary_language(spec).to_uppercase())
+                }
+                _ => app.core.engines.display_name(&settings, &id),
+            };
+            ui.styled_text(
+                &format!("Using {name}"),
+                TextStyle::new(11.5).truncate((width - 290.0).max(100.0)),
+                accent_secondary(ui.ctx),
+            );
+        }
+    });
+
+    if app.model_guide.view == 0 {
+        settings_dirty |= draw_guide(app, ui, &mut settings, &progress_map);
+    }
+    let lid_candidates = app.core.engines.installed_lid_candidates(&settings);
+    let auto_ready = app.core.engines.bilingual_auto_ready(&settings);
+
     // 1. Compact Automatic Language Detection & RAM Status Bar
     subtle_surface_id(ui, "models-lid-bar", vec2(15.0, 11.0), |ui| {
         ui.spacing = 8.0;
@@ -86,7 +119,11 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
                 TextStyle::new(13.0).weight(Weight::Semibold),
                 ui.surface.text_color(),
             );
-            let status_txt = if auto_ready {
+            let status_txt = if !settings.auto_bilingual_en_ar {
+                "Off · use the selected model".to_string()
+            } else if settings.auto_en_ar_only && !auto_ready {
+                "Needs English, Arabic and TinyLID".to_string()
+            } else if auto_ready {
                 let langs = lid_candidates
                     .iter()
                     .take(6)
@@ -106,7 +143,7 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
             };
             ui.styled_text(
                 &status_txt,
-                TextStyle::new(11.3),
+                TextStyle::new(11.3).truncate((ui.available_width() - 65.0).max(80.0)),
                 ui.surface.secondary_color().fade(0.72),
             );
             ui.spacer();
@@ -118,6 +155,12 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
         studio_row(ui, 30.0, |ui| {
             ui.spacing = 10.0;
             if settings.auto_bilingual_en_ar {
+                if settings.auto_en_ar_only
+                    && murmur_button(ui, "Use all languages", MurmurBtn::Quiet).clicked()
+                {
+                    settings.auto_en_ar_only = false;
+                    settings_dirty = true;
+                }
                 let lbl_text = format!(
                     "Switch confidence {:.0}%",
                     settings.lid_arabic_threshold * 100.0
@@ -154,12 +197,13 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
                 }
             }
 
+            let remaining = ui.available_width();
             ui.spacer();
 
             if let Some(ref loaded) = loaded_summary {
                 ui.styled_text(
                     &format!("In RAM: {loaded}"),
-                    TextStyle::new(11.4),
+                    TextStyle::new(11.4).truncate((remaining - 85.0).max(75.0)),
                     ui.surface.secondary_color().fade(0.75),
                 );
                 if murmur_button(ui, "Unload", MurmurBtn::Quiet).clicked() {
@@ -176,6 +220,28 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
         });
     });
 
+    if app.model_guide.view == 1 {
+        settings_dirty |= draw_catalog(app, ui, &mut settings, &progress_map, dark);
+    }
+
+    if settings_dirty {
+        *app.core.settings.lock() = settings;
+        app.core.save_settings();
+        app.sync_tray_menu_state();
+    } else if slider_changed {
+        *app.core.settings.lock() = settings;
+        app.schedule_debounced_save(ui.ctx.time);
+    }
+}
+
+fn draw_catalog(
+    app: &mut MurmurApp,
+    ui: &mut Ui,
+    settings: &mut AppSettings,
+    progress_map: &HashMap<String, crate::catalog::DownloadProgress>,
+    dark: bool,
+) -> bool {
+    let mut settings_dirty = false;
     ui.space(2.0);
     micro_section_label(ui, "TinyASR · Modular Streaming Engine & Language Packs");
 
@@ -184,8 +250,8 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
         app,
         ui,
         ModelFamily::TinyAsr,
-        &mut settings,
-        &progress_map,
+        settings,
+        progress_map,
         dark,
     ) {
         settings_dirty = true;
@@ -199,18 +265,18 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
     if two_col {
         ui.grid(2, 12.0, |ui, col| {
             if col == 0 {
-                if draw_custom_models_card(app, ui, &mut settings, dark) {
+                if draw_custom_models_card(app, ui, settings, dark) {
                     settings_dirty = true;
                 }
-            } else if draw_api_endpoints_card(app, ui, &mut settings, dark) {
+            } else if draw_api_endpoints_card(app, ui, settings, dark) {
                 settings_dirty = true;
             }
         });
     } else {
-        if draw_custom_models_card(app, ui, &mut settings, dark) {
+        if draw_custom_models_card(app, ui, settings, dark) {
             settings_dirty = true;
         }
-        if draw_api_endpoints_card(app, ui, &mut settings, dark) {
+        if draw_api_endpoints_card(app, ui, settings, dark) {
             settings_dirty = true;
         }
     }
@@ -226,27 +292,20 @@ fn show_inner(app: &mut MurmurApp, ui: &mut Ui) {
                 if idx % 2 != col {
                     continue;
                 }
-                if draw_family_card(app, ui, family, &mut settings, &progress_map, dark) {
+                if draw_family_card(app, ui, family, settings, progress_map, dark) {
                     settings_dirty = true;
                 }
             }
         });
     } else {
         for &family in ModelFamily::GGUF_FAMILIES {
-            if draw_family_card(app, ui, family, &mut settings, &progress_map, dark) {
+            if draw_family_card(app, ui, family, settings, progress_map, dark) {
                 settings_dirty = true;
             }
         }
     }
 
-    if settings_dirty {
-        *app.core.settings.lock() = settings;
-        app.core.save_settings();
-        app.sync_tray_menu_state();
-    } else if slider_changed {
-        *app.core.settings.lock() = settings;
-        app.schedule_debounced_save(ui.ctx.time);
-    }
+    settings_dirty
 }
 
 /// Shared modular engine-family card used by TinyASR AND every GGUF family.
@@ -350,7 +409,7 @@ fn draw_family_card(
             } else if let Some(first) = installed.first()
                 && murmur_button(ui, "Use", MurmurBtn::Primary).clicked()
             {
-                settings.active_model_id = first.id.to_string();
+                settings.select_model(first.id);
                 dirty = true;
                 ui.ctx.toast(
                     Some(Icon::Check),
@@ -387,7 +446,7 @@ fn draw_family_card(
                             dark,
                         ) {
                             ChipAction::Select => {
-                                settings.active_model_id = spec.id.to_string();
+                                settings.select_model(spec.id);
                                 dirty = true;
                                 ui.ctx.toast(Some(Icon::Check), format!("Active: {}", spec.name));
                             }
@@ -440,17 +499,7 @@ fn draw_family_card(
                     let picker_w = (card_w - btn_est - 12.0).clamp(180.0, 440.0);
                     murmur_picker(ui, &mut app.family_pickers[fam_idx], &refs, picker_w);
                     if !busy && murmur_button(ui, &btn_label, MurmurBtn::Quiet).clicked() {
-                        let core = Arc::clone(&app.core);
-                        app.core.downloads.start_download(
-                            chosen.id,
-                            Arc::new(move |msg| {
-                                if let Some(m) = msg {
-                                    core.set_notice(m, false);
-                                } else {
-                                    core.wake_ui();
-                                }
-                            }),
-                        );
+                        start_download(app, chosen.id);
                     }
                     ui.spacer();
                 });
@@ -686,6 +735,20 @@ fn installed_variant_chip(
     }
 }
 
+fn start_download(app: &MurmurApp, model_id: &str) {
+    let core = Arc::clone(&app.core);
+    app.core.downloads.start_download(
+        model_id,
+        Arc::new(move |msg| {
+            if let Some(m) = msg {
+                core.set_notice(m, false);
+            } else {
+                core.wake_ui();
+            }
+        }),
+    );
+}
+
 fn draw_download_progress(
     ui: &mut Ui,
     app: &mut MurmurApp,
@@ -703,17 +766,7 @@ fn draw_download_progress(
             ui.spacer();
             if murmur_button(ui, "Retry", MurmurBtn::Quiet).clicked() {
                 app.core.downloads.clear_error(model_id);
-                let core = Arc::clone(&app.core);
-                app.core.downloads.start_download(
-                    model_id,
-                    Arc::new(move |msg| {
-                        if let Some(m) = msg {
-                            core.set_notice(m, false);
-                        } else {
-                            core.wake_ui();
-                        }
-                    }),
-                );
+                start_download(app, model_id);
             }
         });
     } else {
@@ -926,7 +979,7 @@ fn draw_custom_models_card(
                     }
                 });
                 if let Some((id, name)) = activate_id {
-                    settings.active_model_id = id;
+                    settings.select_model(id);
                     dirty = true;
                     ui.ctx.toast(Some(Icon::Check), format!("Active: {name}"));
                 }
@@ -953,7 +1006,7 @@ fn draw_custom_models_card(
                 if murmur_button_min_w(ui, "Add", MurmurBtn::Primary, 58.0).clicked() {
                     let raw = app.custom_model_path_input.clone();
                     if let Some(added) = register_custom_model(&app.core.paths, settings, &raw, "") {
-                        settings.active_model_id = added.id.clone();
+                        settings.select_model(added.id.clone());
                         app.custom_model_path_input.clear();
                         dirty = true;
                         ui.ctx.toast(
@@ -1173,7 +1226,7 @@ fn draw_api_endpoints_card(
                     }
                 });
                 if let Some((id, name)) = activate_id {
-                    settings.active_model_id = id;
+                    settings.select_model(id);
                     dirty = true;
                     ui.ctx
                         .toast(Some(Icon::Check), format!("Active API: {name}"));
@@ -1181,7 +1234,7 @@ fn draw_api_endpoints_card(
                 if let Some(rm) = remove_idx {
                     let removed = settings.api_endpoints.remove(rm);
                     if settings.active_model_id == removed.id {
-                        settings.active_model_id = "tinyasr-en".into();
+                        settings.select_model("tinyasr-en");
                     }
                     dirty = true;
                     ui.ctx
@@ -1275,7 +1328,7 @@ fn draw_api_endpoints_card(
                         &app.api_model_input,
                         &app.api_lang_input,
                     ) {
-                        settings.active_model_id = added.id.clone();
+                        settings.select_model(added.id.clone());
                         app.api_name_input.clear();
                         app.api_key_input.clear();
                         *app.api_test_status.lock() = None;

@@ -589,6 +589,7 @@ fn run_headless_capture(out_dir: &PathBuf, demo_mode: bool) -> anyhow::Result<()
         }
     }
     app.page = Page::Models;
+    app.model_guide.view = 1;
     app.family_expanded = [Some(false); 7];
     app.custom_models_expanded = Some(true);
     app.api_expanded = Some(true);

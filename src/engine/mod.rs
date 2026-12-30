@@ -181,6 +181,9 @@ impl EngineManager {
                 push_lang(c);
             }
         }
+        if settings.auto_en_ar_only {
+            langs.retain(|code| matches!(*code, "en" | "ar"));
+        }
         langs
     }
 
@@ -428,30 +431,31 @@ impl EngineManager {
         primary: &'static crate::catalog::ModelSpec,
         settings: &AppSettings,
     ) -> (String, String) {
+        let default_lang = settings.primary_language(primary);
         if !self.bilingual_auto_ready(settings) {
-            return (primary.id.to_string(), primary.default_lang.to_string());
+            return (primary.id.to_string(), default_lang.to_string());
         }
 
         let candidates = self.installed_lid_candidates(settings);
         if candidates.len() < 2 {
-            return (primary.id.to_string(), primary.default_lang.to_string());
+            return (primary.id.to_string(), default_lang.to_string());
         }
 
         let Ok(lid) = self.ensure_lid() else {
-            return (primary.id.to_string(), primary.default_lang.to_string());
+            return (primary.id.to_string(), default_lang.to_string());
         };
 
         let Some((lang, prob)) = lid.detect(pcm, &candidates) else {
-            return (primary.id.to_string(), primary.default_lang.to_string());
+            return (primary.id.to_string(), default_lang.to_string());
         };
 
         // Keep primary default language unless detected language clears switch confidence!
-        let is_primary_default = lang == primary.default_lang;
+        let is_primary_default = lang == default_lang;
         let should_switch = !is_primary_default && prob >= settings.lid_arabic_threshold;
-        let chosen_lang = if should_switch || primary.default_lang == "auto" {
+        let chosen_lang = if should_switch || default_lang == "auto" {
             lang.as_str()
         } else {
-            primary.default_lang
+            default_lang
         };
 
         log::info!(
@@ -467,7 +471,7 @@ impl EngineManager {
             return (target.id.to_string(), chosen_lang.to_string());
         }
 
-        (primary.id.to_string(), primary.default_lang.to_string())
+        (primary.id.to_string(), default_lang.to_string())
     }
 
     /// Spawn a live streaming worker for `TinyASR` (or streaming GGUF models) with
@@ -537,7 +541,7 @@ impl EngineManager {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
         let mgr = Arc::clone(self);
         let primary_model_id = spec.id.to_string();
-        let primary_lang = spec.default_lang.to_string();
+        let primary_lang = settings.primary_language(spec).to_string();
         let auto_lid = self.bilingual_auto_ready(settings);
         let lid_candidates = self.installed_lid_candidates(settings);
         let switch_threshold = settings.lid_arabic_threshold;
@@ -609,9 +613,7 @@ impl EngineManager {
                                     );
                                     if lang != active_lang
                                         && prob >= switch_threshold
-                                        && let Some(target_pack) = installed_tinyasr_packs(&mgr.paths)
-                                            .into_iter()
-                                            .find(|p| p.lang_codes.contains(&lang.as_str()))
+                                        && let Some(target_pack) = mgr.find_installed_model_for_lang(spec, &lang)
                                     {
                                         swap_target = Some((target_pack.id.to_string(), lang));
                                         break;
@@ -1019,4 +1021,68 @@ fn chunk_rms(samples: &[f32]) -> f32 {
     }
     let sum: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
     (sum / samples.len() as f64).sqrt() as f32
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    use crate::catalog::{TINYASR_LID, TINYASR_VAD, companion_path, model_path};
+    use std::fs;
+
+    #[test]
+    fn english_arabic_scope_excludes_other_languages_and_needs_both_packs() {
+        let dir = std::env::temp_dir().join(format!(
+            "murmur-pair-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let paths = PortablePaths::from_data_dir(dir.clone(), dir.clone()).unwrap();
+        let manager = EngineManager::new(paths.clone());
+        let mut settings = AppSettings::default();
+        let stub = vec![0; 70_000];
+        for asset in [TINYASR_LID, TINYASR_VAD] {
+            fs::write(companion_path(&paths, asset), &stub).unwrap();
+        }
+        let en = find_model("tinyasr-en").unwrap();
+        fs::write(model_path(&paths, en), &stub).unwrap();
+        assert!(manager.installed_lid_candidates(&settings).contains(&"es"));
+        settings.auto_en_ar_only = true;
+        assert!(!manager.bilingual_auto_ready(&settings));
+        assert_eq!(manager.installed_lid_candidates(&settings), ["en"]);
+        let ar = find_model("tinyasr-ar").unwrap();
+        fs::write(model_path(&paths, ar), &stub).unwrap();
+        assert!(manager.bilingual_auto_ready(&settings));
+        assert_eq!(manager.installed_lid_candidates(&settings), ["en", "ar"]);
+        let batch = find_model("canary-180m-flash").unwrap();
+        fs::write(model_path(&paths, batch), &stub).unwrap();
+        settings.active_model_id = batch.id.into();
+        assert_eq!(manager.installed_lid_candidates(&settings), ["en", "ar"]);
+        assert_eq!(
+            manager
+                .find_installed_model_for_lang(batch, "ar")
+                .unwrap()
+                .id,
+            ar.id
+        );
+        assert_eq!(
+            manager
+                .find_installed_model_for_lang(batch, "en")
+                .unwrap()
+                .id,
+            batch.id
+        );
+        settings.auto_bilingual_en_ar = false;
+        assert_eq!(
+            manager.route_language(&[], batch, &settings),
+            (batch.id.into(), "en".into())
+        );
+        settings.active_model_id = "tinyasr-en".into();
+        settings.tiny_language = "pt".into();
+        assert_eq!(
+            manager.route_language(&[], en, &settings),
+            (en.id.into(), "pt".into())
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

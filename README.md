@@ -157,6 +157,25 @@ winget install --manifest .\winget
 
 ---
 
+## Choosing a model
+
+Open **Models → Recommended**. Pick a language, download any missing packs, then choose **Use**. You can browse suggestions without changing your selection.
+
+| What you want | Where to start |
+| --- | --- |
+| Live English dictation on a laptop | **English → TinyASR** types while you speak and supports vocabulary hints. |
+| Fast English transcription after release | **English → Parakeet 110M Q4** processes the whole recording when you stop. |
+| An English option to try for accuracy | **English → Canary 180M Flash Q4** takes longer. Compare it on your own phrases. |
+| Fixed Arabic dictation | **Arabic → TinyASR Arabic** keeps short phrases in Arabic even when other packs are installed. |
+| English and Arabic | **EN + AR** pairs any English choice above with TinyASR Arabic. Install both models, then choose **Use** on the English row. |
+| Another language | **More languages** lets you pick a language within a TinyASR pack. Choose **Fixed** to stay there or **Auto** to detect across installed packs. |
+
+Automatic detection selects one language per recording. If confidence is low, Murmur keeps your primary language (English for **EN + AR**). With Parakeet or Canary as the primary model, both languages are processed after release. Turn off **Automatic Language Detection** to pause switching.
+
+**Full catalog** keeps all model families, custom files and API endpoints available. Choosing a different model there clears the guided language preference and the English/Arabic restriction.
+
+---
+
 ## Supported Speech Engines
 
 7 built-in families (**47 model variants**) plus unlimited BYOM local files and OpenAI-compatible APIs:
